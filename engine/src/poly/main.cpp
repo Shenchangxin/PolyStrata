@@ -31,6 +31,7 @@
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "shared_prefix_writer.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
@@ -4572,7 +4573,7 @@ int serve(Session& ss) {
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
-                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
+                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=%d ple_direct=%d req_id=1 engine=" STRATA_VERSION,
@@ -4765,6 +4766,8 @@ int serve(Session& ss) {
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_BUDGET_WATERFILL"));
     const int adapt_nd_env =
         strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_DF2_ADAPT_ND"));
+    const bool empirical_budget_on =
+        strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BUDGET_EMPIRICAL")) == 1;
 #if defined(STRATA_GPU_METAL)
     const auto batch_tier_d = strata::poly::metal_detail::metal_tier_defaults_now();
     const bool adapt_budget_on = (adapt_env >= 0) ? (adapt_env != 0) : batch_tier_d.batch_adapt_budget;
@@ -4789,12 +4792,20 @@ int serve(Session& ss) {
         std::min(engine.metal_step_r256_enabled() ? 256 : 64, std::max(1, engine.step_windows_max_rows()));
     strata::poly::ConcaveStepCostModel batch_cost_model(
         engine.n_expert(), engine.n_used(), batch_cost_max_rows, /*fresh_rounds=*/64);
+    batch_cost_model.set_empirical_mode(empirical_budget_on);
     strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
     strata::poly::BatchBudgetAllocator batch_budget_alloc;
     strata::poly::BatchDraftCapTracker batch_nd_tracker;
     int batch_first_obs_r = 0;
     bool batch_probed_alt_r = false;
     int batch_probe_attempts = 0;
+    int batch_last_chosen_r = 0;
+    int empirical_probe_buckets_done = 0;
+    int empirical_probe_cur_r = 0;
+    int empirical_probe_cur_attempts = 0;
+    uint32_t empirical_probed_mask = 0u;
+    bool empirical_need_eval_after_probe = false;
+    bool empirical_warmup_pending = true;
     size_t batch_cost_last_n_act = 0;
     std::vector<strata::poly::LaneDraftInput> lane_inputs;
     std::vector<uint8_t> batch_ended_early;
@@ -6926,6 +6937,13 @@ int serve(Session& ss) {
                     batch_first_obs_r = 0;
                     batch_probed_alt_r = false;
                     batch_probe_attempts = 0;
+                    batch_last_chosen_r = 0;
+                    empirical_probe_buckets_done = 0;
+                    empirical_probe_cur_r = 0;
+                    empirical_probe_cur_attempts = 0;
+                    empirical_probed_mask = 0u;
+                    empirical_need_eval_after_probe = false;
+                    empirical_warmup_pending = true;
                     batch_cost_last_n_act = n_act;
                 }
                 const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
@@ -6969,8 +6987,8 @@ int serve(Session& ss) {
                         ts.branch_slot[u] = (int8_t) -1;
                     }
                 };
-                bool can_try_trees = tree_mode && tree_m >= 4 && tree_m <= 6 && !draft_seqs.empty() &&
-                                     n_act >= 2 && n_act <= 16 && std::min(r_cap, 24) >= (int) n_act;
+                bool can_try_trees = strata::poly::batch_mini_tree_can_try(
+                    tree_mode, tree_m, draft_seqs.size(), n_act, r_cap);
                 if (can_try_trees) {
                     for (size_t i = 0; i < n_act; ++i) {
                         const Slot& sl = slots[which[i]];
@@ -7033,9 +7051,18 @@ int serve(Session& ss) {
                             // Zero draft slots fit inside r_cap: skip wasted DF2 pass.
                         } else {
                             if (adapt_nd_on && adapt_budget_on && Guesses::dcut_enabled()) {
+                                const int probe_r_cap_est = std::min(r_cap, (int) n_act + (int) n_elig * max_d);
                                 const bool alt_probe_pending =
-                                    !Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                                    !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4;
+                                    empirical_budget_on
+                                        ? (!Guesses::dcut_force_max() && !empirical_need_eval_after_probe &&
+                                           empirical_probe_buckets_done < 1 &&
+                                           batch_cost_model.has_observations() &&
+                                           strata::poly::empirical_next_adjacent_probe_r(
+                                               batch_cost_model,
+                                               batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r,
+                                               (int) n_act, probe_r_cap_est, empirical_probed_mask) > (int) n_act)
+                                        : (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                                           !batch_probed_alt_r && batch_first_obs_r > 0 && r_cap >= (int) n_act + 4);
                                 batch_nd_cap = batch_nd_tracker.next_cap(
                                     (int) n_act, (int) n_elig, max_d,
                                     batch_cost_model.has_fitted(), Guesses::dcut_force_max(), alt_probe_pending);
@@ -7075,7 +7102,7 @@ int serve(Session& ss) {
                 bool have_adapt_plan = false;
                 int adapt_plan_total_rows = 0;
                 if (use_trees) {
-                    const int tree_r_cap = std::min(r_cap, 24);
+                    const int tree_r_cap = std::min(r_cap, strata::poly::kBatchMiniTreeMaxRows);
                     win_counts.assign(n_act, 1);
                     int total_w = 0;
                     for (size_t i = 0; i < n_act; ++i) {
@@ -7149,10 +7176,36 @@ int serve(Session& ss) {
                         batch_first_obs_r = 0;
                         batch_probed_alt_r = false;
                         batch_probe_attempts = 0;
+                        batch_last_chosen_r = 0;
+                        empirical_probe_buckets_done = 0;
+                        empirical_probe_cur_r = 0;
+                        empirical_probe_cur_attempts = 0;
+                        empirical_probed_mask = 0u;
+                        empirical_need_eval_after_probe = false;
                     }
-                    if (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
-                        !batch_probed_alt_r && batch_first_obs_r > 0 && sum_avail >= 4 &&
-                        r_cap >= (int) n_act + 4) {
+                    if (empirical_budget_on) {
+                        const int probe_r_cap = std::min(r_cap, (int) n_act + sum_avail);
+                        if (!Guesses::dcut_force_max() && !empirical_need_eval_after_probe &&
+                            sum_avail >= 4 && probe_r_cap > (int) n_act &&
+                            empirical_probe_buckets_done < 1 && batch_cost_model.has_observations()) {
+                            const int probe_r = strata::poly::empirical_next_adjacent_probe_r(
+                                batch_cost_model,
+                                batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r,
+                                (int) n_act, probe_r_cap, empirical_probed_mask);
+                            if (probe_r > (int) n_act && probe_r <= probe_r_cap) {
+                                if (probe_r != empirical_probe_cur_r) {
+                                    empirical_probe_cur_r = probe_r;
+                                    empirical_probe_cur_attempts = 0;
+                                }
+                                if (empirical_probe_cur_attempts < 3) {
+                                    eff_r_cap = probe_r;
+                                    step_is_alt_probe = true;
+                                }
+                            }
+                        }
+                    } else if (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                               !batch_probed_alt_r && batch_first_obs_r > 0 && sum_avail >= 4 &&
+                               r_cap >= (int) n_act + 4) {
                         int low_probe = std::clamp(
                             (int) n_act + std::max(4, (r_cap - (int) n_act) / 3),
                             (int) n_act + 1, r_cap);
@@ -7169,12 +7222,20 @@ int serve(Session& ss) {
                         }
                     }
 
+                    const bool probe_is_upward =
+                        empirical_budget_on && step_is_alt_probe &&
+                        (eff_r_cap > (batch_last_chosen_r > 0 ? batch_last_chosen_r : batch_first_obs_r));
                     const strata::poly::BudgetPlan plan = batch_budget_alloc.allocate(
                         lane_inputs.data(), (int) n_act, eff_r_cap,
                         batch_cost_model, batch_depth_cal,
                         Guesses::dcut_force_max(), batch_draft_ms,
                         /*snap_shapes=*/(n_act >= 2 && !Guesses::dcut_force_max()),
-                        /*waterfill_buckets=*/waterfill_budget_on);
+                        /*waterfill_buckets=*/waterfill_budget_on,
+                        /*probe_force_max=*/probe_is_upward);
+                    if (!step_is_alt_probe) {
+                        batch_last_chosen_r = plan.total_rows;
+                        empirical_need_eval_after_probe = false;
+                    }
                     win_counts.resize(n_act);
                     for (size_t i = 0; i < n_act; ++i) {
                         win_counts[i] = std::clamp(plan.win_counts[i], 1, blk_cap);
@@ -7767,13 +7828,34 @@ int serve(Session& ss) {
                 const int total_rows = (int) win_toks.size();
                 const double verify_ms = bstep_ms + bkeep_ms;
                 const double rec_ms = engine.last_step_record_ms();
-                const bool exclude_step = engine.last_step_recorded() || (rec_ms > 0.0);
+                const bool emp_warmup = empirical_budget_on && empirical_warmup_pending;
+                if (emp_warmup) empirical_warmup_pending = false;
+                const bool exclude_step = engine.last_step_recorded() || (rec_ms > 0.0) || emp_warmup;
                 const double clean_verify_ms = exclude_step ? verify_ms : std::max(0.1, verify_ms - rec_ms);
                 batch_cost_model.observe_step(total_rows, clean_verify_ms, batch_draft_ms, exclude_step);
                 if (!exclude_step && batch_first_obs_r == 0 && batch_cost_model.fresh_distinct_count() == 1) {
                     batch_first_obs_r = total_rows;
                 }
-                if (step_is_alt_probe) {
+                if (empirical_budget_on) {
+                    if (step_is_alt_probe) {
+                        ++empirical_probe_cur_attempts;
+                        const int cur_probe_bucket =
+                            (empirical_probe_cur_r > 0)
+                                ? strata::poly::ConcaveStepCostModel::empirical_bucket_index(empirical_probe_cur_r)
+                                : -1;
+                        if ((!exclude_step && cur_probe_bucket >= 0 &&
+                             batch_cost_model.bucket_observed_fresh(cur_probe_bucket)) ||
+                            empirical_probe_cur_attempts >= 3) {
+                            if (cur_probe_bucket >= 0) {
+                                empirical_probed_mask |= (1u << static_cast<unsigned>(cur_probe_bucket));
+                            }
+                            ++empirical_probe_buckets_done;
+                            empirical_probe_cur_r = 0;
+                            empirical_probe_cur_attempts = 0;
+                            empirical_need_eval_after_probe = true;
+                        }
+                    }
+                } else if (step_is_alt_probe) {
                     ++batch_probe_attempts;
                     if ((!exclude_step && batch_cost_model.fresh_distinct_count() >= 2) || batch_probe_attempts >= 3) {
                         batch_probed_alt_r = true;
@@ -8456,19 +8538,48 @@ int serve(Session& ss) {
         int32_t pad = -1;
         int64_t turn_at = -1, prefix_at = -1;
         std::string file;
-        // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
-        // that much VRAM to other programs; alone, back to what the engine started with
+        // VRAM [reserve_mib] [vision-return], the server's POST /v1/vram: the expert cache sized again between
+        // requests, to leave that much VRAM to other programs; alone, back to what the engine started with
         if (line.rfind("VRAM", 0) == 0 && (line.size() == 4 || line[4] == ' ')) {
             if (writing()) {
                 std::printf("ERR VRAM: not while batch slots are writing\n");
                 std::fflush(stdout);
                 continue;
             }
-            char* end = nullptr;
-            const bool bare = line.find_first_not_of(' ', 4) == std::string::npos;
-            const long long reserve = bare ? -1 : std::strtoll(line.c_str() + 4, &end, 10);
-            if (!bare && (end == line.c_str() + 4 || reserve < 0 || reserve > (1LL << 24))) {
-                std::printf("ERR expected: VRAM [reserve_mib]\n");
+            const size_t arg_pos = line.find_first_not_of(' ', 4);
+            long long reserve = -1;
+            bool vision_return = false;
+            bool bad_vram_cmd = false;
+            if (arg_pos != std::string::npos) {
+                const char* p = line.c_str() + arg_pos;
+                if (std::strncmp(p, "vision-return", 13) == 0 && (p[13] == '\0' || p[13] == ' ')) {
+                    vision_return = true;
+                    if (line.find_first_not_of(' ', arg_pos + 13) != std::string::npos) bad_vram_cmd = true;
+                } else {
+                    char* end = nullptr;
+                    errno = 0;
+                    reserve = std::strtoll(p, &end, 10);
+                    if (errno != 0 || end == p || (*end != '\0' && *end != ' ') ||
+                        reserve < 0 || reserve > (1LL << 24)) {
+                        bad_vram_cmd = true;
+                    } else {
+                        const size_t tail_pos = line.find_first_not_of(' ', (size_t) (end - line.c_str()));
+                        if (tail_pos != std::string::npos) {
+                            const char* tail = line.c_str() + tail_pos;
+                            if (std::strncmp(tail, "vision-return", 13) == 0 &&
+                                (tail[13] == '\0' || tail[13] == ' ')) {
+                                vision_return = true;
+                                if (line.find_first_not_of(' ', tail_pos + 13) != std::string::npos)
+                                    bad_vram_cmd = true;
+                            } else {
+                                bad_vram_cmd = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (bad_vram_cmd) {
+                std::printf("ERR expected: VRAM [reserve_mib] [vision-return]\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -8478,7 +8589,7 @@ int serve(Session& ss) {
                 // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
                 engine.unfreeze_experts();
-                engine.resize_cache((int) reserve);
+                engine.resize_cache((int) reserve, vision_return);
                 engine.refreeze_experts();
                 ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
@@ -9775,9 +9886,12 @@ int serve(Session& ss) {
                 pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
-                if ((!decision.stable || decision.cache) && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                const bool has_pictures = !pictures.at.empty();
+                const bool allow_mm_radix_auto = ss.flags.o.radix_prefix && !decision.cache && !decision.stable;
+                if ((!decision.stable || decision.cache) && !req_ephemeral && ss.flags.o.auto_prefix_mib > 0 &&
+                    (!has_pictures || allow_mm_radix_auto) &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
-                    auto run_capture_prefix = [&](bool only_prefix_at) {
+                    auto run_capture_prefix = [&, has_pictures](bool only_prefix_at) {
                       try {
                         if (decision.cache) {
                             // Preserve the static base and most recent open transcript. A later resume()
@@ -9801,7 +9915,7 @@ int serve(Session& ss) {
                                 return false;
                             }
                             if (captured_new && !explicit_pin_hit) new_auto_prefix_ats.push_back(at);
-                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
+                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty() && !has_pictures) {
                                 if (captured_new || existing_disk.empty()) {
                                     save_shared_prefix_file(ss, at, ids);
                                 } else {
@@ -9844,7 +9958,7 @@ int serve(Session& ss) {
                       }
                     };
                     capture_prefix = [run_capture_prefix]() { run_capture_prefix(false); };
-                    retry_prefix_at = [run_capture_prefix]() { run_capture_prefix(true); };
+                    if (!has_pictures) retry_prefix_at = [run_capture_prefix]() { run_capture_prefix(true); };
                 }
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end
@@ -12580,6 +12694,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0, k8v4 or nvfp4 (the other KV formats are not supported)\n");
                 return 2;
             }
+#endif
+#if defined(STRATA_GPU_METAL)
+            o.kv_block_bypass = strata::poly::parse_qwen4_hk_bypass_env(
+                std::getenv("STRATA_QWEN4_HK_BYPASS"), o.kv_block_bypass);
 #endif
             if (o.batch > 0) {
                 // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);

@@ -324,7 +324,7 @@ struct MetalTierDefaults {
     bool end_read_unclamp = false;        // STRATA_METAL_END_READ_UNCLAMP (bypasses <=18 GiB cap on verified tiers)
     bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
     bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
-    bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD (apple9-m4-16g and apple10-64g+)
+    bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD (apple9-m4-16g, apple10-m5-16g, and apple10-64g+)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
@@ -367,6 +367,19 @@ struct MetalTierDefaults {
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
     bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
     bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
+    bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
+    bool qsa_score_r256_grouped = false;  // STRATA_METAL_QSA_SCORE_R256_GROUPED
+    bool df2_attn_1pass = false;          // STRATA_METAL_DF2_ATTN_1PASS
+    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW
+    bool moe_a10_b64_indirect = false;    // STRATA_METAL_MOE_A10_B64_INDIRECT
+    bool q6n8_wide_head = false;          // STRATA_METAL_Q6N8_WIDE_HEAD
+    bool q6n8_wide_head_r256 = false;     // STRATA_METAL_Q6N8_WIDE_HEAD_R256
+    bool df2_head_q6k_n8_wide = false;    // STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE
+    bool moe_gu_f16_tn16 = false;         // STRATA_METAL_MOE_GU_F16_TN16
+    bool dense_a10_b64 = false;           // STRATA_METAL_DENSE_A10_B64
+    bool qsa_a10_q8_mpp = false;          // STRATA_METAL_QSA_A10_Q8_MPP
+    bool df2_large_m_sk = false;          // STRATA_METAL_DF2_LARGE_M_SK
+    bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
 };
 
 /// Resolve tier defaults for a given hardware topology and autotune state.

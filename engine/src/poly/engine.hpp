@@ -27,6 +27,7 @@
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "../../metal/src/poly/metal_bell_adapt.hpp"
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
@@ -1232,6 +1233,16 @@ public:
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
     int64_t vram_total_mib() const;
+    struct StateArenaTelemetry {
+        std::string tier = "default";
+        uint64_t total_vram_bytes = 0;
+        bool is_unified = false;
+        int64_t vram_park_mib = 0;
+        size_t vram_cow_bytes = 0;
+        bool kv_cow_active = false;
+        bool basinkv_cow_active = false;
+    };
+    StateArenaTelemetry state_arena_telemetry() const;
     /// Normalized PCI bus IDs ("domain:bus:dev.fn", comma-separated across split cards) of the GPUs this engine uses;
     /// empty on backends without PCI bus IDs (Metal/SYCL) or when unavailable.
     std::string gpu_pci_bus_ids() const;
@@ -1240,7 +1251,7 @@ public:
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
-    void resize_cache(int mib);
+    void resize_cache(int mib, bool vision_return = false);
     /// Between requests: the cache gives up VRAM when little is free, and (when allow_grow is true) takes VRAM that
     /// came free (see the definition for how much stays free).  True when it changed.
     bool mind_vram(bool allow_grow = true);
@@ -1419,7 +1430,8 @@ public:
     /// Maximum total rows accepted by step_multi() (clamped to multi-seq RO verify and logits/picks buffers).
     virtual int step_multi_max_rows() const { return step_rows_alone(); }
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
-    void copy_seq(int from, int to);
+    /// When `max_rows >= 0` and `max_rows < from`'s position, copies only the prefix `[0, max_rows)` rows.
+    void copy_seq(int from, int to, int64_t max_rows = -1);
     /// Batched variant of copy_seq(): pre-reserves KV for every destination in `dsts` and enqueues all D2D copies
     /// asynchronously on st_ with a single final synchronization (STRATA_METAL_COPY_SEQ_BATCH=1 on Metal,
     /// STRATA_POLY_CUDA_COPY_SEQ_BATCH=1 on CUDA; default OFF).
@@ -1621,6 +1633,12 @@ protected:
     virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
     virtual void release_metal_end_read_scratch() {}
 #endif
+    virtual bool try_begin_metal_hk_flat_prefill(int64_t end) {
+        (void) end;
+        return false;
+    }
+    virtual bool finish_metal_hk_flat_prefill() { return false; }
+    virtual void abort_metal_hk_flat_prefill() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
@@ -2527,7 +2545,7 @@ protected:
     const void* prepare_a10_b32_half_x(const float* x, int ni, int n);
     const void* prepare_a10_b64_half_x(const float* x, int ni, int n);
     bool dense_a10_b64_rows_ok(int n) const noexcept {
-        return (n >= 17 && n <= 64) || (!in_read_ && n >= 65 && n <= 256);
+        return strata::poly::metal_dense_a10_b64_decode_rows_ok(n);
     }
     bool in_metal_parallel_scope() const noexcept { return metal_parallel_depth_ > 0; }
     /// Tracks active gpu::metal::ParallelScope depth on st_ so lazy xh_main writes are forbidden inside concurrent waves.
@@ -3016,7 +3034,7 @@ protected:
     void lend_stage_for_decode();
     void restore_stage_from_decode();
     void trim_stage();
-    void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
+    void resize_card_cache(int mib, bool vision_return = false);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
@@ -3097,6 +3115,7 @@ protected:
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
+    void metal_release_dev_ptr(void* p, bool nothrow = false);
     void metal_cover(int64_t end);
     struct MetalExpertSlab {
         uint8_t* base = nullptr;   // device ptr from dmalloc
@@ -3110,7 +3129,9 @@ protected:
     }
     void metal_register_slab_indirect();
     void metal_release_all_slabs();
-    size_t metal_compute_target_cache_bytes(bool for_runtime_mind, bool force_refill_cushion = false);
+    size_t metal_compute_target_cache_bytes(bool for_runtime_mind,
+                                            bool force_refill_cushion = false,
+                                            bool skip_refill_cushion = false);
     size_t metal_shrink_cache(size_t target_bytes);
     int metal_grow_cache(size_t target_bytes, int max_slabs = 0,
                          const std::function<bool()>& should_yield = {});
@@ -3132,14 +3153,21 @@ protected:
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_window_base_bytes_ = UINT64_MAX;
+    uint64_t metal_proc_fp_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_proc_fp_low_bytes_ = UINT64_MAX;
     int metal_calm_swap_samples_ = 0;
     uint64_t metal_calm_swap_last_ms_ = UINT64_MAX;
+    uint64_t metal_calm_proc_fp_anchor_bytes_ = UINT64_MAX;
+    int metal_calm_proc_fp_samples_ = 0;
+    uint64_t metal_calm_proc_fp_last_ms_ = UINT64_MAX;
     uint64_t metal_last_mid_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_shrink_ms_ = UINT64_MAX;
     uint64_t metal_last_grow_ms_ = UINT64_MAX;
     uint64_t metal_last_idle_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_growth_sample_ms_ = UINT64_MAX;
     MetalPendingFreeSnapshot metal_pending_free_{};
+    MetalVmStats metal_pre_vision_vm_{};
+    bool metal_has_pre_vision_vm_ = false;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
@@ -3511,6 +3539,7 @@ protected:
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
     int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
+    bool metal_hk_flat_prefill_active_ = false;   ///< opt-in Metal file-backed host-KV ephemeral flat prefill armed
     // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
     // others wait in seqs_, with what alloc_caches() gave them and the launches recorded with their buffers.
     struct Buf {

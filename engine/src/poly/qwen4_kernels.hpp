@@ -494,6 +494,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 #if defined(STRATA_GPU_METAL)
                    , const int32_t* merge_keys = nullptr
 #endif
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                   , bool sel_sorted = true
+#endif
                    );
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 /// Split-K sparse GQA decode attention with fused sigmoid output gate (`qg`) and Q8_1 quantization (`q8_out`).
@@ -1405,6 +1408,12 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 /// Test override for STRATA_POLY_QSA_PAIR_NVFP4: -1 = read env, 0 = force off, 1 = force on.
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
+/// Returns true when opt-in 2-query paired Q8_0 QSA prompt attention (STRATA_POLY_QSA_PAIR_Q8=1) is enabled.
+bool q4_qsa_pair_q8_enabled() noexcept;
+
+/// Test override for STRATA_POLY_QSA_PAIR_Q8: -1 = read env, 0 = force off, 1 = force on.
+void q4_qsa_pair_q8_override(int mode) noexcept;
+
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0
 /// and NVFP4 prompt prefill (`rows > 16`, `ring == 0`). Returns true if launched, false to fall back.
@@ -2181,6 +2190,15 @@ bool q4_metal_hk_claim_v2_enabled() noexcept;
 /// Test override for STRATA_METAL_HK_CLAIM_V2: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
 void set_metal_hk_claim_v2_override_for_test(int mode) noexcept;
 
+/// Opt-in Metal host-KV transactional lossless block-cache claim + AIMD prefill stepping
+/// (defers `ent` writeback in `q4_hk_claim_only_v2_kernel` until `err == 0` so overflow rollback
+/// preserves 100% of existing cache entries without wiping `ent`; STRATA_METAL_HK_CLAIM_TX=1, default OFF).
+bool q4_metal_hk_claim_tx_enabled() noexcept;
+/// Test override for STRATA_METAL_HK_CLAIM_TX: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void set_metal_hk_claim_tx_override_for_test(int mode) noexcept;
+/// Test hook to force `q4_hk_commit_kernel` GPU commit fallback even when Metal UMA `host_view` is available.
+void set_metal_hk_force_gpu_commit_for_test(bool force) noexcept;
+
 /// Opt-in Metal host-KV sorted merge keys for QSA prefill V3 MPP (STRATA_METAL_HK_MERGE_KEYS=1, default OFF).
 bool q4_metal_hk_merge_keys_enabled() noexcept;
 /// Test override for STRATA_METAL_HK_MERGE_KEYS: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
@@ -2189,11 +2207,15 @@ void set_metal_hk_merge_keys_override_for_test(int mode) noexcept;
 /// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in
 /// `S.miss_blk`, claims cache/bypass slots into `S.miss_slot`, synchronizes `stream`, checks overflow/error flags,
 /// and returns the number of missing 4-row blocks `n_miss` for the host to fill from the cold file.
-/// If `overflow_out` is non-null and bypass/claim capacity overflows, cleans `S.mark` + `ent`, sets `*overflow_out = true`,
-/// and returns -1 so callers can retry with a smaller row slice.
+/// If `overflow_out` is non-null and bypass/claim capacity overflows, cleans `S.mark` (and `ent` unless
+/// `STRATA_METAL_HK_CLAIM_TX=1`, which defers `ent` writes until `err == 0` for transactional zero-wipe rollback),
+/// sets `*overflow_out = true`, and returns -1 so callers can retry with a smaller row slice.
+/// When `used_bypass_out` is non-null, writes the bypass slot count used by the successful call (0 on error or
+/// `rows <= 0`).
 int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                       long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
-                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out = nullptr);
+                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out = nullptr,
+                      int* used_bypass_out = nullptr);
 
 /// Stage 2 of Metal hybrid file-backed host-KV block cache: resolves `-2` entries in `out_ids` using `S.mark` and
 /// `S.miss_slot`, clears `S.mark` for missed blocks, zeros next parity counters, and updates totals & clock.

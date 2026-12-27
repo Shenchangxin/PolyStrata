@@ -237,6 +237,24 @@ struct HasMultiSeqApi<T, std::void_t<
     decltype(std::declval<T&>().bind(int{}))
 >> : std::true_type {};
 
+/// Engines supporting GPU-to-GPU sequence cloning (copy_seq(from, to)).
+template<class T, class = void>
+struct HasCopySeqApi : std::false_type {};
+
+template<class T>
+struct HasCopySeqApi<T, std::void_t<
+    decltype(std::declval<T&>().copy_seq(int{}, int{}))
+>> : std::true_type {};
+
+/// Engines supporting prefix-capped GPU-to-GPU sequence cloning (copy_seq(from, to, max_rows)).
+template<class T, class = void>
+struct HasCopySeqPrefixApi : std::false_type {};
+
+template<class T>
+struct HasCopySeqPrefixApi<T, std::void_t<
+    decltype(std::declval<T&>().copy_seq(int{}, int{}, int64_t{}))
+>> : std::true_type {};
+
 /// Engines supporting releasing KV VRAM/buffers of a reset sequence.
 template<class T, class = void>
 struct HasReleaseKv : std::false_type {};
@@ -332,7 +350,16 @@ struct CacheOptions {
     uint64_t disk_identity = 0;                        ///< optional explicit model/KV fingerprint (0: auto-derived)
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
+    int64_t park_vram_mib = -1;                        ///< -1 = auto/env STRATA_PARK_VRAM_MIB; 0 = off; >0 = VRAM CoW/park cap MiB
 };
+
+inline int64_t parse_park_vram_mib_env(const char* raw) noexcept {
+    if (!raw || !*raw) return -1;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (end == raw || *end != '\0' || val < 0) return -1;
+    return static_cast<int64_t>(val);
+}
 
 /// Opt-in BCO pack-merge policy: suppress mid-read split marks (tail_mark_, periodic every, and mid-suffix
 /// turn_) during a coalesced BCO co-read when the lead sequence's own unread suffix fits within one max_rows()
@@ -376,9 +403,13 @@ public:
         active_seq_ = 0;
         slots_[0].gpu_seq = 0;
         seq_owner_[0] = 0;
+        effective_park_vram_mib_ =
+            o_.park_vram_mib >= 0 ? o_.park_vram_mib : parse_park_vram_mib_env(std::getenv("STRATA_PARK_VRAM_MIB"));
         init_poly_env();
         init_disk_tier();
     }
+
+    int64_t park_vram_mib() const noexcept { return effective_park_vram_mib_; }
     /// CoW prefix snapshots hold blocks/slabs inside the engine: they go back before the engine does.
     ~Conversations() {
         shutdown_disk_tier();
@@ -409,8 +440,12 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         int64_t best = 0;
-        for (size_t i = 0; i < slots_.size(); ++i)
-            best = std::max(best, reach(i, common(slots_[i].seq, ids), n, allow_exact));
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const int64_t c = common(slots_[i].seq, ids);
+            const int64_t r = slots_[i].batch_locked ? reach_locked_gpu(i, c, n, allow_exact)
+                                                     : reach(i, c, n, allow_exact);
+            best = std::max(best, r);
+        }
         for (const PinnedEntry& p : pinned_) {
             if (p.disk_lazy && (p.disk_path.empty() || !has_disk_pin_loader())) continue;
             const int64_t c = common(p.slot.seq, ids);
@@ -427,8 +462,10 @@ public:
                 best = std::max(best, disk_auto_reach(p, c, n, allow_exact));
                 continue;
             }
-            const int64_t f = p.cow_id != 0 ? marked(p.slot, c, n, allow_exact)
-                                            : pinned_reach(p.slot, c, n, allow_exact);
+            const int64_t f = p.cow_id != 0
+                                  ? (o_.radix_prefix ? marked_outside_image(p.slot, c, n, allow_exact)
+                                                     : marked(p.slot, c, n, allow_exact))
+                                  : pinned_reach(p.slot, c, n, allow_exact);
             best = std::max(best, f);
         }
         for (const DiskConvEntry& d : disk_convs_)
@@ -559,12 +596,13 @@ public:
             if (allow_exact_logits && !allow_exact && pos == n) {
                 resumed_logits_ = slot_logits_at(cur(), n);
             }
-            arm_radix_fork(best_lcp, pos, n);
+            arm_radix_fork(ids, best_lcp, pos, n);
             return pos;
         };
         std::vector<uint64_t> skip_disk_keys;
         std::vector<bool> skip_pin(pinned_.size(), false);
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
+        std::vector<bool> skip_locked(slots_.size(), false);
         bool skip_live_trim = false;
 #if STRATA_POLY_HAVE_DISK_STORE
         std::vector<uint64_t> skip_bcs_ids;
@@ -589,7 +627,16 @@ public:
             size_t best = cur_;
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i].batch_locked) continue;
+                if (slots_[i].batch_locked) {
+                    if (skip_locked[i]) continue;
+                    const int64_t c = common(slots_[i].seq, ids),
+                                  r = reach_locked_gpu(i, c, n, allow_exact, allow_exact_logits);
+                    if (r > at ||
+                        (r == at && r > 0 && slots_[best].batch_locked && slots_[i].stamp > slots_[best].stamp)) {
+                        best = i, at = r, same = c;
+                    }
+                    continue;
+                }
                 const int64_t c = common(slots_[i].seq, ids),
                               r = reach(i, c, n, allow_exact, !skip_live_trim, allow_exact_logits);
                 if (!multi_gpu_enabled()) {
@@ -600,7 +647,7 @@ public:
                     } else if (r == at && r > 0) {
                         const bool i_gpu = slots_[i].gpu_seq >= 0;
                         const bool b_gpu = slots_[best].gpu_seq >= 0;
-                        if ((i_gpu && !b_gpu) ||
+                        if (slots_[best].batch_locked || (i_gpu && !b_gpu) ||
                             (i_gpu == b_gpu &&
                              (i == cur_ || (best != cur_ && slots_[i].stamp > slots_[best].stamp)))) {
                             best = i, at = r, same = c;
@@ -608,6 +655,7 @@ public:
                     }
                 }
             }
+            const bool best_is_locked = (at > 0 && slots_[best].batch_locked);
             // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins; ties prefer
             // RAM-resident entries over lazy disk entries, then longer token match, then newer stamp).
             size_t best_pin = pinned_.size();
@@ -647,13 +695,22 @@ public:
                 const bool disk_only = p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id));
                 if (ephemeral_guard_ && disk_only) continue;
                 const int64_t c = common(p.slot.seq, ids);
-                const int64_t f = disk_only ? disk_auto_reach(p, c, n, allow_exact)
-                                            : (p.cow_id != 0 ? marked(p.slot, c, n, allow_exact, allow_exact_logits)
-                                                             : pinned_reach(p.slot, c, n, allow_exact, allow_exact_logits));
+                const int64_t f =
+                    disk_only ? disk_auto_reach(p, c, n, allow_exact)
+                              : (p.cow_id != 0
+                                     ? (o_.radix_prefix ? marked_outside_image(p.slot, c, n, allow_exact, allow_exact_logits)
+                                                        : marked(p.slot, c, n, allow_exact, allow_exact_logits))
+                                     : pinned_reach(p.slot, c, n, allow_exact, allow_exact_logits));
+                const bool cur_ram = !disk_only;
+                const bool best_ram = best_auto < auto_prefixes_.size() && !auto_prefixes_[best_auto].disk_lazy &&
+                                      (auto_prefixes_[best_auto].cow_id == 0 ||
+                                       cow_has(auto_prefixes_[best_auto].cow_id));
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
-                     (c > best_auto_same ||
-                      (c == best_auto_same && auto_prefixes_[i].stamp > auto_prefixes_[best_auto].stamp)))) {
+                     ((best_is_locked && cur_ram && !best_ram) ||
+                      ((!best_is_locked || cur_ram == best_ram) &&
+                       (c > best_auto_same ||
+                        (c == best_auto_same && auto_prefixes_[i].stamp > auto_prefixes_[best_auto].stamp)))))) {
                     best_auto = i;
                     best_auto_far = f;
                     best_auto_same = c;
@@ -662,6 +719,12 @@ public:
                     best_auto_same = c;
                 }
             }
+            const bool best_pin_is_ram = best_pin < pinned_.size() && !pinned_[best_pin].disk_lazy;
+            const bool best_pin_ram_tie = best_is_locked && best_pin_is_ram && best_far == at;
+            const bool best_auto_ram_tie =
+                best_is_locked && !best_pin_is_ram && best_auto < auto_prefixes_.size() &&
+                best_auto_far == at && !auto_prefixes_[best_auto].disk_lazy &&
+                (auto_prefixes_[best_auto].cow_id == 0 || cow_has(auto_prefixes_[best_auto].cow_id));
             // Dehydrated disk-backed conversations: longest match wins across all tiers; ties strictly prefer RAM.
             size_t best_disk = disk_convs_.size();
             const int64_t best_ram_or_auto = std::max(best_far, best_auto_far);
@@ -714,7 +777,7 @@ public:
                 skip_disk_keys.push_back(disk_key);
                 continue;
             }
-            if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
+            if (best_auto < auto_prefixes_.size() && (best_auto_far > best_far || best_auto_ram_tie)) {
                 ScopedValueGuard auto_load_guard(loading_auto_prefix_, best_auto);
 #if STRATA_POLY_HAVE_DISK_STORE
                 if (const int64_t got = try_bcs_disk(best_auto_far); got < 0) return abort_ephemeral();
@@ -771,7 +834,7 @@ public:
                 }
                 continue;
             }
-            if (best_pin < pinned_.size() && best_far > at) {
+            if (best_pin < pinned_.size() && (best_far > at || best_pin_ram_tie)) {
 #if STRATA_POLY_HAVE_DISK_STORE
                 if (const int64_t got = try_bcs_disk(best_far); got < 0) return abort_ephemeral();
                 else if (got > 0) return resumed(got);
@@ -825,6 +888,18 @@ public:
                 }
             }
 #endif
+            if (at > 0 && slots_[best].batch_locked) {
+                const LockedForkResult fr = fork_batch_locked_gpu(best, at);
+                if (fr == LockedForkResult::ephemeral_refused) return abort_ephemeral();
+                if (fr == LockedForkResult::retry) {
+                    skip_locked[best] = true;
+                    continue;
+                }
+                if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
+                if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0)
+                    auto_prefixes_[best_auto].stamp = clock_;
+                return resumed(at);
+            }
             const bool best_on_gpu = (best == cur_) || (multi_gpu_enabled() && slots_[best].gpu_seq >= 0);
             if (at == 0) {
                 if (!start_fresh()) return abort_ephemeral();
@@ -1064,8 +1139,11 @@ public:
     /// Always true when `o_.auto_prefix_mib <= 0`.
     bool can_admit_kv_cow_capture(int64_t at) const {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        if (o_.auto_prefix_mib <= 0) return true;
+        if (effective_park_vram_mib_ == 0) return false;
         const size_t est_cow = cow2_capture_bytes(at);
+        if (effective_park_vram_mib_ > 0 && est_cow > (static_cast<size_t>(effective_park_vram_mib_) << 20))
+            return false;
+        if (o_.auto_prefix_mib <= 0) return true;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
         if (est_cow > budget) return false;
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
@@ -1096,8 +1174,19 @@ public:
         if (!promote_deeper && !fresh_capture) return 0;
         const int64_t blk = cow2_idx_block();
         if (blk <= 0 || at <= 0 || (at % blk) != 0 || at <= cow2_min_len() || len(s) < at) return 0;
-        for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return 0;
+        if (effective_park_vram_mib_ == 0) return 0;
+        if (effective_park_vram_mib_ > 0 && cow2_has_capture_bytes()) {
+            const size_t vram_budget = static_cast<size_t>(effective_park_vram_mib_) << 20;
+            const size_t est = cow2_capture_bytes(at);
+            const size_t cur_vram = cow2_total_prefix_bytes();
+            if (est > vram_budget || cur_vram > vram_budget - est) return 0;
+        }
+        if (!o_.radix_prefix) {
+            for (int64_t i = 0; i < at; ++i)
+                if (s.seq[(size_t) i] < 0) return 0;
+        } else if (in_negative_image_span(s.seq, at)) {
+            return 0;
+        }
         const uint64_t id = cow2_capture_keep_live(at);
         if (id == 0) return 0;
         const uint64_t old_id = promote_deeper ? s.kv_cow_id : 0;
@@ -2312,8 +2401,12 @@ public:
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < minimum) return Restored::other;
         Slot& s = cur();
         if (len(s) < at) return Restored::other;
-        for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return Restored::other;
+        if (!o_.radix_prefix) {
+            for (int64_t i = 0; i < at; ++i)
+                if (s.seq[(size_t) i] < 0) return Restored::other;
+        } else if (in_negative_image_span(s.seq, at)) {
+            return Restored::other;
+        }
         prune_dead_cow_locked();
         for (PinnedEntry& p : pinned_) {
             if (stable) break;
@@ -4441,6 +4534,7 @@ private:
         for (uint64_t id : ids) cow_release(id);
     }
     bool cow2_supported() const {
+        if (effective_park_vram_mib_ == 0) return false;
         if constexpr (detail::HasKvCowPrefixApi<E>::value) return e_.supports_kv_cow_prefix();
         return false;
     }
@@ -4651,7 +4745,7 @@ private:
         bool promote_deeper = false;
         if (!already_bound) {
             if (cow2_bound_id() != 0 || !cow2_keep_live_supported()) return Restored::other;
-            const int64_t aligned_at = (at / blk) * blk;
+            const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
             if (aligned_at <= cow2_min_len() || !rows_covered_by(s, aligned_at)) return Restored::other;
             cow_len = aligned_at;
             need_capture = true;
@@ -4663,7 +4757,7 @@ private:
             if (at == s.kv_cow_len) {
                 cow_len = s.kv_cow_len;
             } else if (at > s.kv_cow_len) {
-                const int64_t aligned_at = (at / blk) * blk;
+                const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
                 if (aligned_at > s.kv_cow_len && cow2_keep_live_supported() &&
                     cow2_promote_supported() && rows_covered_by(s, aligned_at)) {
                     cow_len = aligned_at;
@@ -4673,7 +4767,7 @@ private:
                     cow_len = s.kv_cow_len;
                 }
             } else {
-                const int64_t aligned_at = (at / blk) * blk;
+                const int64_t aligned_at = align_down_outside_image_span(s.seq, at, blk);
                 if (aligned_at <= cow2_min_len()) return Restored::other;
                 cow_len = aligned_at;
             }
@@ -4712,11 +4806,17 @@ private:
         if (!need_capture) {
             id = s.kv_cow_id;
         } else {
+            if (effective_park_vram_mib_ == 0) return Restored::other;
             if (cow2_has_capture_bytes()) {
                 const size_t est_cow = cow2_capture_bytes(cow_len);
                 const size_t est_total = (est_cow > SIZE_MAX - tail_bytes) ? SIZE_MAX : (est_cow + tail_bytes);
+                if (effective_park_vram_mib_ > 0 &&
+                    est_cow > (static_cast<size_t>(effective_park_vram_mib_) << 20)) {
+                    // Prospective GPU KV-CoW slab exceeds STRATA_PARK_VRAM_MIB; fall back cleanly to host-RAM pin_auto_prefix.
+                    return Restored::other;
+                }
                 if (est_total > budget || (auto_admit && !auto_admit(est_total)) ||
-                    !fit_auto_pins(cur_blobs, est_total, keep_ptr)) {
+                    !fit_auto_pins(cur_blobs, tail_bytes, keep_ptr, 0, est_cow)) {
                     // Do not split live buffers when the prospective slab + tail cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
                     return Restored::other;
                 }
@@ -4922,15 +5022,21 @@ private:
         return total;
     }
     bool fit_auto_pins(const std::vector<const Blob*>& cur_blobs, size_t tail_bytes, size_t* keep_idx = nullptr,
-                       uint64_t cur_kv_cow_id = 0) {
+                       uint64_t cur_kv_cow_id = 0, size_t extra_vram_cow_bytes = 0) {
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1) return false;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        const size_t vram_cow_budget =
+            effective_park_vram_mib_ > 0 ? (static_cast<size_t>(effective_park_vram_mib_) << 20) : SIZE_MAX;
         size_t alone = tail_bytes;
-        if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id))
-            alone += cow2_bytes(cur_kv_cow_id);
+        size_t alone_vram_cow = extra_vram_cow_bytes;
+        if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id)) {
+            const size_t cow_sz = cow2_bytes(cur_kv_cow_id);
+            alone_vram_cow = (alone_vram_cow > SIZE_MAX - cow_sz) ? SIZE_MAX : (alone_vram_cow + cow_sz);
+        }
+        alone = (alone > SIZE_MAX - alone_vram_cow) ? SIZE_MAX : (alone + alone_vram_cow);
         for (const Blob* b : cur_blobs)
             if (b && !is_pinned_blob(b)) alone += b->bytes();
-        if (alone > budget) return false;
+        if (alone > budget || alone_vram_cow > vram_cow_budget) return false;
 
         const size_t slot_limit = (size_t) o_.auto_prefix_slots;
         const auto need_slot_evict = [&]() {
@@ -4954,7 +5060,7 @@ private:
             std::vector<const Blob*> seen;
             for (const Blob* b : cur_blobs)
                 if (b) seen.push_back(b);
-            size_t cow_total = 0;
+            size_t cow_total = extra_vram_cow_bytes;
             std::vector<uint64_t> seen_cow2;
             if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id))
                 seen_cow2.push_back(cur_kv_cow_id);
@@ -4983,11 +5089,34 @@ private:
                 if (!is_pinned_blob(b)) total += b->bytes();
             return total;
         };
-        while (projected() > budget) {
+        const auto projected_vram_cow = [&]() {
+            if (effective_park_vram_mib_ <= 0) return size_t{0};
+            std::vector<uint64_t> seen_cow2;
+            if (cur_kv_cow_id != 0 && !is_pinned_kv_cow(cur_kv_cow_id)) seen_cow2.push_back(cur_kv_cow_id);
+            for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
+                if (keep_idx && i == *keep_idx) continue;
+                const PinnedEntry& p = auto_prefixes_[i];
+                if (p.disk_lazy || p.slot.kv_cow_id == 0 || is_pinned_kv_cow(p.slot.kv_cow_id)) continue;
+                seen_cow2.push_back(p.slot.kv_cow_id);
+            }
+            std::sort(seen_cow2.begin(), seen_cow2.end());
+            seen_cow2.erase(std::unique(seen_cow2.begin(), seen_cow2.end()), seen_cow2.end());
+            size_t total = extra_vram_cow_bytes;
+            for (uint64_t id : seen_cow2) total += cow2_bytes(id);
+            return total;
+        };
+        while (true) {
+            const bool over_total = projected() > budget;
+            const bool over_vram = projected_vram_cow() > vram_cow_budget;
+            if (!over_total && !over_vram) break;
+            const bool vram_only = !over_total && over_vram;
             size_t victim = auto_prefixes_.size();
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (keep_idx && i == *keep_idx) continue;
                 if (auto_prefixes_[i].disk_lazy) continue;
+                if (vram_only &&
+                    (auto_prefixes_[i].slot.kv_cow_id == 0 || is_pinned_kv_cow(auto_prefixes_[i].slot.kv_cow_id)))
+                    continue;
                 if (victim == auto_prefixes_.size() || auto_prefixes_[i].stamp < auto_prefixes_[victim].stamp)
                     victim = i;
             }
@@ -5410,12 +5539,27 @@ private:
         extra_marks_.clear();
     }
 
+    static bool in_negative_image_span(const std::vector<int32_t>& seq, int64_t pos) noexcept {
+        return pos > 0 && pos < (int64_t) seq.size() && seq[(size_t) (pos - 1)] < 0 && seq[(size_t) pos] < 0;
+    }
+
+    static int64_t align_down_outside_image_span(const std::vector<int32_t>& seq, int64_t pos, int64_t blk) noexcept {
+        if (blk <= 0 || pos <= 0) return 0;
+        int64_t a = (pos / blk) * blk;
+        while (a > 0 && in_negative_image_span(seq, a)) a -= blk;
+        return std::max<int64_t>(0, a);
+    }
+
     int64_t best_lcp_locked(const std::vector<int32_t>& ids) const {
         const int64_t n = (int64_t) ids.size();
         if (n <= 1) return 0;
+        const bool include_locked_gpu = o_.radix_prefix && multi_gpu_enabled() && detail::HasCopySeqApi<E>::value;
         int64_t best = 0;
-        for (const Slot& s : slots_)
-            if (!s.batch_locked && !s.seq.empty()) best = std::max(best, common(s.seq, ids));
+        for (const Slot& s : slots_) {
+            if (s.seq.empty()) continue;
+            if (s.batch_locked && !(include_locked_gpu && !s.bco_pending && s.gpu_seq >= 0)) continue;
+            best = std::max(best, common(s.seq, ids));
+        }
         for (const PinnedEntry& p : pinned_)
             if (!p.slot.seq.empty()) best = std::max(best, common(p.slot.seq, ids));
         for (const PinnedEntry& p : auto_prefixes_) {
@@ -5428,28 +5572,32 @@ private:
         return std::min<int64_t>(best, n - 1);
     }
 
-    void arm_radix_fork(int64_t best_lcp, int64_t resumed_at, int64_t n) {
+    void arm_radix_fork(const std::vector<int32_t>& ids, int64_t best_lcp, int64_t resumed_at, int64_t n) {
         const int64_t min_delta = std::max<int64_t>(o_.radix_fork_min, 1);
-        if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at &&
-            best_lcp - resumed_at >= min_delta && best_lcp < n - 1) {
-            int64_t target = best_lcp;
-            if (cow2_supported()) {
-                const int64_t blk = cow2_idx_block();
-                if (blk > 1) {
-                    const int64_t cand = (best_lcp / blk) * blk;
-                    if (cand > resumed_at && cand - resumed_at >= min_delta && cand > cow2_min_len()) {
-                        target = cand;
+        if (o_.radix_prefix && o_.checkpoints > 0 && best_lcp > resumed_at && best_lcp < n - 1) {
+            int64_t lcp = best_lcp;
+            while (lcp > resumed_at && in_negative_image_span(ids, lcp)) --lcp;
+            if (lcp > resumed_at && lcp - resumed_at >= min_delta && !in_negative_image_span(ids, lcp)) {
+                int64_t target = lcp;
+                if (cow2_supported()) {
+                    const int64_t blk = cow2_idx_block();
+                    if (blk > 1) {
+                        const int64_t cand = align_down_outside_image_span(ids, lcp, blk);
+                        if (cand > resumed_at && cand - resumed_at >= min_delta && cand > cow2_min_len()) {
+                            target = cand;
+                        }
                     }
                 }
+                fork_ = target;
             }
-            fork_ = target;
         }
         if (radix_tail_mark_active() && n >= 4096) {
             int64_t tp = ((n - 1) / 256) * 256;
             if ((n - 1) - tp < 16) tp -= 256;
+            tp = align_down_outside_image_span(ids, tp, 256);
             if (tp >= 256 && tp < n - 1) tail_mark_ = tp;
             if (o_.every > 0) {
-                const int64_t te = ((n - 2) / o_.every) * o_.every;
+                const int64_t te = align_down_outside_image_span(ids, n - 2, o_.every);
                 if (te > 0 && te < n - 1) tail_every_ = te;
             }
         }
@@ -5518,11 +5666,18 @@ private:
             if (n > same || (n == same && (allow_exact || (allow_exact_logits && slot_logits_at(s, n) != nullptr))))
                 return same;   // live on GPU right there
         }
-        const int64_t m = marked(s, same, n, allow_exact, allow_exact_logits);
+        const int64_t m = o_.radix_prefix ? marked_outside_image(s, same, n, allow_exact, allow_exact_logits)
+                                          : marked(s, same, n, allow_exact, allow_exact_logits);
         int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
-        if (stateless_kv() && lim >= kStatelessMinMatch) {
-            if (gpu_live) return std::max(m, std::min(len(s), lim));
-            return std::max(m, std::min(saved_rows(s), lim));
+        if (stateless_kv()) {
+            int64_t slim = lim;
+            if (o_.radix_prefix) {
+                while (slim > 0 && in_negative_image_span(s.seq, slim)) --slim;
+            }
+            if (slim >= kStatelessMinMatch) {
+                if (gpu_live) return std::max(m, std::min(len(s), slim));
+                return std::max(m, std::min(saved_rows(s), slim));
+            }
         }
         if (allow_live_trim && i == cur_ && o_.checkpoints > 0 && e_.state_bytes() > 0) {
             // Never live-rewind into the middle of a contiguous negative-token image span.
@@ -5540,14 +5695,46 @@ private:
         }
         return m;
     }
+    // Read-only reach for an active `batch_locked` GPU-resident slot under Radix prefix + multi-GPU + copy_seq.
+    // Never returns the live tip unless explicitly checkpointed (or stateless KV) and never live-trims the locked slot.
+    int64_t reach_locked_gpu(size_t i, int64_t same, int64_t n, bool allow_exact = false,
+                             bool allow_exact_logits = false) const {
+        if (!o_.radix_prefix || !multi_gpu_enabled() || !detail::HasCopySeqApi<E>::value) return 0;
+        const Slot& s = slots_[i];
+        if (!s.batch_locked || s.bco_pending || s.gpu_seq < 0 || s.seq.empty()) return 0;
+        const int64_t m = marked_outside_image(s, same, n, allow_exact, allow_exact_logits);
+        if (stateless_kv()) {
+            int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            while (lim > 0 && in_negative_image_span(s.seq, lim)) --lim;
+            if (lim >= kStatelessMinMatch) return std::max(m, std::min(len(s), lim));
+        }
+        return m;
+    }
     int64_t pinned_reach(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
                          bool allow_exact_logits = false) const {
-        int64_t f = marked(s, same, n, allow_exact, allow_exact_logits);
+        int64_t f = o_.radix_prefix ? marked_outside_image(s, same, n, allow_exact, allow_exact_logits)
+                                    : marked(s, same, n, allow_exact, allow_exact_logits);
         if (stateless_kv()) {
-            const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
+            if (o_.radix_prefix) {
+                while (lim > 0 && in_negative_image_span(s.seq, lim)) --lim;
+            }
             if (lim >= kStatelessMinMatch) f = std::max(f, std::min(saved_rows(s), lim));
         }
         return f;
+    }
+    // Like marked(), but skips any checkpoint positioned inside a contiguous negative-token image span.
+    static int64_t marked_outside_image(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
+                                        bool allow_exact_logits = false) {
+        int64_t at = 0;
+        const int64_t lim = (allow_exact || allow_exact_logits) ? std::min(same, n) : std::min(same, n - 1);
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos > lim) continue;
+            if (m.pos == n && !allow_exact && (!allow_exact_logits || !m.logits)) continue;
+            if (in_negative_image_span(s.seq, m.pos)) continue;
+            at = m.pos;
+        }
+        return at;
     }
     // The last checkpoint of s a prompt of n tokens can be taken up from, when they start with `same` tokens alike.
     static int64_t marked(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
@@ -7882,14 +8069,15 @@ private:
 
         for (size_t i = 0; i < pinned_.size(); ++i) {
             const PinnedEntry& p = pinned_[i];
-            if (p.disk_lazy || p.slot.seq.empty()) continue;
+            if (p.disk_lazy || p.slot.seq.empty() || has_image_tokens(p.slot)) continue;
             const int64_t c = common(p.slot.seq, ids);
             const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
             consider(BcoPrefixSource::pinned, i, p.slot, r, p.stamp);
         }
         for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
             const PinnedEntry& p = auto_prefixes_[i];
-            if (p.disk_lazy || p.stable_decision || p.cow_id != 0 || p.slot.seq.empty()) continue;
+            if (p.disk_lazy || p.stable_decision || p.cow_id != 0 || p.slot.seq.empty() || has_image_tokens(p.slot))
+                continue;
             const int64_t c = common(p.slot.seq, ids);
             const int64_t r = pinned_reach(p.slot, c, n, /*allow_exact=*/false, /*allow_exact_logits=*/false);
             consider(BcoPrefixSource::auto_prefix, i, p.slot, r, p.stamp);
@@ -8109,6 +8297,129 @@ private:
         return {victim, phys};
     }
 
+    enum class LockedForkResult {
+        ok,
+        retry,
+        ephemeral_refused,
+    };
+
+    // Non-destructive read-only fork from an active `batch_locked` GPU-resident slot at checkpoint `at`
+    // onto a fresh physical GPU sequence via `copy_seq` + `load_state`. Leaves `slots_[best]` and `src_seq` untouched.
+    LockedForkResult fork_batch_locked_gpu(size_t best, int64_t at) {
+        if constexpr (!detail::HasCopySeqApi<E>::value) {
+            (void) best;
+            (void) at;
+            return LockedForkResult::retry;
+        } else {
+            const Clock::time_point t0 = Clock::now();
+            drain_pending_kv_cow_releases_locked();
+            if (!o_.radix_prefix || !multi_gpu_enabled() || best >= slots_.size()) return LockedForkResult::retry;
+            const Slot& src = slots_[best];
+            if (!src.batch_locked || src.bco_pending || src.gpu_seq < 0 || at <= 0 || at > len(src) ||
+                in_negative_image_span(src.seq, at))
+                return LockedForkResult::retry;
+
+            const int src_seq = src.gpu_seq;
+            const size_t sb = e_.state_bytes();
+            BlobPtr state_keep;
+            if (sb > 0) {
+                for (const Checkpoint& m : src.marks) {
+                    if (m.pos == at && m.state && m.state->bytes() == sb) {
+                        state_keep = m.state;
+                        break;
+                    }
+                }
+                if (!state_keep) return LockedForkResult::retry;
+            }
+            std::vector<int32_t> fork_seq(src.seq.begin(), src.seq.begin() + (std::ptrdiff_t) at);
+            const int64_t fork_prompt = std::min(src.prompt, at);
+            std::vector<Checkpoint> fork_marks;
+            fork_marks.reserve(src.marks.size());
+            for (const Checkpoint& m : src.marks)
+                if (m.pos <= at) fork_marks.push_back(m);
+            const int64_t fork_last_prefix = (src.last_prefix > 0 && src.last_prefix <= at) ? src.last_prefix : -1;
+            const int64_t fork_last_fork = (src.last_fork > 0 && src.last_fork <= at) ? src.last_fork : -1;
+
+            const auto [dst_idx, dst_seq] = acquire_gpu_slot_for_new_conv(best);
+            if (dst_seq < 0 || dst_seq == src_seq) {
+                return ephemeral_refused_ ? LockedForkResult::ephemeral_refused : LockedForkResult::retry;
+            }
+
+            cur_ = dst_idx;
+            bind_seq(dst_seq);
+
+            struct ForkRollbackGuard {
+                Conversations& self;
+                size_t dst_idx;
+                int dst_seq;
+                bool armed = true;
+                ~ForkRollbackGuard() noexcept {
+                    if (!armed) return;
+                    self.clear_slot_keep_gpu(dst_idx);
+                    try {
+                        self.bind_seq(dst_seq);
+                        self.e_.reset();
+                    } catch (...) {}
+                }
+            } rollback_guard{*this, dst_idx, dst_seq};
+
+            ScopedValueGuard slot_load_guard(loading_slot_, dst_idx);
+            try {
+                if constexpr (detail::HasCopySeqPrefixApi<E>::value) {
+                    e_.copy_seq(src_seq, dst_seq, at);
+                } else {
+                    e_.copy_seq(src_seq, dst_seq);
+                }
+                bind_seq(dst_seq);
+                if constexpr (requires(const E& e) { e.pos(); }) {
+                    if (e_.pos() < at) return LockedForkResult::retry;
+                }
+                static constexpr uint8_t kEmptyState = 0;
+                timed_load_state(state_keep ? state_keep->data() : &kEmptyState, at);
+                if constexpr (requires(const E& e) { e.pos(); }) {
+                    if (e_.pos() != at) return LockedForkResult::retry;
+                }
+            } catch (const std::exception& ex) {
+                if (o_.recoverable_load_error && o_.recoverable_load_error(ex)) {
+                    return LockedForkResult::retry;
+                }
+                throw;
+            }
+
+            Slot c;
+            KvCowSlotGuard c_cow_guard{*this, c};
+            c.seq = std::move(fork_seq);
+            c.prompt = fork_prompt;
+            c.lineage_id = ++next_lineage_;
+            c.marks = std::move(fork_marks);
+            while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
+            if (fork_last_prefix > 0 && has_mark(c, fork_last_prefix)) c.last_prefix = fork_last_prefix;
+            if (fork_last_fork > 0 && has_mark(c, fork_last_fork)) c.last_fork = fork_last_fork;
+            if (cow2_supported()) {
+                const uint64_t bid = cow2_bound_id();
+                if (bid != 0) {
+                    const int64_t blen = detail::HasKvCowBoundLenApi<E>::value ? cow2_bound_len() : at;
+                    if (blen <= 0 || blen > at || !cow2_has(bid) || !cow2_retain(bid)) {
+                        return LockedForkResult::retry;
+                    }
+                    c.kv_cow_id = bid;
+                    c.kv_cow_len = blen;
+                }
+            }
+            ensure_stateless_mark(c, at);
+            c.stamp = clock_;
+
+            c_cow_guard.armed = false;
+            rollback_guard.armed = false;
+            assign_slot_keep_gpu(cur_, std::move(c));
+            cur_fresh_ = true;
+            reused_branch_ = at;
+            last_trace_.branch_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            say("restored", at, t0, slots_.size(), " (branched active)");
+            return LockedForkResult::ok;
+        }
+    }
+
     // Slot i takes the engine, with its rows before `need` back in the caches.  The conversation that leaves is
     // parked if it can be.  Rows that both have from the same blob are in the caches already.
     bool enter(size_t i, int64_t need) {
@@ -8223,8 +8534,16 @@ private:
             int64_t existing_cov = 0;
             if (!reusing) {
                 if (!s.rows.empty()) return false;
-                const int64_t aligned_at = (at / blk) * blk;
+                if (effective_park_vram_mib_ == 0) return false;
+                const int64_t aligned_at =
+                    o_.radix_prefix ? align_down_outside_image_span(s.seq, at, blk) : (at / blk) * blk;
                 if (aligned_at <= cow2_min_len()) return false;
+                if (effective_park_vram_mib_ > 0 && cow2_has_capture_bytes()) {
+                    const size_t vram_budget = static_cast<size_t>(effective_park_vram_mib_) << 20;
+                    const size_t est = cow2_capture_bytes(aligned_at);
+                    const size_t cur_vram = cow2_total_prefix_bytes();
+                    if (est > vram_budget || cur_vram > vram_budget - est) return false;
+                }
                 cow_len = aligned_at;
                 existing_cov = cow_len;
             } else {
@@ -9692,6 +10011,7 @@ private:
     bool reclaiming_gpu_kv_ = false;
     int protected_gpu_seq_ = -1;
     uint64_t next_lock_gen_ = 0;
+    int64_t effective_park_vram_mib_ = -1;
 };
 
 }  // namespace strata::poly

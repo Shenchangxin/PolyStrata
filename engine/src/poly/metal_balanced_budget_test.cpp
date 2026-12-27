@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 
 using namespace strata::poly;
 
@@ -1097,6 +1098,760 @@ void test_dq_store_release_tier_gate() {
     }
 }
 
+void test_elastic_vision_return_and_refill_cushion() {
+    // 1. metal_elastic_vision_skip_cushion_calc and metal_elastic_vision_return_bytes_calc guards:
+    //    strictly scoped to vision_return=true, <= 24 GiB (is_small_ram_tier=true), old_ext > new_ext,
+    //    vm_valid=true, non-critical pressure (NORMAL/WARN only), swap < calm ceiling, and post-shrink
+    //    wired baseline delta capped at (old_ext - new_ext).
+    const size_t ext_1g = size_t(1024) * MiB;
+    const uint64_t pre_wired = uint64_t(5176) * MiB;
+    const uint64_t calm_swap = uint64_t(2000) * MiB;
+    const uint64_t warn_ceil = metal_calm_swap_ceiling(kMetalVmPressureWarn);
+    const uint64_t norm_ceil = metal_calm_swap_ceiling(kMetalVmPressureNormal);
+
+    // Non-vision POST /v1/vram (vision_return=false) -> 0 credit, skip_cushion=false (byte-identical).
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, false, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, false, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // > 24 GiB (is_small_ram_tier=false) -> 0 credit, skip_cushion=false (byte-identical).
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, false, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, false, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Unknown pressure (0), CRITICAL (4), and invalid VM counters -> 0 credit, skip_cushion=false.
+    for (uint32_t bad_p : {0u, kMetalVmPressureCritical}) {
+        CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, bad_p, calm_swap));
+        CHECK(metal_elastic_vision_return_bytes_calc(
+                  ext_1g, 0, true, true, true, bad_p, calm_swap,
+                  true, pre_wired, pre_wired + ext_1g) == 0);
+    }
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, false, kMetalVmPressureNormal, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, false, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Swap >= pressure-aware calm ceiling -> 0 credit, skip_cushion=false.
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureNormal, norm_ceil));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, norm_ceil,
+              true, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Idempotent repeat / vision start (old_ext <= new_ext) -> 0 credit, skip_cushion=false.
+    CHECK(!metal_elastic_vision_skip_cushion_calc(ext_1g, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(0, 0, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(0, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+    CHECK(!metal_elastic_vision_skip_cushion_calc(
+        size_t(512) * MiB, ext_1g, true, true, true, kMetalVmPressureNormal, calm_swap));
+
+    // Missing pre-vision baseline (has_pre_vision_vm=false) -> 0 credit, while skip_cushion stays true.
+    CHECK(metal_elastic_vision_skip_cushion_calc(ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap));
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap,
+              false, pre_wired, pre_wired + ext_1g) == 0);
+
+    // Clean exit (post_exit_wired_bytes <= pre_vision_wired_bytes) -> 0 credit (no double-count), skip_cushion=true.
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired) == 0);
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired - size_t(128) * MiB) == 0);
+
+    // Partial lag (+782 MiB wired delta vs 1024 MiB ask) -> returns exact 782 MiB (never over-credits 1024 MiB).
+    const size_t lag_782 = size_t(782) * MiB;
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, calm_swap,
+              true, pre_wired, pre_wired + lag_782) == lag_782);
+
+    // Full lag (+1400 MiB wired delta vs 1024 MiB ask) -> capped strictly at old_ext - new_ext (1024 MiB).
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureNormal, calm_swap,
+              true, pre_wired, pre_wired + size_t(1400) * MiB) == ext_1g);
+    CHECK(metal_elastic_vision_return_bytes_calc(
+              ext_1g, 0, true, true, true, kMetalVmPressureWarn, warn_ceil - 1,
+              true, pre_wired, pre_wired + ext_1g) == ext_1g);
+
+    // 2. metal_apply_refill_cushion_calc: legacy (-256 MiB), skip (0 loss), and cache_limit clamp.
+    const size_t held = size_t(1024) * MiB;
+    const size_t target = size_t(3072) * MiB;
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, false, false) ==
+          target - kMetalRefillCushionBytes);
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, false, true) == target);
+    CHECK(metal_apply_refill_cushion_calc(target, held, SIZE_MAX, true, true) == target);
+    CHECK(metal_apply_refill_cushion_calc(target, held, size_t(2500) * MiB, false, false) ==
+          size_t(2500) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(target, held, size_t(2500) * MiB, false, true) ==
+          size_t(2500) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, false, false) ==
+          size_t(400) * MiB);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, true, false) ==
+          size_t(400) * MiB - kMetalRefillCushionBytes);
+    CHECK(metal_apply_refill_cushion_calc(size_t(400) * MiB, 0, SIZE_MAX, true, true) ==
+          size_t(400) * MiB);
+
+    // 3. Full 16 GiB elastic-vision return replay with stale XNU wired + compressor > 65%:
+    //    returned_ext pending-free snapshot + skip_refill_cushion=true restores full pre-vision capacity.
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t base_host_res = size_t(1536) * MiB;
+    constexpr size_t non_cache = size_t(3200) * MiB;
+    constexpr size_t old_ext = size_t(1024) * MiB;
+    constexpr size_t new_ext = 0;
+    const size_t cap16 = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureWarn);
+    const size_t pre_vision_target = cap16 - non_cache;
+    const size_t held_with_vision = metal_effective_small_cap_calc(cap16, old_ext) - non_cache;
+    CHECK(pre_vision_target - held_with_vision == old_ext);
+
+    // Stale XNU VM right after vision child exits: wired (6200) + comp (4800) = 11000 MiB (> 65% of 16 GiB = 10649 MiB),
+    // file_backed = 1200 MiB (< host_reserve 1536 MiB), reclaimable = 2600 MiB.
+    // Legacy falls back strictly to file_backed (1200 MiB) because wired + comp > 65%, losing cache capacity.
+    const MetalVmSample stale_vm{6200 * MiB, 4800 * MiB, 2600 * MiB, calm_swap, true, kMetalVmPressureWarn, 0};
+    const size_t legacy_avail = *metal_small_ram_avail_from_vm_calc(
+        1200 * MiB, total_16g, stale_vm.wired_bytes, stale_vm.reclaimable_bytes,
+        stale_vm.compressor_bytes, stale_vm.swap_used_bytes, stale_vm.pressure_level);
+    CHECK(legacy_avail == 1200 * MiB);
+    const size_t legacy_host_room =
+        legacy_avail + held_with_vision > base_host_res ? (legacy_avail + held_with_vision) - base_host_res : 0;
+    const size_t legacy_target = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, legacy_host_room), held_with_vision, SIZE_MAX, false, false);
+    CHECK(legacy_target < held_with_vision);
+    CHECK(legacy_target < pre_vision_target);
+
+    // With pre-vision baseline wired = 5176 MiB (1024 MiB lower than stale post-exit 6200 MiB):
+    // returned_ext = 1024 MiB drops effective wired+comp to 9976 MiB (<= 65%) and raises reclaimable to 3624 MiB,
+    // so host_room exceeds pre_vision_target; skip_refill_cushion=false still loses 256 MiB,
+    // while skip_refill_cushion=true restores exact pre_vision_target (0 MiB loss).
+    const bool skip_cushion = metal_elastic_vision_skip_cushion_calc(
+        old_ext, new_ext, /*is_small_ram_tier=*/true, /*vision_return=*/true,
+        stale_vm.valid, stale_vm.pressure_level, stale_vm.swap_used_bytes);
+    CHECK(skip_cushion);
+    const size_t returned_ext = metal_elastic_vision_return_bytes_calc(
+        old_ext, new_ext, /*is_small_ram_tier=*/true, /*vision_return=*/true,
+        stale_vm.valid, stale_vm.pressure_level, stale_vm.swap_used_bytes,
+        /*has_pre_vision_vm=*/true, pre_wired, stale_vm.wired_bytes);
+    CHECK(returned_ext == old_ext);
+    const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+        MetalPendingFreeSnapshot{}, returned_ext, /*pageable_freed_bytes=*/0, 1200 * MiB, stale_vm);
+    const auto avail_credited = metal_avail_with_pending_free_calc(
+        1200 * MiB, total_16g, total_16g, stale_vm, /*use_small_ram_vm=*/true, snap);
+    CHECK(avail_credited.has_value());
+    const size_t credited_host_total = size_t(*avail_credited) + held_with_vision;
+    const size_t credited_host_room =
+        credited_host_total > base_host_res ? credited_host_total - base_host_res : 0;
+    CHECK(credited_host_room >= pre_vision_target);
+    const size_t credited_with_cushion = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, credited_host_room), held_with_vision, SIZE_MAX, false, /*skip=*/false);
+    CHECK(credited_with_cushion == pre_vision_target - kMetalRefillCushionBytes);
+    const size_t restored_target = metal_apply_refill_cushion_calc(
+        std::min(pre_vision_target, credited_host_room), held_with_vision, SIZE_MAX, false, skip_cushion);
+    CHECK(restored_target == pre_vision_target);
+}
+
+void test_proc_fp_growth_thresholds_and_failsafe() {
+    constexpr uint64_t base_fp = 6000 * MiB;
+
+    // 1. Missing / uninitialized proc_phys_footprint MUST fail-safe conservative (true).
+    {
+        MetalVmSample invalid_fp{4000 * MiB, 2000 * MiB, 6000 * MiB, 5000 * MiB, true, kMetalVmPressureWarn, 0};
+        CHECK(!invalid_fp.proc_phys_footprint_valid);
+        CHECK(metal_proc_fp_is_growing_calc(invalid_fp, base_fp, base_fp));
+        invalid_fp.proc_phys_footprint_bytes = base_fp;
+        CHECK(metal_proc_fp_is_growing_calc(invalid_fp, base_fp, base_fp));
+
+        MetalVmSample valid_fp = invalid_fp;
+        valid_fp.proc_phys_footprint_valid = true;
+        // Uninitialized prev baseline (UINT64_MAX) -> conservative true even if low == curr.
+        CHECK(metal_proc_fp_is_growing_calc(valid_fp, UINT64_MAX, base_fp));
+        CHECK(metal_proc_fp_is_growing_calc(valid_fp, UINT64_MAX, UINT64_MAX));
+        // Default MetalMindInput keeps proc_fp_growing == true for full backward compatibility.
+        CHECK(MetalMindInput{}.proc_fp_growing);
+    }
+
+    // 2. Exact single-interval jump boundary: +64 MiB (false) vs +64 MiB + 1 (true).
+    {
+        MetalVmSample vm{};
+        vm.valid = true;
+        vm.proc_phys_footprint_valid = true;
+
+        vm.proc_phys_footprint_bytes = base_fp;
+        CHECK(!metal_proc_fp_is_growing_calc(vm, base_fp, base_fp));
+
+        vm.proc_phys_footprint_bytes = base_fp + kMetalProcFpJumpBytes;
+        CHECK(!metal_proc_fp_is_growing_calc(vm, base_fp, base_fp));
+
+        vm.proc_phys_footprint_bytes = base_fp + kMetalProcFpJumpBytes + 1;
+        CHECK(metal_proc_fp_is_growing_calc(vm, base_fp, base_fp));
+
+        // low == UINT64_MAX still enforces the single-interval jump guard without creep false positives.
+        vm.proc_phys_footprint_bytes = base_fp + kMetalProcFpJumpBytes;
+        CHECK(!metal_proc_fp_is_growing_calc(vm, base_fp, UINT64_MAX));
+        vm.proc_phys_footprint_bytes = base_fp + kMetalProcFpJumpBytes + 1;
+        CHECK(metal_proc_fp_is_growing_calc(vm, base_fp, UINT64_MAX));
+    }
+
+    // 3. Exact slow cumulative creep boundary: +32 MiB * 4 = +128 MiB (false) vs +128 MiB + 1 (true).
+    {
+        MetalVmSample vm{};
+        vm.valid = true;
+        vm.proc_phys_footprint_valid = true;
+
+        uint64_t prev = base_fp;
+        for (int step = 1; step <= 4; ++step) {
+            vm.proc_phys_footprint_bytes = base_fp + uint64_t(step) * (32 * MiB);
+            CHECK(!metal_proc_fp_is_growing_calc(vm, prev, base_fp));
+            prev = vm.proc_phys_footprint_bytes;
+        }
+        // One more byte above +128 MiB creep (even with a 1-byte single-interval delta) trips true!
+        vm.proc_phys_footprint_bytes = base_fp + kMetalProcFpCreepBytes + 1;
+        CHECK(metal_proc_fp_is_growing_calc(vm, prev, base_fp));
+    }
+
+    // 4. Footprint drop after free (curr < prev and/or curr < low) and near-UINT64_MAX overflow safety.
+    {
+        MetalVmSample vm{};
+        vm.valid = true;
+        vm.proc_phys_footprint_valid = true;
+
+        vm.proc_phys_footprint_bytes = base_fp - 512 * MiB;
+        CHECK(!metal_proc_fp_is_growing_calc(vm, base_fp, base_fp));
+        CHECK(!metal_proc_fp_is_growing_calc(vm, base_fp, base_fp - 128 * MiB));
+
+        vm.proc_phys_footprint_bytes = UINT64_MAX - 1;
+        CHECK(!metal_proc_fp_is_growing_calc(vm, UINT64_MAX - 10, UINT64_MAX - 20));
+    }
+}
+
+void test_external_swap_burst_proc_fp_guard_and_invariants() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t metal_rec_max = size_t(12) * GiB;
+    constexpr size_t non_cache_metal = size_t(2650) * MiB;
+    constexpr size_t host_own = size_t(150) * MiB;  // non_cache total = 2800 MiB
+    const size_t hres16 = metal_host_reserve_for_ram_calc(total_16g);
+
+    auto make_16g = [&](size_t held, uint64_t swap_used, uint32_t pressure, uint64_t comp_bytes,
+                        uint64_t proc_fp_bytes, bool proc_fp_valid = true) {
+        MetalMindInput in{};
+        in.held_cache_bytes = held;
+        in.metal_allocated_bytes = non_cache_metal + held;
+        in.free_vram_bytes = metal_rec_max - in.metal_allocated_bytes;
+        in.reserve_bytes = size_t(512) * MiB;
+        in.base_host_reserve_bytes = hres16;
+        in.total_ram_bytes = total_16g;
+        in.vm = {3200 * MiB, comp_bytes, 6000 * MiB, swap_used, true, pressure, 0, proc_fp_bytes, proc_fp_valid};
+        in.host_avail_bytes = 6000 * MiB;
+        in.host_footprint_bytes = host_own;
+        in.allow_grow = true;
+        in.mid_gen = false;
+        in.growth_samples = 1;
+        in.growth_sample_due = true;
+        return in;
+    };
+
+    // 1a. 16 GiB Mac external-swap replay A: swap 6485 -> 6807 MiB (+322 MiB), pressure=2 (WARN),
+    //     swap_growing=true, severe_swap_thrash=true, held=3957 MiB, proc_fp flat -> proc_fp_growing=false.
+    //     MUST NOT falsely shrink-cap, AND allow_grow=true MUST NOT grow during external swap_growing=true!
+    {
+        const uint64_t fp_base = 6700 * MiB;
+        MetalMindInput case_a = make_16g(size_t(3957) * MiB, 6807 * MiB, kMetalVmPressureWarn, 3000 * MiB, fp_base);
+        case_a.swap_growing = true;
+        case_a.severe_swap_thrash = true;
+        case_a.proc_fp_growing = metal_proc_fp_is_growing_calc(case_a.vm, fp_base, fp_base);
+        CHECK(!case_a.proc_fp_growing);
+
+        const MetalMindResult r_guard = metal_evaluate_mind_calc(case_a);
+        CHECK(r_guard.action == MetalMindAction::None);
+        CHECK(std::strcmp(r_guard.reason, "vm-pressure") == 0);
+        CHECK(r_guard.next_growth_samples == 0);
+
+        // Even with lower held cache (ample grow headroom), external swap_growing=true still pauses growth.
+        MetalMindInput case_a_under = case_a;
+        case_a_under.held_cache_bytes = size_t(2000) * MiB;
+        case_a_under.metal_allocated_bytes = non_cache_metal + case_a_under.held_cache_bytes;
+        case_a_under.free_vram_bytes = metal_rec_max - case_a_under.metal_allocated_bytes;
+        const MetalMindResult r_no_grow = metal_evaluate_mind_calc(case_a_under);
+        CHECK(r_no_grow.action == MetalMindAction::None);
+        CHECK(std::strcmp(r_no_grow.reason, "vm-pressure") == 0);
+        CHECK(r_no_grow.next_growth_samples == 0);
+
+        // Contrast: with proc_fp_growing=true (pre-fix behavior / own footprint growth), shrink-cap fires.
+        MetalMindInput case_a_own = case_a;
+        case_a_own.proc_fp_growing = true;
+        const MetalMindResult r_own = metal_evaluate_mind_calc(case_a_own);
+        CHECK(r_own.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_own.reason, "shrink-cap") == 0);
+        CHECK(r_own.cap_clamped);
+    }
+
+    // 1b. 16 GiB Mac external-swap replay B: swap 5063 -> 5558 MiB (+495 MiB), pressure=2 (WARN),
+    //     swap_growing=true, severe_swap_thrash=true, held=4225 MiB, proc_fp flat -> proc_fp_growing=false.
+    {
+        const uint64_t fp_base = 6950 * MiB;
+        MetalMindInput case_b = make_16g(size_t(4225) * MiB, 5558 * MiB, kMetalVmPressureWarn, 2800 * MiB, fp_base);
+        case_b.swap_growing = true;
+        case_b.severe_swap_thrash = true;
+        case_b.proc_fp_growing = metal_proc_fp_is_growing_calc(case_b.vm, fp_base, fp_base);
+        CHECK(!case_b.proc_fp_growing);
+
+        const MetalMindResult r_guard = metal_evaluate_mind_calc(case_b);
+        CHECK(r_guard.action == MetalMindAction::None);
+        CHECK(std::strcmp(r_guard.reason, "vm-pressure") == 0);
+        CHECK(r_guard.next_growth_samples == 0);
+
+        // Contrast: if own footprint grew, shrink-cap fires and slashes cap down to -2 GiB trim.
+        MetalMindInput case_b_own = case_b;
+        case_b_own.proc_fp_growing = true;
+        const MetalMindResult r_own = metal_evaluate_mind_calc(case_b_own);
+        CHECK(r_own.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_own.reason, "shrink-cap") == 0);
+        CHECK(r_own.cap_clamped);
+    }
+
+    // 2. Own footprint growing (> 64 MiB single jump OR > 128 MiB creep) alongside swap_growing / severe_swap_thrash
+    //    MUST still trigger shrink-cap normally.
+    {
+        const uint64_t fp_base = 6700 * MiB;
+        MetalMindInput jump_in = make_16g(size_t(3957) * MiB, 6807 * MiB, kMetalVmPressureWarn, 3000 * MiB,
+                                          fp_base + kMetalProcFpJumpBytes + 1);
+        jump_in.swap_growing = true;
+        jump_in.severe_swap_thrash = true;
+        jump_in.proc_fp_growing = metal_proc_fp_is_growing_calc(jump_in.vm, fp_base, fp_base);
+        CHECK(jump_in.proc_fp_growing);
+        const MetalMindResult r_jump = metal_evaluate_mind_calc(jump_in);
+        CHECK(r_jump.action == MetalMindAction::Shrink && std::strcmp(r_jump.reason, "shrink-cap") == 0);
+
+        MetalMindInput creep_in = make_16g(size_t(3957) * MiB, 6807 * MiB, kMetalVmPressureWarn, 3000 * MiB,
+                                           fp_base + kMetalProcFpCreepBytes + 1);
+        creep_in.swap_growing = true;
+        creep_in.severe_swap_thrash = true;
+        creep_in.proc_fp_growing = metal_proc_fp_is_growing_calc(creep_in.vm, fp_base + 100 * MiB, fp_base);
+        CHECK(creep_in.proc_fp_growing);
+        const MetalMindResult r_creep = metal_evaluate_mind_calc(creep_in);
+        CHECK(r_creep.action == MetalMindAction::Shrink && std::strcmp(r_creep.reason, "shrink-cap") == 0);
+    }
+
+    // 3. XNU CRITICAL pressure (4) with proc_fp_growing == false MUST still shrink unconditionally (>= 1..2 GiB),
+    //    even during mid_gen == true and shrink_cooldown == true.
+    {
+        const size_t base_cap16 = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureNormal);
+        const size_t non_cache_total = non_cache_metal + host_own;
+
+        // 3a. Low swap (1 GiB): CRITICAL applies >= 1 GiB min trim.
+        MetalMindInput crit_lo = make_16g(base_cap16 - non_cache_total, 1 * GiB, kMetalVmPressureCritical,
+                                          2000 * MiB, 6700 * MiB);
+        crit_lo.proc_fp_growing = false;
+        crit_lo.mid_gen = true;
+        crit_lo.shrink_cooldown = true;
+        const MetalMindResult r_lo = metal_evaluate_mind_calc(crit_lo);
+        CHECK(r_lo.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_lo.reason, "critical") == 0);
+        CHECK(r_lo.eff_small_cap == base_cap16 - kMetalPressureCriticalMinTrimBytes);
+
+        // 3b. High swap (6.5 GiB): CRITICAL applies full 2 GiB trim even with proc_fp_growing == false.
+        MetalMindInput crit_hi = make_16g(size_t(3957) * MiB, 6807 * MiB, kMetalVmPressureCritical,
+                                          2000 * MiB, 6700 * MiB);
+        crit_hi.proc_fp_growing = false;
+        crit_hi.mid_gen = true;
+        crit_hi.shrink_cooldown = true;
+        const MetalMindResult r_hi = metal_evaluate_mind_calc(crit_hi);
+        CHECK(r_hi.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_hi.reason, "critical") == 0);
+        CHECK(r_hi.eff_small_cap == base_cap16 - size_t(2) * GiB);
+
+        // 3c. target == 0 (hard reserve deficit) with proc_fp_growing == false MUST shrink immediately
+        //     under NORMAL/WARN even during mid_gen == true and shrink_cooldown == true.
+        MetalMindInput hard_zero = make_16g(size_t(400) * MiB, 2 * GiB, kMetalVmPressureNormal,
+                                            2000 * MiB, 6700 * MiB);
+        hard_zero.host_avail_bytes = 0;
+        hard_zero.proc_fp_growing = false;
+        hard_zero.mid_gen = true;
+        hard_zero.shrink_cooldown = true;
+        const MetalMindResult r_zero = metal_evaluate_mind_calc(hard_zero);
+        CHECK(r_zero.action == MetalMindAction::Shrink);
+        CHECK(r_zero.target_bytes == 0);
+        CHECK(std::strcmp(r_zero.reason, "hard-deficit") == 0);
+    }
+
+    // 4. Swap >= calm ceiling with proc_fp_growing == false MUST still fire full ceiling shrink unconditionally:
+    //    12 GiB under NORMAL/WARN, and 6.5 GiB when pressure is unknown (0).
+    {
+        const size_t base_cap16 = metal_small_ram_cap_for_calc(total_16g, 0, false, kMetalVmPressureNormal);
+        for (uint32_t lvl : {kMetalVmPressureNormal, kMetalVmPressureWarn}) {
+            MetalMindInput ceil_in = make_16g(size_t(3957) * MiB, kMetalNormalPressureSwapCeilingBytes, lvl,
+                                              2000 * MiB, 6700 * MiB);
+            ceil_in.swap_growing = false;
+            ceil_in.severe_swap_thrash = false;
+            ceil_in.proc_fp_growing = false;
+            const MetalMindResult r = metal_evaluate_mind_calc(ceil_in);
+            CHECK(r.action == MetalMindAction::Shrink);
+            CHECK(std::strcmp(r.reason, "shrink-cap") == 0);
+            CHECK(r.eff_small_cap == base_cap16 - size_t(2) * GiB);
+        }
+
+        MetalMindInput unk_ceil = make_16g(size_t(3957) * MiB, kMetalCalmSwapCeilingBytes, 0,
+                                           2000 * MiB, 6700 * MiB);
+        unk_ceil.swap_growing = false;
+        unk_ceil.severe_swap_thrash = false;
+        unk_ceil.proc_fp_growing = false;
+        const MetalMindResult r_unk = metal_evaluate_mind_calc(unk_ceil);
+        CHECK(r_unk.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_unk.reason, "shrink-cap") == 0);
+        CHECK(r_unk.eff_small_cap == base_cap16 - size_t(2) * GiB);
+    }
+
+    // 5. WARN (2) && compressor > 35% RAM grow pause (with swap_growing=false, proc_fp_growing=false, ample headroom),
+    //    while exact 35% boundary and NORMAL (1) with wired+comp <= 65% still allow growth.
+    {
+        const uint64_t warn_comp_limit =
+            (total_16g / 100) * kMetalWarnCompressorPausePct +
+            ((total_16g % 100) * kMetalWarnCompressorPausePct) / 100;
+        // wired=2000 MiB + comp=5735 MiB (~35%) = 7735 MiB <= 65% (10649 MiB), so ONLY the WARN+comp>35% rule triggers.
+        MetalMindInput warn_hi = make_16g(size_t(2000) * MiB, 2 * GiB, kMetalVmPressureWarn,
+                                          warn_comp_limit + 1, 5000 * MiB);
+        warn_hi.vm.wired_bytes = 2000 * MiB;
+        warn_hi.host_avail_bytes = 8 * GiB;
+        warn_hi.swap_growing = false;
+        warn_hi.proc_fp_growing = false;
+
+        const MetalMindResult r_pause = metal_evaluate_mind_calc(warn_hi);
+        CHECK(r_pause.action == MetalMindAction::None);
+        CHECK(std::strcmp(r_pause.reason, "vm-pressure") == 0);
+        CHECK(r_pause.next_growth_samples == 0);
+
+        // Exact 35% boundary under WARN (<= 35%) still allows growth.
+        MetalMindInput warn_eq = warn_hi;
+        warn_eq.vm.compressor_bytes = warn_comp_limit;
+        const MetalMindResult r_eq = metal_evaluate_mind_calc(warn_eq);
+        CHECK(r_eq.action == MetalMindAction::Grow);
+        CHECK(std::strcmp(r_eq.reason, "grow-headroom") == 0);
+
+        // NORMAL (1) with compressor > 35% (and wired + comp <= 65%) still allows growth as before.
+        MetalMindInput norm_hi = warn_hi;
+        norm_hi.vm.pressure_level = kMetalVmPressureNormal;
+        const MetalMindResult r_norm = metal_evaluate_mind_calc(norm_hi);
+        CHECK(r_norm.action == MetalMindAction::Grow);
+        CHECK(std::strcmp(r_norm.reason, "grow-headroom") == 0);
+    }
+}
+
+void test_proc_fp_calm_rebaseline_plateau_vs_creep() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr size_t metal_rec_max = size_t(12) * GiB;
+    constexpr size_t non_cache_metal = size_t(2650) * MiB;
+    constexpr size_t host_own = size_t(150) * MiB;
+    constexpr uint64_t kSpacingMs = 5000;
+    const size_t hres16 = metal_host_reserve_for_ram_calc(total_16g);
+
+    auto make_mind_in = [&](const MetalVmSample& vm, bool swap_grow, bool severe_thrash, bool fp_grow) {
+        MetalMindInput in{};
+        in.held_cache_bytes = size_t(4225) * MiB;
+        in.metal_allocated_bytes = non_cache_metal + in.held_cache_bytes;
+        in.free_vram_bytes = metal_rec_max - in.metal_allocated_bytes;
+        in.reserve_bytes = size_t(512) * MiB;
+        in.base_host_reserve_bytes = hres16;
+        in.total_ram_bytes = total_16g;
+        in.vm = vm;
+        in.host_avail_bytes = 6000 * MiB;
+        in.host_footprint_bytes = host_own;
+        in.allow_grow = true;
+        in.swap_growing = swap_grow;
+        in.severe_swap_thrash = severe_thrash;
+        in.proc_fp_growing = fp_grow;
+        return in;
+    };
+
+    // Failure Scenario A (decoupled swap rebaseline):
+    //   External swap burst (5063 -> 5558 MiB, swapout 100 -> 595 MiB) ends, followed by 0 new swap while
+    //   proc_fp grows +35 MiB/turn every 6s across 4 turns (+140 MiB total).
+    //   Swap MUST rebaseline independently by t=21s so at t=33s (when proc_fp_growing == true)
+    //   swap_growing == false and ZERO delayed shrink-cap occurs!
+    {
+        const uint64_t sw0 = 5063 * MiB;
+        const uint64_t sw1 = 5558 * MiB;
+        const uint64_t so0 = 100 * MiB;
+        const uint64_t so1 = 595 * MiB;
+        const uint64_t fp0 = 6700 * MiB;
+
+        MetalCalmSwapRebaselineState swap_st{sw0, so0, 0, UINT64_MAX};
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+        uint64_t prev_sw = sw0;
+        uint64_t prev_so = so0;
+        uint64_t prev_fp = fp0;
+
+        struct StepOut {
+            bool swap_rb = false;
+            bool fp_rb = false;
+            bool swap_grow = false;
+            bool severe_thrash = false;
+            bool fp_grow = false;
+        };
+        auto step_poll = [&](uint64_t now_ms, const MetalVmSample& vm) {
+            const uint64_t snap_sw = prev_sw;
+            const uint64_t snap_so = prev_so;
+            const uint64_t snap_fp = prev_fp;
+            StepOut out{};
+            out.swap_rb = metal_step_calm_swap_rebaseline_calc(swap_st, vm, snap_sw, snap_so, now_ms, kSpacingMs);
+            out.fp_rb = metal_step_calm_proc_fp_rebaseline_calc(fp_st, vm, now_ms, kSpacingMs);
+            out.swap_grow = metal_swap_is_growing_calc(vm, snap_sw, swap_st.swap_low_bytes, snap_so);
+            out.fp_grow = metal_proc_fp_is_growing_calc(vm, snap_fp, fp_st.proc_fp_low_bytes);
+            const bool so_jump = snap_so != UINT64_MAX && vm.swapout_bytes > snap_so &&
+                                 (vm.swapout_bytes - snap_so) > kMetalSwapThrashBytes;
+            const bool so_win = swap_st.swapout_window_base_bytes != UINT64_MAX &&
+                                vm.swapout_bytes > swap_st.swapout_window_base_bytes &&
+                                (vm.swapout_bytes - swap_st.swapout_window_base_bytes) > 2 * kMetalSwapThrashBytes;
+            out.severe_thrash = so_jump || so_win;
+            if (vm.valid) {
+                prev_sw = vm.swap_used_bytes;
+                swap_st.swap_low_bytes = std::min(swap_st.swap_low_bytes, vm.swap_used_bytes);
+                prev_so = vm.swapout_bytes;
+                if (vm.proc_phys_footprint_valid) {
+                    prev_fp = vm.proc_phys_footprint_bytes;
+                    fp_st.proc_fp_low_bytes = std::min(fp_st.proc_fp_low_bytes, vm.proc_phys_footprint_bytes);
+                }
+            }
+            return out;
+        };
+
+        // t=10s: external swap burst while proc_fp stays flat -> blocked by proc_fp guard (no shrink).
+        const MetalVmSample vm_burst{3200 * MiB, 2800 * MiB, 6000 * MiB, sw1, true,
+                                     kMetalVmPressureWarn, so1, fp0, true};
+        const StepOut s0 = step_poll(10000, vm_burst);
+        CHECK(!s0.swap_rb && s0.swap_grow && s0.severe_thrash && !s0.fp_grow);
+        CHECK(metal_evaluate_mind_calc(make_mind_in(vm_burst, s0.swap_grow, s0.severe_thrash, s0.fp_grow)).action ==
+              MetalMindAction::None);
+
+        // t=15s: Turn 1 (+35 MiB KV growth, 0 new swap) -> swap arms calm_samples=1 despite proc_fp rising!
+        const MetalVmSample vm_t1{3200 * MiB, 2800 * MiB, 6000 * MiB, sw1, true,
+                                  kMetalVmPressureWarn, so1, fp0 + 35 * MiB, true};
+        const StepOut s1 = step_poll(15000, vm_t1);
+        CHECK(!s1.swap_rb && swap_st.calm_samples == 1 && !s1.fp_grow);
+
+        // t=21s (+6s >= 5s): Turn 2 (+70 MiB total KV growth, 0 new swap) -> swap MUST rebaseline independently!
+        const MetalVmSample vm_t2{3200 * MiB, 2800 * MiB, 6000 * MiB, sw1, true,
+                                  kMetalVmPressureWarn, so1, fp0 + 70 * MiB, true};
+        const StepOut s2 = step_poll(21000, vm_t2);
+        CHECK(s2.swap_rb && !s2.swap_grow && !s2.severe_thrash);
+        CHECK(swap_st.swap_low_bytes == sw1 && swap_st.swapout_window_base_bytes == so1 && swap_st.calm_samples == 0);
+        CHECK(!s2.fp_rb && fp_st.proc_fp_low_bytes == fp0);
+
+        // t=27s: Turn 3 (+105 MiB total KV growth, 0 new swap) -> swap stays calm.
+        const MetalVmSample vm_t3{3200 * MiB, 2800 * MiB, 6000 * MiB, sw1, true,
+                                  kMetalVmPressureWarn, so1, fp0 + 105 * MiB, true};
+        const StepOut s3 = step_poll(27000, vm_t3);
+        CHECK(!s3.swap_grow && !s3.severe_thrash && !s3.fp_grow);
+
+        // t=33s: Turn 4 (+140 MiB total KV growth > 128 MiB -> fp_grow=true, 0 new swap) ->
+        // swap_growing is STILL false so ZERO delayed shrink-cap!
+        const MetalVmSample vm_t4{3200 * MiB, 2800 * MiB, 6000 * MiB, sw1, true,
+                                  kMetalVmPressureWarn, so1, fp0 + 140 * MiB, true};
+        const StepOut s4 = step_poll(33000, vm_t4);
+        CHECK(s4.fp_grow && !s4.swap_grow && !s4.severe_thrash);
+        const MetalMindResult r_t4 =
+            metal_evaluate_mind_calc(make_mind_in(vm_t4, s4.swap_grow, s4.severe_thrash, s4.fp_grow));
+        CHECK(r_t4.action == MetalMindAction::None);
+    }
+
+    // Failure Scenario B (decoupled proc_fp rebaseline):
+    //   +150 MiB normal KV growth (6700 -> 6850 MiB), followed by background external swap rising every 3s
+    //   while proc_fp stays flat at 6850 MiB. proc_fp MUST rebaseline independently after 5s so a subsequent
+    //   external swap burst does NOT bypass the guard or trigger shrink-cap!
+    {
+        const uint64_t sw0 = 5063 * MiB;
+        const uint64_t so0 = 100 * MiB;
+        const uint64_t fp0 = 6700 * MiB;
+        const uint64_t fp_plateau = fp0 + 150 * MiB;  // +150 MiB > 128 MiB creep threshold
+
+        MetalCalmSwapRebaselineState swap_st{sw0, so0, 0, UINT64_MAX};
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+        uint64_t prev_sw = sw0;
+        uint64_t prev_so = so0;
+        uint64_t prev_fp = fp0;
+
+        auto poll = [&](uint64_t now_ms, const MetalVmSample& vm) {
+            const uint64_t snap_sw = prev_sw;
+            const uint64_t snap_so = prev_so;
+            const uint64_t snap_fp = prev_fp;
+            const bool swap_rb = metal_step_calm_swap_rebaseline_calc(swap_st, vm, snap_sw, snap_so, now_ms, kSpacingMs);
+            const bool fp_rb = metal_step_calm_proc_fp_rebaseline_calc(fp_st, vm, now_ms, kSpacingMs);
+            const bool swap_grow = metal_swap_is_growing_calc(vm, snap_sw, swap_st.swap_low_bytes, snap_so);
+            const bool fp_grow = metal_proc_fp_is_growing_calc(vm, snap_fp, fp_st.proc_fp_low_bytes);
+            if (vm.valid) {
+                prev_sw = vm.swap_used_bytes;
+                swap_st.swap_low_bytes = std::min(swap_st.swap_low_bytes, vm.swap_used_bytes);
+                prev_so = vm.swapout_bytes;
+                if (vm.proc_phys_footprint_valid) {
+                    prev_fp = vm.proc_phys_footprint_bytes;
+                    fp_st.proc_fp_low_bytes = std::min(fp_st.proc_fp_low_bytes, vm.proc_phys_footprint_bytes);
+                }
+            }
+            return std::pair<std::pair<bool, bool>, std::pair<bool, bool>>{{swap_rb, fp_rb}, {swap_grow, fp_grow}};
+        };
+
+        // t=100s: normal KV growth raises proc_fp 6700 -> 6850 MiB -> anchors fp window at 6850 MiB.
+        const MetalVmSample vm0{3200 * MiB, 2800 * MiB, 6000 * MiB, sw0, true,
+                                kMetalVmPressureWarn, so0, fp_plateau, true};
+        const auto [rb0, gr0] = poll(100000, vm0);
+        CHECK(!rb0.first && !rb0.second && gr0.second);
+        CHECK(fp_st.calm_samples == 1 && fp_st.calm_anchor_bytes == fp_plateau && fp_st.proc_fp_low_bytes == fp0);
+
+        // t=103s (+3s): external swap rises (+32 MiB) while proc_fp stays flat -> swap is NOT calm,
+        //               yet proc_fp keeps its calm anchor!
+        const MetalVmSample vm1{3200 * MiB, 2800 * MiB, 6000 * MiB, sw0 + 32 * MiB, true,
+                                kMetalVmPressureWarn, so0 + 32 * MiB, fp_plateau, true};
+        const auto [rb1, gr1] = poll(103000, vm1);
+        CHECK(!rb1.first && !rb1.second && swap_st.calm_samples == 0);
+        CHECK(fp_st.calm_samples == 1 && fp_st.calm_anchor_bytes == fp_plateau && fp_st.proc_fp_low_bytes == fp0);
+
+        // t=106s (+6s >= 5s since anchor): external swap rises AGAIN (+45 MiB) while proc_fp stays flat ->
+        //                                  proc_fp MUST rebaseline independently to 6850 MiB!
+        const MetalVmSample vm2{3200 * MiB, 2800 * MiB, 6000 * MiB, sw0 + 77 * MiB, true,
+                                kMetalVmPressureWarn, so0 + 77 * MiB, fp_plateau, true};
+        const auto [rb2, gr2] = poll(106000, vm2);
+        CHECK(!rb2.first && rb2.second && !gr2.second);
+        CHECK(swap_st.calm_samples == 0 && fp_st.proc_fp_low_bytes == fp_plateau && fp_st.calm_samples == 0);
+
+        // t=109s: big external OS swap burst (+495 MiB) while proc_fp stays flat at 6850 MiB ->
+        //         guard holds (fp_grow == false) and ZERO shrink-cap!
+        const MetalVmSample vm3{3200 * MiB, 2800 * MiB, 6000 * MiB, 5558 * MiB, true,
+                                kMetalVmPressureWarn, so0 + 572 * MiB, fp_plateau, true};
+        const auto [rb3, gr3] = poll(109000, vm3);
+        CHECK(!rb3.first && !rb3.second && gr3.first && !gr3.second);
+        const MetalMindResult r_burst = metal_evaluate_mind_calc(make_mind_in(vm3, gr3.first, true, gr3.second));
+        CHECK(r_burst.action == MetalMindAction::None);
+        CHECK(std::strcmp(r_burst.reason, "vm-pressure") == 0);
+    }
+
+    // 1s-poll jitter tolerance (window anchor + 4 MiB) vs active slow creep:
+    //   (i) Dip-and-rebound jitter (6850 -> 6849.97 -> 6850.00 -> 6850.50 MiB every 1s over 5s,
+    //       staying within anchor + 4 MiB) cleanly rebaselines proc_fp_low_bytes.
+    {
+        constexpr uint64_t KiB = uint64_t(1) << 10;
+        const uint64_t fp0 = 6700 * MiB;
+        const uint64_t p0 = 6850 * MiB;
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+
+        const uint64_t samples[] = {
+            p0,                  // t=100s: anchor at 6850 MiB
+            p0 - 32 * KiB,       // t=101s: 6849.97 MiB (-32 KiB dip)
+            p0,                  // t=102s: 6850.00 MiB (rebound; would break strict cur <= prev!)
+            p0 + 512 * KiB,      // t=103s: 6850.50 MiB (within anchor + 4 MiB)
+            p0 + 512 * KiB,      // t=104s: +4s < 5s spacing
+            p0 + 512 * KiB,      // t=105s: +5s >= 5s -> rebaselines!
+        };
+        for (size_t i = 0; i < 6; ++i) {
+            const MetalVmSample vm{3200 * MiB, 2800 * MiB, 6000 * MiB, 5063 * MiB, true,
+                                   kMetalVmPressureWarn, 100 * MiB, samples[i], true};
+            const bool rb = metal_step_calm_proc_fp_rebaseline_calc(fp_st, vm, 100000 + uint64_t(i) * 1000, kSpacingMs);
+            CHECK(rb == (i == 5));
+            const uint64_t expect_anchor = (i == 0) ? p0 : (p0 - 32 * KiB);
+            if (i < 5) CHECK(fp_st.calm_samples == 1 && fp_st.calm_anchor_bytes == expect_anchor && fp_st.proc_fp_low_bytes == fp0);
+        }
+        CHECK(fp_st.proc_fp_low_bytes == p0 + 512 * KiB && fp_st.calm_samples == 0 &&
+              fp_st.calm_anchor_bytes == UINT64_MAX);
+
+        // Exact +4 MiB jitter boundary passes; +4 MiB + 1 resets window.
+        MetalCalmProcFpRebaselineState bnd_ok{fp0, UINT64_MAX, 0, UINT64_MAX};
+        MetalVmSample vm_a{3200 * MiB, 2800 * MiB, 6000 * MiB, 5063 * MiB, true, kMetalVmPressureWarn, 100 * MiB, p0, true};
+        CHECK(!metal_step_calm_proc_fp_rebaseline_calc(bnd_ok, vm_a, 200000, kSpacingMs));
+        vm_a.proc_phys_footprint_bytes = p0 + kMetalProcFpCalmJitterBytes;
+        CHECK(metal_step_calm_proc_fp_rebaseline_calc(bnd_ok, vm_a, 205000, kSpacingMs));
+        CHECK(bnd_ok.proc_fp_low_bytes == p0 + kMetalProcFpCalmJitterBytes);
+
+        MetalCalmProcFpRebaselineState bnd_hi{fp0, UINT64_MAX, 0, UINT64_MAX};
+        vm_a.proc_phys_footprint_bytes = p0;
+        CHECK(!metal_step_calm_proc_fp_rebaseline_calc(bnd_hi, vm_a, 200000, kSpacingMs));
+        vm_a.proc_phys_footprint_bytes = p0 + kMetalProcFpCalmJitterBytes + 1;
+        CHECK(!metal_step_calm_proc_fp_rebaseline_calc(bnd_hi, vm_a, 205000, kSpacingMs));
+        CHECK(bnd_hi.calm_samples == 0 && bnd_hi.calm_anchor_bytes == UINT64_MAX && bnd_hi.proc_fp_low_bytes == fp0);
+    }
+
+    //   (ii) Active slow creep (+1 MiB/s every 1s over 130s -> +5 MiB > 4 MiB every 5s):
+    //        resets calm window before 5s rebaseline can complete, pins proc_fp_low_bytes at fp0,
+    //        and trips crept == true once cumulative rise exceeds 128 MiB!
+    {
+        const uint64_t fp0 = 6700 * MiB;
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+        uint64_t prev_fp = fp0;
+        for (int sec = 1; sec <= 130; ++sec) {
+            const uint64_t cur_fp = fp0 + uint64_t(sec) * MiB;
+            const MetalVmSample vm{3200 * MiB, 2800 * MiB, 6000 * MiB, 5063 * MiB, true,
+                                   kMetalVmPressureWarn, 100 * MiB, cur_fp, true};
+            const bool rb = metal_step_calm_proc_fp_rebaseline_calc(fp_st, vm, 300000 + uint64_t(sec) * 1000, kSpacingMs);
+            const bool fg = metal_proc_fp_is_growing_calc(vm, prev_fp, fp_st.proc_fp_low_bytes);
+            CHECK(!rb && fp_st.proc_fp_low_bytes == fp0);
+            CHECK(fg == (sec >= 129));
+            prev_fp = cur_fp;
+        }
+    }
+
+    //   (iii) Active +40 MiB/poll creep every 6s across 4 polls (+160 MiB):
+    //         exceeds anchor + 4 MiB, never rebaselines, triggers crept == true and shrink-cap at step 4!
+    {
+        const uint64_t fp0 = 6700 * MiB;
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+        uint64_t prev_fp = fp0;
+        bool saw_creep_at_step4 = false;
+        MetalVmSample last_vm{};
+        for (int step = 1; step <= 4; ++step) {
+            const uint64_t cur_fp = fp0 + uint64_t(step) * (40 * MiB);
+            last_vm = {3200 * MiB, 2800 * MiB, 6000 * MiB, 5063 * MiB, true,
+                       kMetalVmPressureWarn, 100 * MiB, cur_fp, true};
+            const bool rb = metal_step_calm_proc_fp_rebaseline_calc(fp_st, last_vm, 400000 + uint64_t(step) * 6000, kSpacingMs);
+            const bool fg = metal_proc_fp_is_growing_calc(last_vm, prev_fp, fp_st.proc_fp_low_bytes);
+            CHECK(!rb && fp_st.proc_fp_low_bytes == fp0);
+            CHECK(fg == (step == 4));
+            if (step == 4) saw_creep_at_step4 = fg;
+            prev_fp = cur_fp;
+        }
+        CHECK(saw_creep_at_step4);
+        last_vm.swap_used_bytes = 5558 * MiB;
+        const MetalMindResult r_creep = metal_evaluate_mind_calc(make_mind_in(last_vm, true, true, saw_creep_at_step4));
+        CHECK(r_creep.action == MetalMindAction::Shrink);
+        CHECK(std::strcmp(r_creep.reason, "shrink-cap") == 0);
+    }
+
+    //   (iv) Spike-drop-climb regression (low=6700, t=0: 7100, t=1s: 6750, t=2s..5s: 6800/6850/6900/6950 MiB):
+    //        dropping below the spike lowers calm_anchor to 6750 (and resets calm_last_ms since drop > 4 MiB),
+    //        climbing to 6800 (> 6754) resets the window, proc_fp_low_bytes stays 6700 (never rebaselines to 6950),
+    //        and metal_proc_fp_is_growing_calc() returns true (crept)!
+    {
+        const uint64_t fp0 = 6700 * MiB;
+        MetalCalmProcFpRebaselineState fp_st{fp0, UINT64_MAX, 0, UINT64_MAX};
+        const uint64_t trace[] = {
+            7100 * MiB,  // t=0s: temporary spike anchors at 7100
+            6750 * MiB,  // t=1s: sharp drop lowers anchor to 6750 and restarts calm timer
+            6800 * MiB,  // t=2s: climb > 6750 + 4 MiB resets window
+            6850 * MiB,  // t=3s: re-anchors at 6850
+            6900 * MiB,  // t=4s: climb > 6850 + 4 MiB resets window
+            6950 * MiB,  // t=5s: re-anchors at 6950, never rebaselines!
+        };
+        uint64_t prev_fp = fp0;
+        MetalVmSample last_vm{};
+        for (size_t sec = 0; sec < 6; ++sec) {
+            last_vm = {3200 * MiB, 2800 * MiB, 6000 * MiB, 5063 * MiB, true,
+                       kMetalVmPressureWarn, 100 * MiB, trace[sec], true};
+            const bool rb = metal_step_calm_proc_fp_rebaseline_calc(
+                fp_st, last_vm, 500000 + uint64_t(sec) * 1000, kSpacingMs);
+            CHECK(!rb && fp_st.proc_fp_low_bytes == fp0);
+            if (sec == 1) {
+                CHECK(fp_st.calm_anchor_bytes == 6750 * MiB && fp_st.calm_samples == 1 &&
+                      fp_st.calm_last_ms == 501000);
+            } else if (sec == 2) {
+                CHECK(fp_st.calm_samples == 0 && fp_st.calm_anchor_bytes == UINT64_MAX);
+            }
+            if (sec < 5) prev_fp = trace[sec];
+        }
+        // At t=5s (prev=6900, cur=6950, low=6700): single delta +50 MiB <= 64 MiB, cumulative +250 MiB > 128 MiB -> crept!
+        CHECK(fp_st.proc_fp_low_bytes == fp0);
+        CHECK(metal_proc_fp_is_growing_calc(last_vm, prev_fp, fp_st.proc_fp_low_bytes));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1114,6 +1869,10 @@ int main() {
     test_end_read_reclaim_policy();
     test_end_read_swap_reclaim_policy();
     test_dq_store_release_tier_gate();
+    test_elastic_vision_return_and_refill_cushion();
+    test_proc_fp_growth_thresholds_and_failsafe();
+    test_external_swap_burst_proc_fp_guard_and_invariants();
+    test_proc_fp_calm_rebaseline_plateau_vs_creep();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
