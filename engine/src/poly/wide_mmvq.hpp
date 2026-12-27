@@ -30,7 +30,7 @@ bool fast_wide_enabled() noexcept;
 /// Test override for STRATA_POLY_WIDE_FAST_N32: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
 void set_fast_wide_override(int mode) noexcept;
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
 inline bool wide_fast_n64_enabled() noexcept { return false; }
 inline void wide_fast_n64_override(int) noexcept {}
 #else

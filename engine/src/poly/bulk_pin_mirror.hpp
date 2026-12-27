@@ -462,7 +462,7 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
     return (size_t) std::min<uint64_t>(cap, kMaxSizeT);
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 inline bool bulk_pin_mirror_explicit_env_on() noexcept {
     const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
     return v != nullptr && v[0] == '1' && v[1] == '\0';

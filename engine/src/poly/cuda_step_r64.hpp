@@ -96,7 +96,7 @@ inline void cuda_gpu_embed_override(int mode) noexcept {
 /// True when STRATA_POLY_CUDA_STEP_R64 is enabled on CUDA (explicit env overrides CudaTierDefaults;
 /// auto mode fails closed if any wide-row companion env was explicitly set to 0; always false on HIP/Metal/SYCL).
 inline bool cuda_step_r64_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_step_r64_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -121,7 +121,7 @@ inline bool cuda_step_r64_enabled() noexcept {
 /// True when STRATA_POLY_CUDA_GPU_EMBED is enabled on CUDA (explicit env overrides CudaTierDefaults;
 /// always false on HIP/Metal/SYCL).
 inline bool cuda_gpu_embed_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_gpu_embed_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -145,7 +145,7 @@ inline void cuda_step_r64_companions_override(int mode) noexcept {
 /// True when all 3 companion wide-R CUDA switches are enabled (explicit env overrides CudaTierDefaults;
 /// always false on HIP/Metal/SYCL).
 inline bool cuda_step_r64_companions_ready() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_step_r64_companions_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;

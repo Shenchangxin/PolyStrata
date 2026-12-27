@@ -145,7 +145,7 @@ void test_env_parser() {
 }
 
 void test_enabled_guard() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     CHECK(!strata::poly::cuda_canon_wkey_enabled());
 #else
     const bool expected = parse_cuda_canon_wkey_env(std::getenv("STRATA_POLY_CUDA_CANON_WKEY"));
@@ -332,7 +332,7 @@ void test_indirect_env_and_wkey() {
     CHECK(!parse_cuda_indirect_graph_env("1 "));
     CHECK(parse_cuda_indirect_graph_env("1"));
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
     CHECK(!strata::poly::cuda_indirect_graph_enabled());
 #else
     const bool expected = parse_cuda_indirect_graph_env(std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH"));
@@ -509,7 +509,7 @@ void test_indirect_draft_rows_env_and_gkey() {
     // Active ONLY when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
     CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true));
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     CHECK(!cuda_draft_rows_graph_enabled());
 #else

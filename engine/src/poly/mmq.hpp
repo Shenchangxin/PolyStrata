@@ -91,7 +91,7 @@ public:
                         int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
                         const int32_t* from = nullptr) const;
 
-#if defined(STRATA_GPU_SYCL)
+#if (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
     static bool swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
     /// mul() of such a matrix (ids as mul()'s, no `from`) whose products go straight through swiglu_clamp_i8_rows() with

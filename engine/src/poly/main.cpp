@@ -229,7 +229,7 @@ extern "C" void poly_on_stop_signal(int sig) {
 }
 
 void install_poly_stop_signals() {
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     std::signal(SIGTERM, poly_on_stop_signal);
     std::signal(SIGINT, poly_on_stop_signal);
 #ifdef SIGHUP
@@ -297,7 +297,7 @@ bool bco_warm_resume_enabled() {
 #else
     const char* raw = std::getenv("STRATA_POLY_BCO_WARM_RESUME");
     if (raw && *raw) return strata::poly::cuda_detail::parse_optional_bool_str(raw) == 1;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return strata::poly::cuda_detail::active_cuda_tier_defaults().bco_warm_resume;
 #else
@@ -4597,7 +4597,7 @@ int serve(Session& ss) {
     if (const std::string gpu_pci = engine.gpu_pci_bus_ids(); !gpu_pci.empty()) {
         std::printf(" gpu_pci=%s", gpu_pci.c_str());
     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (strata::poly::cuda_detail::active_cuda_tier_defaults().coalesce_warm_unread) {
         std::printf(" coalesce_warm_unread_auto=1");
@@ -6243,7 +6243,7 @@ int serve(Session& ss) {
                 }
             }
         }
-#elif !defined(STRATA_GPU_SYCL)
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing (CUDA/HIP).
         if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
             (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
@@ -8997,7 +8997,7 @@ int serve(Session& ss) {
         req_image_meta.reserve(pictures.at.size());
         for (const auto& im : pictures.at) req_image_meta.push_back({im.at, im.n, im.nx, nullptr});
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
         // Per-request cvec switch: a loaded vector follows cvec=0|1; drop the held conversation when it flips,
         // so no residual computed with the other setting is reused.  cvec_set_enabled syncs all devices, so only
         // call it on a change (between requests, never inside a graph).
@@ -11388,8 +11388,13 @@ void usage() {
                  "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads / F_NOCACHE\n"
                  "                         on macOS, a ~100 MB row cache sized by STRATA_PLE_CACHE_ROWS, SSD keep-alive) in\n"
                  "                         place of a host map of its file (also STRATA_PLE_DIRECT=1)\n"
+#if defined(STRATA_GPU_VULKAN)
+                 "  --ple-mmap             map the qwen4exp PLE table on host (the default, except on Vulkan, where\n"
+                 "                         --ple-direct is; also STRATA_PLE_DIRECT=0).\n"
+#else
                  "  --ple-mmap             map the qwen4exp PLE table on host (the default, except on SYCL, where\n"
                  "                         --ple-direct is; also STRATA_PLE_DIRECT=0).\n"
+#endif
                  "                         STRATA_PLE_DIRECT=auto: the direct reader when host RAM is under the\n"
                  "                         table plus 8 GiB, else the map.  A flag overrides the variable\n"
                  "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
@@ -11654,7 +11659,7 @@ void on_terminate() {
 // Called after the model is opened, before any CUDA graph is captured.
 static bool poly_load_control_vectors(const Options& o, std::string& err) {
     if (o.cvec_files.empty()) return true;
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     err = "--control-vector is supported on CUDA and HIP builds only";
     return false;
 #else
@@ -12649,7 +12654,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         strata::poly::cuda_detail::cuda_autotune_validate_env();
 #endif

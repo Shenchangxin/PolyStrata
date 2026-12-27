@@ -470,7 +470,7 @@ inline bool resolve_cuda_idx_pool_fp16_enabled(const char* fp16_env, const char*
 /// Dynamically reads STRATA_POLY_IDX_POOL_FP16_TC and STRATA_POLY_CUDA_KV_COW (never static-cached) so
 /// multi-Engine sessions and ScopedEnv tests observe live overrides without stale poisoning.
 inline bool resolve_cuda_idx_pool_fp16_auto_env(bool tier_default) noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     static constexpr const char* kTcEnv = "STRATA_POLY_IDX_POOL_FP16_TC";
     static constexpr const char* kKvCowEnv = "STRATA_POLY_CUDA_KV_COW";

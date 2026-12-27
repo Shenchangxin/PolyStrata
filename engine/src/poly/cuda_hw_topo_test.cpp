@@ -35,7 +35,7 @@
 #include <unistd.h>
 #endif
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #define TEST_CUDA_POLICY_ACTIVE 1
 #else
@@ -1505,7 +1505,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(!wide_mmvq::wide_fast_n64_enabled());
         CHECK(!cuda_step_r64_companions_ready());
         CHECK(!resolve_cuda_idx_pool_fp16_auto_env(true));
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!bulk_pin_mirror_explicit_env_on());
 #endif

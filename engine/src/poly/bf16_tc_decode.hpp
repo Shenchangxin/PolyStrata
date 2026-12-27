@@ -45,7 +45,7 @@ inline bool cuda_bf16_tc_decode_fit(const void* w1, const void* w2, const float*
     return (bits & 15u) == 0u;
 }
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || \
     defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 
 inline bool cuda_bf16_tc_decode_enabled() noexcept { return false; }

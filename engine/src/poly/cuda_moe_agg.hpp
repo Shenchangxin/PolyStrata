@@ -106,7 +106,7 @@ constexpr bool cuda_agg_run_drains_loan_ret(bool async_return_opt, bool freeze_e
 
 /// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (explicit env overrides CudaTierDefaults; CUDA/HIP only).
 inline bool cuda_agg_embed_bcast_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     const char* val = std::getenv("STRATA_POLY_CUDA_AGG_EMBED_BCAST");
     if (val != nullptr && val[0] != '\0') return parse_cuda_agg_embed_bcast_env(val);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -119,7 +119,7 @@ inline bool cuda_agg_embed_bcast_enabled() noexcept {
 #endif
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 /// 0-ULP GPU stream broadcast (CUDA/HIP): for t in [0, rows), c in [0, n_streams), d in [0, n_embd),
 /// copies dst[((size_t)t * n_streams + c) * n_embd + d] = src[(size_t)t * n_embd + d] bit-for-bit.
 void broadcast_streams_f32(const float* src, float* dst, int rows, int n_embd, int n_streams, void* stream);

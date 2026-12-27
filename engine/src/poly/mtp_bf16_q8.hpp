@@ -50,7 +50,7 @@ inline bool mtp_bf16_to_q8_enabled_str(const char* raw) noexcept {
 inline bool mtp_bf16_to_q8_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_MTP_BF16_TO_Q8");
     if (v != nullptr && *v != '\0') return mtp_bf16_to_q8_enabled_str(v);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().mtp_bf16_to_q8;
 #else

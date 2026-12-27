@@ -40,7 +40,7 @@ void test_flags_default_off() {
 
     cuda_step_r64_override(1);
     cuda_gpu_embed_override(1);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
     check(cuda_step_r64_enabled(), "cuda_step_r64_override(1) enables on CUDA");
     check(cuda_gpu_embed_enabled(), "cuda_gpu_embed_override(1) enables on CUDA");
 #else
@@ -73,7 +73,7 @@ void test_flags_default_off() {
         parse_cuda_step_r64_companions_env(std::getenv(kCudaStepR64CompanionEnvs[0]),
                                            std::getenv(kCudaStepR64CompanionEnvs[1]),
                                            std::getenv(kCudaStepR64CompanionEnvs[2]));
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
     check(cuda_step_r64_companions_ready() == env_all_on,
           "cuda_step_r64_companions_ready() matches companion env vars on CUDA");
 #else
@@ -83,7 +83,7 @@ void test_flags_default_off() {
 #endif
 
     cuda_step_r64_companions_override(1);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
     check(cuda_step_r64_companions_ready(), "cuda_step_r64_companions_override(1) enables on CUDA");
 #else
     check(!cuda_step_r64_companions_ready(), "cuda_step_r64_companions_ready() always false on HIP/Metal/SYCL");
@@ -219,7 +219,7 @@ void test_step_r64_active_and_cap() {
                                         kPolyMoeMaxGroupSlots, 34, 34, cuda_step_r64_companions_ready()),
           "inactive when STEP_R64=1 but companions_override(0)");
     cuda_step_r64_companions_override(1);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
     check(compute_cuda_step_r64_active(cuda_step_r64_enabled(), true, false, false, false, 16, 512, 512, 8, 272,
                                        kPolyMoeMaxGroupSlots, 34, 34, cuda_step_r64_companions_ready()),
           "active on CUDA when STEP_R64=1 and companions_override(1)");

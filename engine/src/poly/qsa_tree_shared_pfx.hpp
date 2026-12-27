@@ -69,7 +69,7 @@ inline void set_qsa_shared_pfx_for_test(int v) noexcept {
 inline bool qsa_shared_pfx_enabled() noexcept {
     const int ov = detail::qsa_shared_pfx_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     static const bool env = parse_qsa_tree_shared_pfx_env(std::getenv("STRATA_POLY_QSA_SHARED_PFX"));
     return env;
 #else

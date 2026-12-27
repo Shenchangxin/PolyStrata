@@ -6,7 +6,7 @@
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "vram_physical.hpp"
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 #include "nemochonk_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -29,7 +29,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 #include <cuda_runtime.h>
 #endif
 #if defined(__linux__)
@@ -94,7 +94,7 @@ void nemo_prof_add(int idx, double ms) {
     nprof().acc[idx] += ms;
 }
 void nemo_profile_sync(void* stream) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) stream;
 #else
     // Mode 1 syncs the stream at phase boundaries for device phase times.  A stream being captured (decode graphs)
@@ -118,7 +118,7 @@ void nemo_prof_frame(int n) {
     std::memset(p.acc, 0, sizeof(p.acc));
     p.frames = 0;
 }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr int kHc = 3;
 
@@ -191,7 +191,7 @@ void Nemochonk::load_geometry() {
     check_tu_abi("nemochonk");
 #if defined(STRATA_GPU_METAL)
     metal_load_geometry();
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     throw std::runtime_error("nemochonk is built for CUDA, HIP, and Metal in this version");
 #else
     load_shape();
@@ -373,7 +373,7 @@ void Nemochonk::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 void Nemochonk::load_layer(int il) {
 #if defined(STRATA_GPU_METAL)
     metal_load_layer(il);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) il;
 #else
     Layer& L = layers_[(size_t) il];
@@ -839,7 +839,7 @@ int Nemochonk::widest() const {
 void Nemochonk::alloc_caches() {
 #if defined(STRATA_GPU_METAL)
     metal_alloc_caches();
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     throw std::runtime_error("nemochonk is built for CUDA, HIP, and Metal in this version");
 #else
     // GDP state slices in state_ (base allocates and zeroes state_ before calling alloc_caches()).
@@ -1086,7 +1086,7 @@ void Nemochonk::alloc_caches() {
 }
 
 void Nemochonk::destroy_decode_graphs() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     for (void*& g : dec_g_) {
         if (g) {
             (void) cudaGraphExecDestroy((cudaGraphExec_t) g);
@@ -1102,7 +1102,7 @@ void Nemochonk::destroy_decode_graphs() {
 Nemochonk::~Nemochonk() {
 #if defined(STRATA_GPU_METAL)
     metal_destroy();
-#elif !defined(STRATA_GPU_SYCL)
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (split_) (void) cudaSetDevice(device_);
     destroy_decode_graphs();
     if (lm_head_sm120_) {
@@ -1140,7 +1140,7 @@ Nemochonk::~Nemochonk() {
 }
 
 void Nemochonk::prepare_lm_head() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return;
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
     const int t = (int) output_.type;
@@ -1171,7 +1171,7 @@ void Nemochonk::prepare_lm_head() {
 
 #if !defined(STRATA_GPU_METAL)
 bool Nemochonk::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f) return false;
     kernels::native_quantize_q8_1(h, xq_, output_.n_in * rows, 1, st_);
     return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
@@ -1188,7 +1188,7 @@ void Nemochonk::on_prompt_mapped() {
 
 #if !defined(STRATA_GPU_METAL)
 bool Nemochonk::ro_verify_supported() const {
-#if defined(STRATA_GPU_SYCL)
+#if (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     return false;
 #else
     static const bool ro_en = [] {
@@ -1218,7 +1218,7 @@ bool Nemochonk::ro_verify_active(int t) const {
 }
 
 void Nemochonk::alloc_ro_verify() {
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!ro_verify_supported() || ro_buf_ != nullptr) return;
     ro_layers_ = 0;
     for (int il = 0; il < n_layer_; ++il) {
@@ -1241,7 +1241,7 @@ void Nemochonk::alloc_ro_verify() {
 }
 
 void Nemochonk::commit_ro_verify(int n) {
-#if defined(STRATA_GPU_SYCL)
+#if (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) n;
 #else
     if (n <= 0 || n > ro_max_rows_ || !ro_buf_) throw std::logic_error("nemochonk: invalid commit_ro_verify");
@@ -1276,7 +1276,7 @@ int Nemochonk::max_draft_vram_experts() const {
     if (const char* v = std::getenv("STRATA_NEMO_DRAFT_EXPERTS")) {
         if (*v) return std::max(0, std::atoi(v));
     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!draft_ || (int) layers_.size() <= n_layer_) return -1;
     const Layer& Ld = layers_[(size_t) n_layer_];
     if (Ld.slot_bytes <= (size_t(3) << 20)) return -1;
@@ -1303,7 +1303,7 @@ void Nemochonk::set_prompt_extra(void* p, size_t bytes) {
 void Nemochonk::assign_scratch() {
 #if defined(STRATA_GPU_METAL)
     metal_assign_scratch();
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
 #else
     const size_t n = (size_t) buf_rows_;
     const size_t e = (size_t) n_embd_;
@@ -1416,7 +1416,7 @@ std::vector<int32_t> Nemochonk::take_lost_blocks() {
 void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 #if defined(STRATA_GPU_METAL)
     metal_save_card_rows(first, n, dst);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) first; (void) n; (void) dst;
 #else
     if (first < 0 || n < 0 || first + n > opt_.max_context)
@@ -1467,7 +1467,7 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
 #if defined(STRATA_GPU_METAL)
     metal_load_card_rows(src, from, count, first, n);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) src; (void) from; (void) count; (void) first; (void) n;
 #else
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
@@ -1545,7 +1545,7 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
 void Nemochonk::save_layer(int il, int64_t pos, uint8_t* dst) {
 #if defined(STRATA_GPU_METAL)
     metal_save_layer(il, pos, dst);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) il; (void) pos; (void) dst;
 #else
     (void) pos;
@@ -1630,7 +1630,7 @@ void Nemochonk::on_graph_launch() {
 void Nemochonk::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
     metal_layer_head(L, il, n);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) L; (void) il; (void) n;
 #else
     if (n <= 0) return;
@@ -1865,7 +1865,7 @@ void Nemochonk::layer_tail(Layer&, int, int) {}
 void Nemochonk::output_rows(int first, int rows, float* h) {
 #if defined(STRATA_GPU_METAL)
     metal_output_rows(first, rows, h);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) first; (void) rows; (void) h;
 #else
     const bool prof = nprof().mode != 0;
@@ -1880,7 +1880,7 @@ void Nemochonk::output_rows(int first, int rows, float* h) {
 }
 
 void Nemochonk::dense_ffn(const Block& B, int il, int n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) il; (void) n;
 #else
     (void) il;
@@ -1907,7 +1907,7 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
 }
 
 void Nemochonk::gdp_layer(Block& B, int il, int n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) il; (void) n;
 #else
     (void) il;
@@ -2016,7 +2016,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
 }
 
 void Nemochonk::attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) basin_layer; (void) pos; (void) n; (void) q; (void) out;
 #else
     BasinKvPool* pool = basinkv_cur();
@@ -2075,7 +2075,7 @@ void Nemochonk::attn_basinkv_exact(int basin_layer, int64_t pos, int n, const fl
 }
 
 void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) il; (void) n; (void) pos;
 #else
     BasinKvPool* pool = basinkv_cur();
@@ -2125,7 +2125,7 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
 void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
 #if defined(STRATA_GPU_METAL)
     metal_attn_layer(B, il, n, pos);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) il; (void) n; (void) pos;
 #else
     if (basinkv_on()) {
@@ -2254,7 +2254,7 @@ void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, 
 }
 
 bool Nemochonk::gqa_layer_ok(const Layer& L) const {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) L;
     return false;
 #else
@@ -2265,7 +2265,7 @@ bool Nemochonk::gqa_layer_ok(const Layer& L) const {
 }
 
 void Nemochonk::moe_ffn(const Block& B, int il, int n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) il; (void) n;
 #else
     Layer& L = layers_[(size_t) il];
@@ -3052,7 +3052,7 @@ void Nemochonk::check_draft_block() {
 void Nemochonk::attn_store_only(Block& B, int n, int64_t pos) {
 #if defined(STRATA_GPU_METAL)
     metal_attn_store_only(B, n, pos);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) B; (void) n; (void) pos;
 #else
     if (n <= 0) return;
@@ -3104,7 +3104,7 @@ void Nemochonk::block_rows(int64_t pos, int n) {
 void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
 #if defined(STRATA_GPU_METAL)
     metal_on_zero_draft_gap(from, to);
-#elif !defined(STRATA_GPU_SYCL)
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!draft_ || (int) blocks_.size() <= n_layer_) return;
     Block& B = blocks_[(size_t) n_layer_];
     if (basinkv_on()) {
@@ -3143,7 +3143,7 @@ void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
 void Nemochonk::draft_step(int32_t token, int i) {
 #if defined(STRATA_GPU_METAL)
     metal_draft_step(token, i);
-#elif defined(STRATA_GPU_SYCL)
+#elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) token; (void) i;
 #else
     Layer& L = layers_[(size_t) n_layer_];

@@ -55,7 +55,7 @@ constexpr bool parse_gr_norm_q8_fused_env(const char* val) noexcept {
 /// True when CUDA fused GR norm -> q8_planes activation quantization is enabled
 /// (explicit env overrides CudaTierDefaults; always false on Metal, SYCL, and HIP).
 inline bool gr_norm_q8_fused_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
     !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     const int ov = detail::gr_norm_q8_fused_override_slot().load(std::memory_order_acquire);
     if (ov == 0) return false;

@@ -27,7 +27,7 @@ inline bool parse_vmm_big_pool_enabled(const char* val) noexcept {
 inline bool vmm_big_pool_enabled() noexcept {
     const char* v = std::getenv("STRATA_POLY_VMM_BIG_POOL");
     if (v != nullptr && v[0] != '\0') return parse_vmm_big_pool_enabled(v);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().vmm_big_pool;
 #else

@@ -90,7 +90,7 @@ inline int poly_df2_bucket_extra(const PolyDf2BucketConfig& cfg, int eff_slots, 
 inline bool poly_batch_df2_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_BATCH_DF2");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';
@@ -103,7 +103,7 @@ inline bool poly_batch_df2_enabled() noexcept {
 inline bool poly_batch_fixed_graph_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_BATCH_FIXED_GRAPH");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';

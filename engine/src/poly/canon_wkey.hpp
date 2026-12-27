@@ -29,7 +29,7 @@ inline bool parse_cuda_canon_wkey_env(const char* raw) noexcept {
 }
 
 inline bool cuda_canon_wkey_enabled() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     return false;
 #else
     static const int env = []() noexcept {
@@ -61,7 +61,7 @@ inline bool resolve_cuda_indirect_graph_enabled(const char* indirect_env, const 
 
 /// Cached tri-state for explicit STRATA_POLY_CUDA_INDIRECT_GRAPH (-1 = unset/empty, 0 = off, 1 = on).
 inline int cuda_indirect_graph_env_state() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return 0;
 #else
@@ -75,7 +75,7 @@ inline int cuda_indirect_graph_env_state() noexcept {
 }
 
 inline bool cuda_indirect_graph_enabled() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
@@ -100,7 +100,7 @@ inline bool resolve_cuda_draft_rows_graph_enabled(const char* draft_rows_env,
 /// Strictly Default-OFF on all tiers (including sm120-96g 0-env where cuda_indirect_graph is default-ON);
 /// requires both STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled().
 inline bool cuda_draft_rows_graph_enabled() noexcept {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else

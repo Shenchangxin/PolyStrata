@@ -32,7 +32,7 @@ namespace strata::poly {
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
 #else
     static constexpr int kLandingRows = kMaxRows;
@@ -300,7 +300,7 @@ public:
         err = "dflash2_poly: BatchSlotItem draft_slots not implemented on Metal";
         return false;
     }
-#elif !defined(STRATA_GPU_SYCL)
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
     int n_slot_rings() const { return num_slot_rings(); }
     bool copy_slot(int, int, std::string& err) {
@@ -364,7 +364,14 @@ public:
     bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
     bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
 #else
-    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings not implemented on SYCL"; return false; }
+    bool init_slot_rings(int, std::string& err) {
+#if defined(STRATA_GPU_VULKAN)
+        err = "dflash2_poly: multi-slot rings not implemented on Vulkan";
+#else
+        err = "dflash2_poly: multi-slot rings not implemented on SYCL";
+#endif
+        return false;
+    }
     int n_slot_rings() const { return 1; }
     bool copy_slot(int, int, std::string& err) {
         err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
@@ -410,7 +417,11 @@ public:
         return false;
     }
     bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+#if defined(STRATA_GPU_VULKAN)
+        err = "dflash2_poly: draft_slots not implemented on Vulkan";
+#else
         err = "dflash2_poly: draft_slots not implemented on SYCL";
+#endif
         return false;
     }
     bool ensure_slot_rings(int, std::string& err) {
@@ -448,7 +459,7 @@ public:
     }
 #endif
 
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
     /// real committed ring KV + Block 1's 70 KB speculative KV scratch (`spec_k`/`spec_v`, zero ring pollution!).
@@ -484,7 +495,7 @@ public:
     void set_max_drafts(int n);
     int max_drafts() const;
 
-#if !defined(STRATA_GPU_SYCL)
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     /// Opt-in B<=8 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
     void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4);
     bool tree_mode() const;

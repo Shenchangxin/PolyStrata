@@ -121,7 +121,7 @@ struct PrefillSliceConfig {
             const long long x = std::strtoll(v, &end, 10);
             if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
         }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
         else {
             const int def_chunk = cuda_detail::active_cuda_tier_defaults().partial_writing_chunk;
