@@ -343,12 +343,36 @@ void test_empirical_mode_policy_and_transitions() {
     constexpr int kMaxD = kBlkCap - 1;
     const float probs_hi[kMaxD] = {0.92f, 0.88f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
 
-    // Default-OFF invariant and preserved n_act <= 16 -> 64 cap under step_r256.
+    // Default-OFF invariant and preserved n_act <= 16 -> 64 cap under step_r256,
+    // plus opt-in STRATA_POLY_STEP_R256_LOW_C_CAP custom low_c_cap & [64, 256] clamping.
     ConcaveStepCostModel cost(256, 8, 256, 64);
     CHECK(!cost.empirical_mode());
     CHECK(metal_step_r256_effective_r_cap(true, 16, 256) == 64);
     CHECK(metal_step_r256_effective_r_cap(true, 1, 256) == 64);
     CHECK(metal_step_r256_effective_r_cap(true, 64, 256) == 256);
+    CHECK(metal_step_r256_effective_r_cap(false, 16, 256, 127) == 256);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 80) == 80);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 96) == 96);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 112) == 112);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 127) == 127);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 90, 127) == 90);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 32) == 64);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256, 512) == 256);
+    CHECK(metal_step_r256_effective_r_cap(true, 17, 256, 80) == 256);
+    using strata::poly::parse_step_r256_low_c_cap_env;
+    CHECK(parse_step_r256_low_c_cap_env(nullptr) == 64);
+    CHECK(parse_step_r256_low_c_cap_env("") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("   ") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("0") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("-80") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("abc") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("80x") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("32") == 64);
+    CHECK(parse_step_r256_low_c_cap_env("64") == 64);
+    CHECK(parse_step_r256_low_c_cap_env(" 96 ") == 96);
+    CHECK(parse_step_r256_low_c_cap_env("127") == 127);
+    CHECK(parse_step_r256_low_c_cap_env("256") == 256);
+    CHECK(parse_step_r256_low_c_cap_env("512") == 256);
 
     cost.set_empirical_mode(true);
     CHECK(cost.empirical_mode());
@@ -493,6 +517,78 @@ void test_batch_step_needs_keep_policy() {
     }
 }
 
+void test_cuda_batch_df2_wide_policy() {
+    using strata::poly::cuda_batch_df2_wide_enabled;
+    using strata::poly::cuda_batch_df2_wide_override;
+    using strata::poly::cuda_batch_df2_wide_ro_rows;
+    using strata::poly::cuda_batch_df2_wide_slots;
+    using strata::poly::parse_cuda_batch_df2_wide_env;
+
+    CHECK(parse_cuda_batch_df2_wide_env(nullptr) == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("0") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("00") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("off") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("OFF") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("false") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("FALSE") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("no") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("NO") == 0);
+
+    CHECK(parse_cuda_batch_df2_wide_env("1") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("true") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("TRUE") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("on") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("ON") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("yes") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("YES") == 16);
+
+    CHECK(parse_cuda_batch_df2_wide_env("2") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("8") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("12") == 12);
+    CHECK(parse_cuda_batch_df2_wide_env("16") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("32") == 32);
+    CHECK(parse_cuda_batch_df2_wide_env("64") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("65") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("128") == 64);
+
+    CHECK(parse_cuda_batch_df2_wide_env("-1") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("+16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env(" 16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16 ") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16x") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("abc") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("999999999999999999") == 0);
+
+    CHECK(cuda_batch_df2_wide_ro_rows(0) == 31);
+    CHECK(cuda_batch_df2_wide_ro_rows(8) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(16) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(24) == 96);
+    CHECK(cuda_batch_df2_wide_ro_rows(32) == 128);
+    CHECK(cuda_batch_df2_wide_ro_rows(64) == 256);
+
+    cuda_batch_df2_wide_override(0);
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+
+    cuda_batch_df2_wide_override(16);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CHECK(cuda_batch_df2_wide_slots() == 16);
+    CHECK(cuda_batch_df2_wide_enabled());
+    cuda_batch_df2_wide_override(64);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(100);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(4);
+    CHECK(cuda_batch_df2_wide_slots() == 8);
+#else
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+#endif
+    cuda_batch_df2_wide_override(-1);
+}
+
 }  // namespace
 
 int main() {
@@ -503,6 +599,7 @@ int main() {
     test_n_act_transitions_and_nd_tracker();
     test_empirical_mode_policy_and_transitions();
     test_batch_step_needs_keep_policy();
+    test_cuda_batch_df2_wide_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_df2_policy_test: FAILED (%d failures, %d passed)\n", g_fail, g_pass);
         return 1;

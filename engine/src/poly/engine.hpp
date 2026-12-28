@@ -17,6 +17,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 #include "bulk_pin_mirror.hpp"
 #endif
+#include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -25,6 +26,7 @@
 #include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
+#include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
@@ -486,6 +488,7 @@ struct Layer {
     size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
     size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
     bool planar_q6_n8 = false;         ///< opt-in STRATA_METAL_PLANAR_Q6K: cached Q6_K down slots hold TileQ6K_N8
+    bool planar_moe_n16 = false;       ///< opt-in STRATA_METAL_PLANAR_MOE_N16=1: cached routed MoE slots hold Tile*K_N16
     /// Opt-in STRATA_POLY_MTP_BF16_TO_Q8=1: exp_gate/exp_up/exp_down point into heap-owned exp_owned instead of the
     /// mapped GGUF (layers_ is sized before pass 1 and never reallocates after load_moe()). Page-drop / madvise /
     /// mlock / pool paths must skip exp_owned_mem layers (MADV_DONTNEED on anonymous heap memory zeros it on Linux).
@@ -851,7 +854,8 @@ public:
     /// dropping non-A10 layers onto unaggregated mmq.
     static bool prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
                                                  bool saw_moe, bool all_a10_moe, bool any_a10_moe,
-                                                 bool any_planar_q6_n8 = false) noexcept;
+                                                 bool any_planar_q6_n8 = false,
+                                                 bool any_planar_moe_n16 = false) noexcept;
     static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
                                           uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
     static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
@@ -1019,6 +1023,17 @@ public:
     /// Native multi-concurrency batched DFlash2 speculative decoding (Metal step_multi or CUDA step_batch).
     virtual bool batch_df2_active() const { return !next_ && !split_ && supports_batch_df2(); }
     virtual bool supports_batch_df2() const { return false; }
+    virtual int batch_df2_max_slots() const {
+#if defined(STRATA_GPU_METAL)
+        return 65;
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const int wide = poly::cuda_batch_df2_wide_slots();
+        return wide > 0 ? std::min(64, wide) : 8;
+#else
+        return 8;
+#endif
+    }
     virtual int batch_df2_max_rows() const { return 0; }
     virtual int batch_df2_block_size() const { return 0; }
     virtual bool batch_df2_slot_ready(int seq) const {
@@ -1140,6 +1155,39 @@ public:
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    /// Optional batching brackets around multi-block load_rows() restores (default no-op).
+    /// Defers redundant per-block GPU sync / host-KV clear / hot-ring rebuilds until end_load_rows().
+    void begin_load_rows();
+    void end_load_rows(bool commit_hot_ring = true);
+    /// Opt-in Metal Direct-Mount read-only `.bcs` cold KV + compact FP16 idx_pool (STRATA_METAL_DISK_KV_DIRECT_MOUNT=1).
+    /// Default OFF / unsupported on CUDA, HIP, SYCL, planar cold KV, BasinKV, and multi-GPU split.
+    virtual bool supports_disk_kv_direct_mount() const { return false; }
+    virtual size_t disk_kv_block_bytes() const { return 0; }
+    virtual size_t disk_idx_block_bytes() const { return 0; }
+    virtual int disk_kv_cold_layers() const { return 0; }
+    virtual size_t disk_kv_cold_row_stride() const { return 0; }
+    virtual void save_disk_idx_block(int64_t block_index, uint8_t* dst) {
+        (void) block_index;
+        (void) dst;
+    }
+    virtual void load_disk_idx_block(int64_t block_index, const uint8_t* src) {
+        (void) block_index;
+        (void) src;
+    }
+    virtual bool read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const {
+        (void) block_index;
+        (void) off;
+        (void) dst;
+        (void) len;
+        return false;
+    }
+    virtual void sync_disk_kv_cold() {}
+    virtual DiskKvColdDetach detach_kv_cold_for_disk_park(int64_t end) {
+        (void) end;
+        return {};
+    }
+    virtual void mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) { (void) blocks; }
+    virtual void unmount_kv_cold_blocks() noexcept {}
     /// Parse STRATA_POLY_PINNED_ROW_RING (0/unset/invalid = disabled; 1 = 64 MiB; N >= 16 = clamp(N, 16, 64) MiB).
     static size_t parse_pinned_row_ring_env(const char* raw) noexcept;
     /// Active per-half pinned staging ring size in bytes for CUDA save_rows()/load_rows() (0 when disabled).
@@ -1480,6 +1528,8 @@ public:
     static bool metal_step_r64_enabled() noexcept;
     /// Whether Metal concurrent batch step_windows() R=65..256 unlock is active (STRATA_METAL_STEP_R256=1, >= 96 GiB RAM).
     static bool metal_step_r256_enabled() noexcept;
+    /// Opt-in CUDA wide step() row ceiling (STRATA_POLY_CUDA_STEP_RMAX, default 64 / OFF -> 0 B extra VRAM).
+    int cuda_step_rmax_limit() const noexcept { return poly::cuda_step_rmax_limit(); }
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
     /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
@@ -1791,6 +1841,8 @@ protected:
     virtual size_t card_row_bytes() const = 0;
     virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
     virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
+    virtual void begin_card_load_rows() {}
+    virtual void end_card_load_rows(bool commit_hot_ring) { (void) commit_hot_ring; }
     /// The scratch of the architecture's own kernels, a fbuf() each, for buf_rows_ tokens.  Called twice: the first
     /// time only counts.  With two layouts (scratch_layouts()) it is called again at each change of layout, and must
     /// do nothing but give the buffers their places.
@@ -1859,7 +1911,11 @@ protected:
     virtual void on_graph_launch() {}
     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
-    virtual void on_loaded() {}
+    virtual void on_loaded() {
+#if defined(STRATA_GPU_METAL)
+        maybe_repack_planar_moe_n16();
+#endif
+    }
     /// An architecture with its own host expert cache fills it at on_loaded(); the engine's background touch of the
     /// mapped cold experts would only put the same bytes in the page cache twice.
     virtual bool skips_cold_mapper() const { return false; }
@@ -2100,6 +2156,7 @@ protected:
     bool output_planar_q6_n8_ = false;
     int saved_expert_swaps_ = -1;
     virtual bool head_slices_aligned_8() const { return true; }
+    void maybe_repack_planar_moe_n16();
     void maybe_repack_planar_q6k(bool allow_head = true);
     virtual void maybe_repack_planar_q8_k8() {}
     /// Opt-in per architecture: run moe_shared() + moe_card() as concurrent ParallelScope waves inside whole_rec_.
@@ -2109,6 +2166,9 @@ protected:
         return false;
     }
 #endif
+    /// False when an architecture has host-only routed MoE layers (e.g. DeepSeek4 hash by_token layers where
+    /// route_card() returns false) that must not be repacked into Tile*K_N16 for GPU-routed moe_mpp_a10.
+    virtual bool supports_planar_moe_n16_routing() const { return true; }
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
@@ -3158,6 +3218,7 @@ protected:
     };
     MetalHeadroomBreakdown metal_host_headroom_breakdown();
     size_t metal_host_headroom();
+    size_t metal_flat_prefill_reclaimable_headroom_bytes();
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_release_dev_ptr(void* p, bool nothrow = false);
@@ -3215,6 +3276,7 @@ protected:
     bool metal_has_pre_vision_vm_ = false;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
+    bool metal_vision_released_ = false;
     int metal_whole_chunk_ = 0;
     int metal_end_read_stage_free_env_ = -1;
     bool metal_stage_temp_released_ = false;
@@ -3902,7 +3964,13 @@ protected:
     int64_t a10_held_cols_ = 0;
     int a10_held_n_ = 0;
     int metal_parallel_depth_ = 0;
+    int ffn_xh_layer_ = -1;      ///< Layer index owning cached FP16 ffn_xh_
+    int ffn_xh_rows_ = 0;        ///< Row count matching cached FP16 ffn_xh_
+    bool ffn_xh_recorded_ = false;  ///< recording_ state when ffn_xh_ was produced (prevents cross-graph mismatch)
 #endif
+    void* ffn_xh_ = nullptr;          ///< cached FP16 xn_ passed from hc_ffn gr_a10 / gr_a10_b32 to FFN projections/MoE
+    bool ffn_xq_skipped_ = false;     ///< true when hc_ffn skipped Q8_1 quantization (Metal or CUDA batched prefill)
+    int ffn_xq_skipped_layer_ = -1;   ///< layer index owning ffn_xq_skipped_ across active_pack_ calls
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...

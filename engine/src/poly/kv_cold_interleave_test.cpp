@@ -1089,6 +1089,35 @@ void test_tier_and_env_policy() {
     CHECK(metal_kv_cold_interleave_policy(1, false, m3_10c_32g));
     CHECK(metal_kv_cold_interleave_policy(1, true,  m4_10c_32g));
 
+    // Broad Metal 3 opt-in (4th arg m3_broad_opt): unlocks Apple7/8 streaming (<= 24 GiB, 7..16c) only;
+    // Apple7/8 >= 32 GiB, Apple11, low-core/wide-core, and autotune=0 remain OFF.
+    {
+        const MetalHwTopo m1_air_7c_8g   = make_topo(false, 13,  7, uint64_t(8) << 30);
+        const MetalHwTopo m1_8c_16g      = make_topo(false, 13,  8, uint64_t(16) << 30);
+        const MetalHwTopo m2_16c_24g     = make_topo(false, 14, 16, uint64_t(24) << 30);
+        const MetalHwTopo m1_pro_14c_32g = make_topo(false, 13, 14, uint64_t(32) << 30);
+        const MetalHwTopo m1_max_32c_64g = make_topo(false, 13, 32, uint64_t(64) << 30);
+        const MetalHwTopo m2_10c_32g     = make_topo(false, 14, 10, uint64_t(32) << 30);
+        const MetalHwTopo m1_6c_16g      = make_topo(false, 13,  6, uint64_t(16) << 30);
+        const MetalHwTopo m2_18c_24g     = make_topo(false, 14, 18, uint64_t(24) << 30);
+        MetalHwTopo a11_flag_8c_16g      = make_topo(true,  17,  8, uint64_t(16) << 30);
+        a11_flag_8c_16g.is_apple11 = true;
+
+        for (const MetalHwTopo& t : {m1_air_7c_8g, m1_8c_16g, m2_10c_24g, m2_16c_24g}) {
+            CHECK(!metal_kv_cold_interleave_policy(-1, true,  t, false));
+            CHECK(metal_kv_cold_interleave_policy(-1,  true,  t, true));
+            CHECK(!metal_kv_cold_interleave_policy(-1, false, t, true));
+            CHECK(!metal_kv_cold_interleave_policy(0,  true,  t, true));
+            CHECK(metal_kv_cold_interleave_policy(1,   false, t, false));
+        }
+        for (const MetalHwTopo& t : {m1_pro_14c_32g, m1_max_32c_64g, m2_10c_32g,
+                                     m1_6c_16g, m2_18c_24g, m6_12c_24g, a11_flag_8c_16g}) {
+            CHECK(!metal_kv_cold_interleave_policy(-1, true, t, false));
+            CHECK(!metal_kv_cold_interleave_policy(-1, true, t, true));
+            CHECK(!metal_kv_cold_interleave_policy(-1, false, t, true));
+        }
+    }
+
     // Live env round-trip (save/restore caller env cleanly).
     const char* env_key = "STRATA_METAL_KV_COLD_INTERLEAVE";
     const char* prev = std::getenv(env_key);
@@ -1109,11 +1138,50 @@ void test_tier_and_env_policy() {
     else set_env_var(env_key, nullptr);
 }
 
+void test_miss_run_split_block_mod() {
+    // Contiguous and gap-coalesced misses straddling 1024-QSA-block (4096-row) direct-mount boundaries.
+    const std::vector<KvColdMissItem> items = {
+        {1020, 0}, {1022, 1}, {1023, 2},
+        {1024, 3}, {1025, 4}, {1027, 5},
+        {2046, 6}, {2047, 7}, {2048, 8},
+    };
+    std::vector<KvColdMissRun> runs;
+
+    // Default split_block_mod=0 coalesces across 1023->1024 and 2047->2048 (8 * 2048 = 16 KiB VM page).
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 0);
+    CHECK(runs.size() == 2);
+    CHECK(runs[0].start == 0 && runs[0].len == 6);  // 1020..1027 coalesced across 1024
+    CHECK(runs[1].start == 6 && runs[1].len == 3);  // 2046..2048 coalesced across 2048
+
+    // split_block_mod=1024 splits strictly at every 1024-block boundary while still coalescing inside each bucket.
+    build_kv_cold_miss_runs(items.data(), (int) items.size(), /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 1024);
+    CHECK(runs.size() == 4);
+    CHECK(runs[0].start == 0 && runs[0].len == 3);  // [1020, 1022, 1023] in bucket 0
+    CHECK(runs[1].start == 3 && runs[1].len == 3);  // [1024, 1025, 1027] in bucket 1
+    CHECK(runs[2].start == 6 && runs[2].len == 2);  // [2046, 2047] in bucket 1
+    CHECK(runs[3].start == 8 && runs[3].len == 1);  // [2048] in bucket 2
+
+    // Verify invariant over every emitted run: first and last block always share the same 1024-block bucket.
+    for (const KvColdMissRun& r : runs) {
+        const int32_t b_first = items[(size_t) r.start].blk;
+        const int32_t b_last = items[(size_t) (r.start + r.len - 1)].blk;
+        CHECK(b_first / 1024 == b_last / 1024);
+    }
+
+    // Gap-only straddle across boundary (1022 -> 1025, gap=2 blocks within VM page) MUST also split!
+    const std::vector<KvColdMissItem> gap_straddle = {{1022, 0}, {1025, 1}};
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 0);
+    CHECK(runs.size() == 1 && runs[0].len == 2);
+    build_kv_cold_miss_runs(gap_straddle.data(), 2, /*block_bytes=*/2048, /*allow_gap_coalesce=*/true, runs, 1024);
+    CHECK(runs.size() == 2 && runs[0].start == 0 && runs[0].len == 1 && runs[1].start == 1 && runs[1].len == 1);
+}
+
 }  // namespace
 
 int main() {
     test_layout_init_and_zero_growth();
     test_miss_run_planner();
+    test_miss_run_split_block_mod();
     test_real_file_equivalence();
     test_tier_and_env_policy();
     if (g_fail != 0) {

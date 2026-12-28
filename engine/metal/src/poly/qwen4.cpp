@@ -500,13 +500,13 @@ QsaTopkPartScratch& qsa_topk_part_scratch() {
 }
 
 // Persistent zero-initialized per-stream histogram scratch for STRATA_METAL_QSA_TOPK_DECODE_PAR=1.
-// Fixed 128 KiB per stream (16 rows x 2048 uint32 bins). Lazily allocated only on the first
-// uncaptured call with rows in 1..16 and score_stride > 16384; Stage 2 resets active bins via
+// Fixed 512 KiB per stream (64 rows x 2048 uint32 bins). Lazily allocated only on the first
+// uncaptured call with rows in 1..64 and score_stride > 16384; Stage 2 resets active bins via
 // atomic_exchange(..., 0u) so the buffer remains zeroed across calls and ICB graph replays.
 struct QsaTopkDpScratch {
     static constexpr size_t kDpBins = 2048ULL;
-    static constexpr size_t kDpMaxRows = 16ULL;
-    static constexpr size_t kDpBytes = kDpMaxRows * kDpBins * sizeof(uint32_t);  // 131072 B (128 KiB)
+    static constexpr size_t kDpMaxRows = 64ULL;
+    static constexpr size_t kDpBytes = kDpMaxRows * kDpBins * sizeof(uint32_t);  // 524288 B (512 KiB)
 
     struct Slot {
         void* base = nullptr;
@@ -2127,9 +2127,11 @@ bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* s
                                 int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
                                 void* stream, const long long* at, bool per_row_at) {
     if (!q4_metal_qsa_topk_decode_par_enabled() || !gpu::metal::optimize()) return false;
-    if (rows < 1 || rows > 16 || score_stride <= 4096 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
+    if (rows < 1 || score_stride <= 4096 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
         return false;
     }
+    const int max_rows = (score_stride <= 16384) ? 256 : int(QsaTopkDpScratch::kDpMaxRows);
+    if (rows > max_rows) return false;
     if (per_row_at && !at) return false;
     const auto& caps = qsa_topk_dp_caps();
     if (!caps.ready) return false;
@@ -2183,7 +2185,10 @@ bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* s
     if (!g_hist) return false;
 
     int n_parts = (64 + rows - 1) / rows;
-    if (score_stride >= 32768) n_parts = std::max(n_parts, 16);
+    if (score_stride >= 32768) {
+        const int min_parts = (rows <= 16) ? 16 : ((rows <= 32) ? 8 : 4);
+        n_parts = std::max(n_parts, min_parts);
+    }
     n_parts = std::min({n_parts, 64, std::max(1, (score_stride + 255) / 256)});
     const size_t hist_b = size_t(rows) * QsaTopkDpScratch::kDpBins * sizeof(uint32_t);
 
@@ -2365,13 +2370,17 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 }
 
 static bool qsa_a10_fast_allowed_for_rows(int rows) noexcept {
-    // On Apple10 streaming SKUs <= 12 GPU cores (e.g. 8c/10c base Apple10), rows=17..32 prefill
-    // slices hit n_splits=1 in the decode-oriented qsa_a10_attend kernel; keep <= 16 for decode
-    // unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
+    // On streaming SKUs <= 12 GPU cores (e.g. 8c/10c base Apple10 or non-Apple10 under M3_OPS_OPT),
+    // rows=17..32 prefill slices hit n_splits=1 in the decode-oriented qsa_a10_attend kernel;
+    // keep <= 16 for decode unless STRATA_METAL_AUTOTUNE=0 or STRATA_METAL_QSA_A10_FAST is set explicitly.
     if (rows <= 16) return true;
     if (!metal_detail::metal_autotune_enabled()) return true;
     const auto& topo = metal_detail::hw_topo();
-    if (!(metal_detail::is_apple10_stream_base_tier(topo) && topo.gpu_cores <= 12)) return true;
+    const bool low_core_cap =
+        topo.gpu_cores <= 12 &&
+        (metal_detail::is_apple10_stream_base_tier(topo) ||
+         (!topo.is_apple10 && metal_detail::metal_m3_ops_opt_enabled()));
+    if (!low_core_cap) return true;
     return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") >= 0;
 }
 
@@ -4067,8 +4076,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               const float* gr_xn, float* out, void* out_xq, unsigned* /*q8_cnt*/,
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
-        const auto fmt = metal_planar_pack_query(w_up);
-        if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
+        if (metal_planar_pack_query(w_up) != PlanarPackFormat::None) return false;
     }
     if (rows <= 0 || rows > 64 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0) return false;
     if (!w_up || (!lo_f32 && !lo_xq) || !gr_xn || !out) return false;
@@ -4150,8 +4158,7 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
                            float* lo, void* lo_xq, float* inject, unsigned* /*q8_cnt*/,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
-        const auto fmt = metal_planar_pack_query(w);
-        if (fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8) return false;
+        if (metal_planar_pack_query(w) != PlanarPackFormat::None) return false;
     }
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0 || hc_dim <= 0)
         return false;
@@ -4319,19 +4326,19 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 bool q4_metal_gr_fused_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PARALLEL_WAVES");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 bool q4_metal_fused_epilogue_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_FUSED_EPILOGUE");
     if (env >= 0) return env != 0;
-    return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
+    return metal_detail::metal_m3_system_opt_enabled();
 }
 
 namespace {
@@ -4456,8 +4463,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (__builtin_expect(metal_planar_pack_registry_active(), 0)) {
         auto is_packed_tile = [](const void* ptr) noexcept {
             if (!ptr) return false;
-            const auto fmt = metal_planar_pack_query(ptr);
-            return fmt == PlanarPackFormat::Q8_0_K8 || fmt == PlanarPackFormat::Q6_K_N8;
+            return metal_planar_pack_query(ptr) != PlanarPackFormat::None;
         };
         if (is_packed_tile(w_down) || is_packed_tile(w_inj) || is_packed_tile(w_up)) return false;
     }

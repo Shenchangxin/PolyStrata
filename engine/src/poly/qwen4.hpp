@@ -65,6 +65,20 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool supports_pinned_park() const noexcept override;
+    void begin_card_load_rows() override;
+    void end_card_load_rows(bool commit_hot_ring) override;
+    bool supports_disk_kv_direct_mount() const override;
+    size_t disk_kv_block_bytes() const override;
+    size_t disk_idx_block_bytes() const override;
+    int disk_kv_cold_layers() const override;
+    size_t disk_kv_cold_row_stride() const override;
+    void save_disk_idx_block(int64_t block_index, uint8_t* dst) override;
+    void load_disk_idx_block(int64_t block_index, const uint8_t* src) override;
+    bool read_disk_kv_block(int64_t block_index, uint64_t off, uint8_t* dst, uint64_t len) const override;
+    void sync_disk_kv_cold() override;
+    DiskKvColdDetach detach_kv_cold_for_disk_park(int64_t end) override;
+    void mount_kv_cold_blocks(std::vector<MountedKvBlock> blocks) override;
+    void unmount_kv_cold_blocks() noexcept override;
     size_t pinned_park_flat_bytes(int64_t first, int64_t n) const override;
     PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) override;
     bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) override;
@@ -150,6 +164,7 @@ protected:
     bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                 int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                 PolyTreeSpec* trees_out, int max_drafts_cap = 0) override;
+    int batch_df2_max_slots() const override;
     int batch_df2_max_rows() const override;
     int batch_df2_block_size() const override;
     bool batch_df2_slot_ready(int seq) const override;
@@ -919,6 +934,7 @@ private:
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
+    static bool metal_disk_kv_direct_mount_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static int metal_kv_cold_io_threads() noexcept;
@@ -1052,9 +1068,6 @@ private:
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     void* attn_xh_ = nullptr;          // cached FP16 xn_ passed from gr_a10(hc_attn) to gdn()/attn()
     bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
-    void* ffn_xh_ = nullptr;           // cached FP16 xn_ passed from gr_a10(hc_ffn) / Wave 1 (sh_gu) to Wave 3 (moe_a10_gu)
-    bool ffn_xq_skipped_ = false;      // true when hc_ffn skipped Q8_1 quantization (Metal moe_a10 or CUDA batched prefill opt)
-    int ffn_xq_skipped_layer_ = -1;    // layer index owning ffn_xq_skipped_ across active_pack_ calls
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
@@ -1155,10 +1168,18 @@ private:
     int64_t kv_cold_file_bytes_ = 0;
     std::unique_ptr<KvColdIoPool> hk_io_pool_;
     int hk_io_pool_threads_ = 0;
-    void kv_cold_open(int n_layers);
+    bool disk_kv_direct_mount_active_ = false;
+    bool disk_kv_direct_mount_logged_ = false;
+    size_t disk_idx_block_bytes_ = 0;
+    std::vector<MountedKvBlock> mounted_kv_blocks_;
+    int64_t mounted_kv_rows_ = 0;
+    void refresh_disk_kv_direct_mount();
+    void truncate_mounted_kv_for_pos(int64_t pos);
+    void kv_cold_open(int n_layers, bool quiet = false);
     void kv_cold_close() noexcept;
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
     void kv_cold_pread(void* dst, size_t len, int64_t off) const;
+    void kv_cold_pread_interleaved_raw(int cold_layer_idx, int64_t row0, int64_t n_rows, uint8_t* dst) const;
     void kv_cold_pwrite(const void* src, size_t len, int64_t off) const;
     void kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
                                   uint8_t* const* plane_dst) const;
@@ -1587,6 +1608,20 @@ private:
 #else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
 #endif
+    int batch_ro_max_rows() const noexcept {
+#if defined(STRATA_USE_HIP)
+        return kBatchRoMaxRows;
+#elif !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+        const int wide_slots = poly::cuda_batch_df2_wide_slots();
+        if (wide_slots <= 0) return kBatchRoMaxRows;
+        if (df2_ && !df2_->wide_batch_supported()) return kBatchRoMaxRows;
+        const int want = poly::cuda_batch_df2_wide_ro_rows(wide_slots);
+        return (rows_ > 0) ? std::min(rows_, want) : want;
+#else
+        return kBatchRoMaxRows;
+#endif
+    }
+    int batch_ro_alloc_rows_ = 0;
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
@@ -1614,6 +1649,8 @@ private:
     std::vector<uint8_t> df2_ring_save_tmp_;
 #endif
 #endif
+    bool in_load_rows_batch_ = false;
+    int64_t load_rows_batch_hi_ = 0;
 };
 
 }  // namespace strata::poly
