@@ -28,6 +28,7 @@
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
+#include "metal_fast_load.hpp"
 #include "../../metal/src/poly/metal_bell_adapt.hpp"
 #include "../../metal/src/poly/online_tune.hpp"
 #endif
@@ -55,6 +56,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -84,6 +86,25 @@ struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
 enum class LinuxNumaReason : int;
+
+/// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
+inline bool startup_prof_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("STRATA_STARTUP_PROF");
+        if (!v || !*v) return false;
+        auto eq = [v](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(v[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        return eq("1") || eq("true") || eq("on");
+    }();
+    return on;
+}
 #if defined(STRATA_GPU_METAL)
 void clear_dense_i8_prequant() noexcept;
 #endif
@@ -696,6 +717,15 @@ public:
         uint8_t* state;
     };
     int max_read() const { return read_rows_; }
+    /// Preferred per-sequence token alignment for opt-in multi-wave BCO slicing (matches active CUDA
+    /// Window-Outer budget when enabled, else `max_rows()`).
+    int bco_wave_align() const noexcept {
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+        return cuda_agg_win_outer_cap_ > 0 ? cuda_agg_win_outer_cap_ : rows_;
+#else
+        return rows_;
+#endif
+    }
     /// `turn`, when given, is asked each time the read's tokens are through one more layer (or, where the read
     /// is its calls one by one, through one more call), with how many of how many that is.  False gives the read
     /// up: read() returns false, and what the engine holds from pos() on is spoiled, its recurrent state and a
@@ -1129,6 +1159,7 @@ public:
     /// Configure the per-engine PinnedParkPool default budget cap (MiB; <= 0 disables unless env overrides).
     void set_pinned_park_budget_mib(int64_t park_mib) noexcept;
     /// Opt-in single-card CUDA flat pinned park API (default: unsupported).
+    virtual bool supports_pinned_park() const noexcept { return false; }
     virtual size_t pinned_park_flat_bytes(int64_t first, int64_t n) const {
         (void) first;
         (void) n;
@@ -1876,6 +1907,9 @@ protected:
     virtual bool supports_moe_agg() const { return false; }
     /// Whether early alloc_caches() latched an auto-promoted FP16 QSA index pool that requires TC.
     virtual bool latched_idx_pool_fp16_tc() const noexcept { return false; }
+    /// Called once after settled CUDA hardware-tier defaults are published (post-fill_expert_cache(),
+    /// outside CUDA Graph capture) so architectures can prepare kernels newly enabled by tier defaults.
+    virtual void on_cuda_tier_defaults_settled() {}
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
@@ -2924,6 +2958,17 @@ protected:
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+    void invalidate_midgen_vram_poll_cache() noexcept {
+        vram_last_actual_poll_ms_ = -1;
+        vram_last_poll_free_bytes_ = 0;
+        vram_last_poll_kv_mapped_bytes_ = 0;
+        vram_last_poll_kv_step_bytes_ = 0;
+        vram_last_poll_ledger_bytes_ = 0;
+    }
+    void reset_vram_poll_state() noexcept {
+        vram_limiter_.reset();
+        invalidate_midgen_vram_poll_cache();
+    }
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq = -2
 #if defined(STRATA_GPU_METAL)
                             , MetalPendingFreeSnapshot* persist_pending = nullptr
@@ -3208,6 +3253,12 @@ protected:
     bool metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes, size_t min_free_bytes,
                                const char* what);
     void metal_unregister_all_nocopy();
+    bool metal_dense_batch_drop_ = false;
+    MetalFastLoadDropMode metal_dense_drop_mode_ = MetalFastLoadDropMode::PerSlabMsync;
+    std::vector<std::pair<const void*, size_t>> metal_dense_drop_ranges_;
+    size_t metal_dense_drop_bytes_ = 0;
+    void metal_dense_record_drop(const void* p, size_t n);
+    void flush_metal_dense_drops() noexcept;
 #endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     struct SmePrefillEnv {
@@ -3458,6 +3509,7 @@ protected:
     /// (lend_give()).  False where it cannot be mapped (no VMM, split cards, a full card).
     bool lend_map(Mapped& m, size_t bytes, size_t most, const char* what);
     void lend_give();
+    virtual void on_lend_give() noexcept {}
     std::vector<Mapped*> lent_maps_;
     size_t lend_cut_ = 0;
     HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
@@ -3526,6 +3578,11 @@ protected:
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
+    int64_t vram_last_actual_poll_ms_ = -1;
+    uint64_t vram_last_poll_free_bytes_ = 0;
+    uint64_t vram_last_poll_kv_mapped_bytes_ = 0;
+    uint64_t vram_last_poll_kv_step_bytes_ = 0;
+    uint64_t vram_last_poll_ledger_bytes_ = 0;
     DxgiReclaimTracker dxgi_reclaim_;
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery
@@ -4100,6 +4157,7 @@ protected:
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
+    int cuda_agg_last_wins_ = 0;
     CudaAggVramLayout cuda_agg_layout_{};
     float* cuda_agg_r_ = nullptr;
     uint8_t* cuda_agg_xq_ = nullptr;

@@ -64,6 +64,7 @@ public:
     std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    bool supports_pinned_park() const noexcept override;
     size_t pinned_park_flat_bytes(int64_t first, int64_t n) const override;
     PinnedParkAlloc alloc_pinned_park_buffer(size_t bytes) override;
     bool save_rows_flat_pinned(int64_t first, int64_t n, uint8_t* dst) override;
@@ -346,6 +347,7 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void on_lend_give() noexcept override { invalidate_qsa_gather_epoch(); }
     void on_copy_seq(int from, int to) override;
     void on_copy_seq_many(int from, const std::vector<int>& dsts) override;
     void on_bind(int prev, int next) override;
@@ -376,6 +378,7 @@ protected:
     bool latched_idx_pool_fp16_tc() const noexcept override {
         return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
     }
+    void on_cuda_tier_defaults_settled() override;
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
@@ -861,6 +864,8 @@ private:
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
     void validate_draft_head_options();
+    bool bind_df2_host_embed(DFlash2Drafter& d, std::string& err) const;
+    void finalize_df2_prepare(bool* mega_df2_bound = nullptr);
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool load_dmtp_drafter(const std::string& dir);
@@ -1012,6 +1017,7 @@ private:
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
+    bool qsa_topk_v2_prepared_ = false;     ///< true once q4_qsa_topk_v2_prepare() ran and logged on this instance
     int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -1178,6 +1184,16 @@ private:
     Mapped qsa_gm_[4];
     uint32_t* qsa_stamp_ = nullptr;
     uint32_t qsa_epoch_ = 0;
+    int qsa_gather_cache_layer_ = -1;
+    int qsa_gather_cache_seq_ = -1;
+    int64_t qsa_gather_cache_hi_ = 0;
+    uint32_t qsa_gather_cache_epoch_ = 0;
+    void invalidate_qsa_gather_epoch() noexcept {
+        qsa_gather_cache_layer_ = -1;
+        qsa_gather_cache_seq_ = -1;
+        qsa_gather_cache_hi_ = 0;
+        qsa_gather_cache_epoch_ = 0;
+    }
     bool qsa_gather_on() const;
     mutable int qsa_warp_ = 0;   ///< HIP: the card's warp size (0 = not asked yet, -1 = unknown)
     size_t qsa_plane_bytes(int plane) const;
@@ -1263,6 +1279,7 @@ private:
     int64_t df2_fused_pos0_ = 0;
     int df2_fused_n_ = 0;
     int df2_row_off_ = 0;
+    bool df2_prepared_ = false;
     bool df2_early_commit_ = false;
     bool df2_l36_ev_ready_ = false;
     bool df2_in_replay_ = false;
