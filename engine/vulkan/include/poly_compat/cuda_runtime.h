@@ -9,6 +9,8 @@
 #include "cuda_device_builtins.h"
 
 #include <cmath>
+// MSVC puts the C float math names in std; libstdc++ leaves them in the global namespace.
+#if defined(_MSC_VER)
 using std::fmaxf;
 using std::fminf;
 using std::sqrtf;
@@ -19,6 +21,7 @@ using std::logf;
 using std::sinf;
 using std::cosf;
 using std::tanhf;
+#endif
 
 template <typename T> static inline T min(T a, T b) { return strata_min(a, b); }
 template <typename T> static inline T max(T a, T b) { return strata_max(a, b); }

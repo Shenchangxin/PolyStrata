@@ -596,8 +596,8 @@ void attend_batch(void*, const float* q, const uint16_t* kcache, const uint16_t*
 size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
     if (chunk <= 0 || n_head <= 0 || max_rows <= 0 || dim <= 0) return 0;
     long long span = 256;
-    while ((long long(max_rows) + span - 1) / span > 64) span *= 2;
-    const int n_runs = int((long long(max_rows) + span - 1) / span);
+    while ((static_cast<long long>(max_rows) + span - 1) / span > 64) span *= 2;
+    const int n_runs = static_cast<int>((static_cast<long long>(max_rows) + span - 1) / span);
     return size_t(chunk) * size_t(n_head) * size_t(n_runs) * size_t(dim + 2);
 }
 

@@ -43,7 +43,6 @@ static inline int __clzll(long long v) {
 #else
 static inline int __popc(unsigned v) { return __builtin_popcount(v); }
 static inline int __ffs(unsigned v) { return __builtin_ffs((int) v); }
-static inline unsigned __brev(unsigned v) { return __builtin_bitreverse32(v); }
 static inline int __clz(int v) { return v ? __builtin_clz((unsigned) v) : 32; }
 static inline int __clzll(long long v) { return v ? __builtin_clzll((unsigned long long) v) : 64; }
 #endif
@@ -156,11 +155,14 @@ static inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned shift)
     return (unsigned) (((v << (shift & 31)) >> 32) & 0xffffffffu);
 }
 static inline float rsqrtf(float a) { return 1.0f / std::sqrt(a); }
+// glibc already declares the CUDA host names __expf/__logf/__sinf/__cosf/sincosf.
+#if defined(_MSC_VER)
 static inline float __expf(float a) { return std::exp(a); }
 static inline float __logf(float a) { return std::log(a); }
 static inline float __sinf(float a) { return std::sin(a); }
 static inline float __cosf(float a) { return std::cos(a); }
 static inline void sincosf(float a, float* s, float* c) { *s = std::sin(a); *c = std::cos(a); }
+#endif
 static inline int __float2int_rn(float a) { return (int) std::nearbyintf(a); }
 static inline int __float2int_rz(float a) { return (int) a; }
 static inline int __float2int_rd(float a) { return (int) std::floor(a); }

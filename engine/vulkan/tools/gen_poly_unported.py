@@ -69,6 +69,38 @@ def header_text() -> str:
     return "\n".join(parts)
 
 
+def _matching_paren(text: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise ValueError(text[open_idx : open_idx + 40])
+
+
+def _split_params(params: str) -> list[str]:
+    out = []
+    depth = 0
+    cur = []
+    for ch in params:
+        if ch in "(<":
+            depth += 1
+        elif ch in ")>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
 def declaration(name: str, decls: str):
     base = name.split("::")[-1]
     parts = name.split("::")
@@ -84,9 +116,31 @@ def declaration(name: str, decls: str):
     raise SystemExit(f"gen_poly_unported.py: no declaration found for {name}")
 
 
+def header_params(name: str, decls: str) -> str | None:
+    """Return the header parameter list with defaults removed, preserving int64_t vs long long."""
+    base = name.split("::")[-1]
+    for m in re.finditer(r"^[ \t]*([^;{}()#/\n]*?)\b%s\s*\(" % re.escape(base), decls, re.M):
+        ret = m.group(1).strip()
+        words = [w for w in ret.split() if w not in QUALIFIERS]
+        ret = " ".join(words)
+        if not ret or ret.endswith(("return", "=", ",", "&&", "||")):
+            continue
+        open_idx = decls.find("(", m.end() - 1)
+        close = _matching_paren(decls, open_idx)
+        cleaned = []
+        for param in _split_params(decls[open_idx + 1 : close]):
+            cleaned.append(param.split("=", 1)[0].strip())
+        return ", ".join(p for p in cleaned if p)
+    return None
+
+
 def strip_msvc(sig: str) -> str:
     s = sig
     s = s.replace("__cdecl ", "").replace("__ptr64", "")
+    # MSVC dumps spell every 64-bit integer as __int64. Keep a portable placeholder here;
+    # header_params() later copies the header spelling so int64_t and long long stay distinct
+    # on Linux LP64.
+    s = s.replace("unsigned __int64", "size_t").replace("__int64", "int64_t")
     s = re.sub(r"\b(public|private|protected):\s*", "", s)
     s = re.sub(r"\b(class|struct|enum)\s+", "", s)
     # drop return type: last top-level space before name... MSVC prints "ret name(args)"
@@ -127,6 +181,7 @@ def main() -> int:
     decls = header_text()
     out = [
         "// engine/vulkan/src/poly/unported.cpp - GENERATED: missing kernel entry points stop with their name.",
+        "#include <cstdint>",
         "#include <cstdio>",
         "#include <cstdlib>",
         "#include <string>",
@@ -178,6 +233,9 @@ def main() -> int:
         except SystemExit:
             skipped.append(raw)
             continue
+        header_sig = header_params(name, decls)
+        if header_sig is not None:
+            params = header_sig
         spec = tail + (" noexcept" if nothrow else "")
         sig = f"auto {name}({params}){spec} -> {ret}" if ret else f"{name}({params}){spec}"
         base = name.split("::")[-1]
