@@ -39,18 +39,27 @@ inline bool parse_bco_cold_prefix_split_env(const char* raw) noexcept {
            std::strcmp(buf, "yes") == 0;
 }
 
+// Prevents warm-lead BCO from downgrading a follower with a substantial shared prefix
+// (`lcp >= min_prefix_guard`) but `lcp < fork_pos` into a cold `reused = 0` full prefill.
+// Skipping it lets the follower coalesce with prefix reuse on the next turn without starvation
+// (the lead drains from the wait queue as soon as its read finishes).
+inline bool bco_allow_cold_fallback(int64_t fork_pos, int64_t lcp, int64_t min_prefix_guard = 256) noexcept {
+    return !(fork_pos > 0 && lcp >= min_prefix_guard);
+}
+
 // Computes the Stage-2 lead row reservation shared identically by plan_bco_cold_prefix_split()
 // and serve()'s attach_bco_followers(..., /*is_split_stage=*/true).
-// When the lead still has a long suffix (`lead_budget >= max_read`), reserves half of `max_read`
-// so short follower suffixes still coalesce into the first Stage-2 read() pass.
+// When `first_most` caps the slice below `max_read` (active-writer fairness), preserves
+// `min(lead_rem, first_most)` so `m + co_sum` stays strictly within `co_row_budget`.
+// Otherwise (full-wave budget `most >= max_read`), reserves the minimum 1 row for Lead
+// so Lead makes forward progress (`m >= 1`) in Wave 1 while admitting shared followers up
+// to `max_read - 1`; Session::generate() packs `min(lead_rem, max_read - co_sum, most)` in
+// Wave 1 and drains remaining Lead rows in Wave 2.
 inline int64_t bco_stage2_lead_reserve(int64_t lead_rem, int64_t max_read, int64_t first_most) noexcept {
     if (lead_rem <= 0 || max_read <= 0) return 0;
     const int64_t most = first_most > 0 ? first_most : max_read;
-    int64_t lead_budget = std::min<int64_t>({lead_rem, max_read, most});
-    if (lead_rem > 0 && lead_budget >= max_read) {
-        lead_budget = std::min<int64_t>(lead_rem, std::max<int64_t>(1, max_read / 2));
-    }
-    return lead_budget;
+    if (most < max_read) return std::min<int64_t>(lead_rem, most);
+    return 1;
 }
 
 struct BcoColdCandidate {

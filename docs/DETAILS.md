@@ -372,6 +372,27 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
   the RAM copy. Same tokens, fewer host copies, about 1.4 GiB more page-locked RAM. See
   [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md).
 
+#### Optional: arena tuning on one card
+
+Two opt-in settings (by RubenTorney, #1904 and #1905). They help when you run one graphics card and your RAM holds
+every expert (PolyStrata's arena mode, for example Q2_0 or IQ3_XXS on a 64 GB PC). Open your config,
+`strata-<model>.json` ([where](INSTALL.md#where-things-are-stored)), and add:
+
+- **Faster decode:** `"--adapt-async", "1"` to the `"args"` list. The expert cache then updates on a helper thread
+  instead of pausing the answer. Measured on an RTX 5070 (Windows, Q2_0): +4-5% decode, +7-10% on code and long
+  documents. Answers can differ slightly from the default (they stay the same from run to run).
+- **Faster prompt reading on Windows:** `"STRATA_PIN_BY_NEED": "1"` in the `"env"` block. Windows can lock only about
+  half the RAM for the graphics card; this locks the experts the card actually needs first. Measured on the RTX 5070:
+  +4.4% prompt reading.
+
+```json
+"args": [ ..., "--adapt-async", "1" ],
+"env": { "STRATA_PIN_BY_NEED": "1" }
+```
+
+Restart PolyStrata (`polystrata stop && polystrata serve -d` or, from a source checkout, `START-HERE.bat` / `./setup.sh`)
+after the change. To undo, remove the two entries.
+
 ### Linux file tier
 
 When experts are read from GGUF files in place, Linux runs three things by default. Off switches are in brackets.
@@ -1364,7 +1385,7 @@ every turn, is encoded once.
 
 | Setting | Effect |
 | --- | --- |
-| `--vision-tokens N` at setup, or `"max_tokens"` | The most tokens a picture becomes. More keep more detail (small text, charts) and take longer, on the CPU most of all. A setup run again keeps the value. |
+| `--vision-tokens N` at setup, or `"max_tokens"` | The most tokens a picture becomes (default: `300` on CPU, `1,024` on GPU; `0` = no limit). Pictures above the limit are downsampled to fit. Raise this (for example `1024` or `2048`) when reading screenshots, small text, or charts; higher values take longer, on the CPU most of all. The active limit is printed when the vision encoder starts. A setup run again keeps the value. |
 | `"min_tokens": N` | Scales a small picture up to at least N tokens (passed to the encoder as `--min-tokens`). Qwen-VL grounding tasks want at least 1,024. A larger minimum changes image answers and costs encode time. |
 | `"mmproj"` | Points to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0`): 590 MiB against 865 MiB, about 280 MiB less encoder RAM, and it can encode faster on the CPU. **Recommended for `--vision cpu`.** Embedding cosine against BF16 is 0.997-0.999. Setup downloads the BF16 file and keeps a file of your own that still exists. |
 | `"cuda_device": N` | Runs the encoder on a spare card (numbered like `nvidia-smi`). Lower `--vram-reserve-mib` in `"args"` to 700 as well. The card needs code in the ready-made encoder (RTX 20/30/40/50). |

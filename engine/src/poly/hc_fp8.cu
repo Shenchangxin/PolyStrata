@@ -5,17 +5,24 @@
 // FP32-accumulate FP8 TC with unit UE8M0 scale 0x7F), and HIP (clean fallback / unsupported).
 // All kernels fit in <= 24 KiB SMEM (< 32 KiB Blackwell limit) with zero register spill.
 #define STRATA_Q81_FASTMATH_DIV 1
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "hc_fp8.hpp"
+#include "poly_env.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(STRATA_POLY_NO_SM89_CUDA)
+#define STRATA_HC_FP8_HOST_ONLY 1
+#else
+#define STRATA_HC_FP8_HOST_ONLY 0
+#endif
+
+#if !STRATA_HC_FP8_HOST_ONLY
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cuda_runtime.h>
 #endif
 
 #include <algorithm>
@@ -106,6 +113,8 @@ namespace {
 std::atomic<int> g_override{-1};
 std::atomic<int> g_up_tc_override{-1};
 
+#if !STRATA_HC_FP8_HOST_ONLY
+
 inline cudaStream_t cs(void* s) noexcept { return static_cast<cudaStream_t>(s); }
 
 void check_launch(const char* what) {
@@ -119,8 +128,6 @@ int active_sm_count() noexcept {
     if (cudaDeviceGetAttribute(&mp, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
     return mp;
 }
-
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 
 bool parse_strict_flag(const char* val) noexcept {
     if (!val || val[0] == '\0') return false;
@@ -1730,14 +1737,14 @@ bool up_tc_kernel_ready(int dev) noexcept {
     return ready;
 }
 
-#endif  // !HIP
+#endif  // !STRATA_HC_FP8_HOST_ONLY
 
 }  // namespace
 
 // ---- Public API ----------------------------------------------------------------------------------------------------
 
 bool device_supported() noexcept {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     return false;
 #else
     int dev = 0, major = 0, minor = 0;
@@ -1752,24 +1759,24 @@ bool device_supported() noexcept {
 bool env_enabled() noexcept {
     const int ov = g_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_HC_FP8");
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HC_FP8");
     return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
 }
 
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_relaxed); }
 
 bool up_tc_enabled() noexcept {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(__HIP_PLATFORM_AMD__) && \
-    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
+#if !STRATA_HC_FP8_HOST_ONLY && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
     const int ov = g_up_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_HC_FP8_UP_TC");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HC_FP8_UP_TC");
+        if (!v) return -1;
         return parse_strict_flag(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().hc_fp8_up_tc;
+    return STRATA_CUDA_TIER_BOOL("hc_fp8_up_tc");
 #else
     return false;
 #endif
@@ -1780,7 +1787,7 @@ void up_tc_override(int mode) noexcept { g_up_tc_override.store(mode, std::memor
 void warm() noexcept {
     // All hc_fp8 kernels fit within the 48 KiB default static SMEM limit (<= 36 KiB max, 2 CTAs/SM).
     // Query attributes once outside graph capture to ensure driver lazy module loading completes before capture.
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+#if !STRATA_HC_FP8_HOST_ONLY
     if (!device_supported()) return;
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, hc_fp8_dequant_bf16_vec8_kernel);
@@ -1807,7 +1814,7 @@ void warm() noexcept {
 }
 
 void quantize_act_f32(const float* x, void* act_buf, int rows, int cols, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) x; (void) act_buf; (void) rows; (void) cols; (void) stream;
     throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
 #else
@@ -1823,7 +1830,7 @@ void quantize_act_f32(const float* x, void* act_buf, int rows, int cols, void* s
 }
 
 void dequant_bf16(const void* w_fp8, int n_out, int n_in, uint16_t* dst_bf16, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) w_fp8; (void) n_out; (void) n_in; (void) dst_bf16; (void) stream;
     throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
 #else
@@ -1848,7 +1855,7 @@ void dequant_bf16(const void* w_fp8, int n_out, int n_in, uint16_t* dst_bf16, vo
 }
 
 void gemm_encoded(const void* w_fp8, const void* act_buf, float* y, int n_in, int n_out, int rows, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) w_fp8; (void) act_buf; (void) y; (void) n_in; (void) n_out; (void) rows; (void) stream;
     throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
 #else
@@ -1885,7 +1892,7 @@ void gemm(const void* w_fp8, const float* x, void* act_buf, float* y, int n_in, 
 void norm_encode(float* r_io, const float* block_out, const float* prev_inject, const float* w_norm,
                  float* xn, void* act_buf, int n_embd, int hc, int rows, float eps, void* stream,
                  float* out_inv) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) r_io; (void) block_out; (void) prev_inject; (void) w_norm; (void) xn;
     (void) act_buf; (void) n_embd; (void) hc; (void) rows; (void) eps; (void) stream; (void) out_inv;
     throw std::runtime_error("hc_fp8 is only supported on CUDA SM89+ GPUs");
@@ -1921,7 +1928,7 @@ void norm_encode(float* r_io, const float* block_out, const float* prev_inject, 
 bool down_silu_encode_pdl(const void* w_down_fp8, const void* act_buf, float* gr_lo, void* out_lo_q8,
                           float* out_inj, float* part_buf, unsigned* cnt_buf,
                           int n_in, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) w_down_fp8; (void) act_buf; (void) gr_lo; (void) out_lo_q8; (void) out_inj;
     (void) part_buf; (void) cnt_buf; (void) n_in; (void) hc_lr; (void) hc;
     (void) has_inject; (void) rows; (void) stream;
@@ -1982,7 +1989,7 @@ bool down_silu_encode_pdl(const void* w_down_fp8, const void* act_buf, float* gr
 
 bool up_gate_mean_pdl(const void* w_up_fp8, const float* gr_lo, const float* gr_xn,
                       float* out_mixed, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) w_up_fp8; (void) gr_lo; (void) gr_xn; (void) out_mixed; (void) out_xq;
     (void) n_embd; (void) hc; (void) hc_lr; (void) rows; (void) stream;
     return false;
@@ -2023,7 +2030,7 @@ bool gr_up_mean_tc(const float* lo, const uint8_t* wup_codes, const float* wup_s
                    const float* r, const float* rs, const float* w_norm,
                    float* mixed, void* mixed_xq, void* scratch, size_t scratch_bytes,
                    int n, int n_embd, int K, int hc, void* stream) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+#if STRATA_HC_FP8_HOST_ONLY
     (void) lo; (void) wup_codes; (void) wup_scales; (void) r; (void) rs; (void) w_norm;
     (void) mixed; (void) mixed_xq; (void) scratch; (void) scratch_bytes;
     (void) n; (void) n_embd; (void) K; (void) hc; (void) stream;

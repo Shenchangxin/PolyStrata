@@ -17,6 +17,7 @@ namespace strata::poly {
 struct PolyCommitPath;
 struct PolyTreeSpec;
 struct PolyTreeSpec16;
+struct Q4GdnLazyPrev;
 struct Q4GdnRoLayer;
 struct Q4GdnRoSeqs;
 namespace metal_detail { struct MetalHwTopo; }
@@ -64,6 +65,17 @@ bool metal_gdn_a10_tree_adjoint_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_TREE_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept;
 
+/// Gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode (STRATA_METAL_GDN_A10_NAX_F32;
+/// default ON on verified apple10-64g+ non-Muse under STRATA_METAL_AUTOTUNE && !FORCE_M3, opt-in elsewhere).
+/// Uses dedicated lazy library "poly_gdn_a10_nax"
+/// (poly_a10_gdn_adjoint_s2_nax_p4, P=4, ~9.1 KiB aliased TGSM, FP32 state only, rows in [4, 16]).
+/// Requires Apple10 + Metal 4 MPP (mm_backend == Metal4Mpp && coop_k4()) + !metal_force_m3_enabled()
+/// + metal_gdn_a10_enabled(). 0 compile overhead & 0 B extra VRAM when OFF or on non-Apple10.
+bool metal_gdn_a10_nax_f32_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_GDN_A10_NAX_F32 (-1 = env default, 0 = off, 1 = on).
+void metal_gdn_a10_nax_f32_set_override(int v) noexcept;
+
 /// Opt-in gate for BF16 Qwen4 GDN recurrent state S.s (STRATA_METAL_GDN_STATE_BF16, default OFF / 0).
 /// Requires hardware BF16 (is_apple10 || gpu_gen >= 15, i.e., M3/M4/M5+) and a passing lazy MSL bfloat4 probe.
 /// Compiles 0 pipelines and allocates 0 bytes when disabled.
@@ -93,6 +105,15 @@ bool metal_gdn_ro_seqs_p8_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_GDN_RO_SEQS_P8 (-1 = env/tier default, 0 = off, 1 = on).
 void metal_gdn_ro_seqs_p8_set_override(int v) noexcept;
+
+/// True iff lossless FP32 wide-batch (n >= 48, R > 64) fused lazy GDN commit is enabled
+/// (verified apple10-ultra-96g+ tier default when optimize && autotune && !force_m3 &&
+/// metal_gdn_ro_seqs_p8_enabled(); disabled cleanly by STRATA_METAL_AUTOTUNE=0,
+/// STRATA_METAL_FORCE_M3=1, or STRATA_METAL_GDN_RO_SEQS_P8=0).
+bool metal_gdn_lazy_commit_enabled() noexcept;
+
+/// Test-only runtime override for metal_gdn_lazy_commit_enabled() (-1 = tier default, 0 = off, 1 = on).
+void metal_gdn_lazy_commit_set_override(int v) noexcept;
 
 /// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs / ro_seqs_p8 pipelines when enabled)
 /// and pre-allocate head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
@@ -132,9 +153,11 @@ void* metal_gdn_a10_decode_ro_seqs(const float* qkv_gate, const float* beta_alph
                                    int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
                                    bool state_bf16 = false);
 
-/// 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN decode (rows[si] <= 8, arbitrary
-/// tree branching or linear when d_trees == nullptr / is_linear != 0; supports FP32 and BF16 S.s).
-/// Returns device half* (xh_main) on success, or nullptr on disabled/ineligible/misaligned.
+/// 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN decode (rows[si] <= 8,
+/// total_rows <= 64, arbitrary tree branching or linear when d_trees == nullptr / is_linear != 0;
+/// supports FP32 and BF16 S.s). Auto-selects zero-seq_cst P=1 on apple10-ultra-96g+ (autotune=1)
+/// for segs.n * v_heads >= 256 and P=8/16 otherwise; uses DenseA10Scratch::xh_main for total_rows <= 32
+/// and GdnSerialXhScratch for total_rows in 33..64. Returns device half* on success, or nullptr.
 void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                            const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
                                            float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
@@ -167,9 +190,9 @@ void* metal_gdn_a10_decode_mutable(const float* qkv_gate, const float* beta_alph
                                    float* gated_io, int s_dim, int v_heads, int k_heads, int rows,
                                    float eps, void* stream, bool state_bf16 = false);
 
-/// Shared 16B-aligned FP16 scratch buffer for Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096 half = 2 MiB).
-/// Reuses DenseA10Scratch::xh_main at rows <= 32 when available (0 extra VRAM); lazily allocates GdnSerialXhScratch
-/// only when STRATA_METAL_A10_SERIAL_FUSE QSA or GDN bit is active on Apple10 Metal 4. Never allocates inside capture.
+/// Shared 16B-aligned FP16 scratch buffer for Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096 half = 2 MiB)
+/// and multi-seq RO adjoint GDN at total_rows in 33..64. Reuses DenseA10Scratch::xh_main at rows <= 32 when available
+/// (0 extra VRAM); lazily allocates GdnSerialXhScratch only when active on Apple10. Never allocates inside capture.
 void* metal_a10_serial_wo_xh_buf(int cols, int rows, void* stream);
 
 /// Multi-sequence RO GDN decode (Stage 1 conv/L2/gates + Stage 2 P=8 float4 strict scan +
@@ -181,7 +204,8 @@ void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* b
                                            float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                            const float* o_norm, float* gated_scratch,
                                            int s_dim, int v_heads, int k_heads, int total_rows,
-                                           float eps, void* stream, bool state_bf16 = false);
+                                           float eps, void* stream, bool state_bf16 = false,
+                                           const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 namespace metal_detail {
 
@@ -194,6 +218,9 @@ const std::string& gdn_a10_commit_v2_source();
 /// MSL source for Adjoint Query Back-Propagation read-only Tree16/linear GDN champion
 /// (separate lazy library poly_gdn_adjoint, cached as poly_gdn_adjoint_fm with fast_math=true).
 const std::string& gdn_a10_adjoint_source();
+
+/// MSL source for dedicated lazy FP32 NAX Stage-2 Adjoint GDN kernel (library "poly_gdn_a10_nax").
+const std::string& gdn_a10_nax_source();
 
 /// MSL source variants compiled lazily only when BF16 state or multi-seq adjoint is enabled.
 const std::string& gdn_a10_bf16_source();
@@ -308,6 +335,12 @@ void q4_gdn_commit_all_layers_v2_raw(const Q4GdnRoLayer* d_layers, int n_layers,
 /// Pure flag helper for STRATA_METAL_GDN_A10_TREE_ADJOINT (respects test override, independent of hw_topo).
 bool gdn_a10_tree_adjoint_flag_on() noexcept;
 
+/// Pure flag helper for STRATA_METAL_GDN_A10_NAX_F32 (respects test override, independent of hw_topo).
+bool gdn_a10_nax_f32_flag_on() noexcept;
+
+/// True iff gdn_a10_nax_f32_ready() has been probed/compiled in this process (false when OFF or non-Apple10).
+bool gdn_a10_nax_f32_ready_probed() noexcept;
+
 /// Pure flag helper for STRATA_METAL_GDN_A10_SEQS_ADJOINT (respects test override, independent of hw_topo).
 bool gdn_a10_seqs_adjoint_flag_on() noexcept;
 
@@ -331,6 +364,19 @@ bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const f
                              float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
                              void* stream, const gpu::metal::Resources& res);
 
+/// Lazily compiles q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy (strict fast_math=false).
+bool gdn_ro_seqs_p8_lazy_ready() noexcept;
+
+/// Dispatch q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy (FP32 state, s_dim == 128, n_seqs in 1..64, fast_math=false):
+/// commits previous step's accepted rows in `prev` to `states[si]` (when prev.keep[si] > 0) and runs RO verify scan
+/// in one pass. Sets Access::RW on states[si] when prev.keep[si] > 0 (Access::R otherwise).
+/// Returns false with 0 GPU side effects if any pointer/alignment/alias/shape guard fails or pipeline is unavailable.
+bool gdn_ro_seqs_p8_lazy_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                                  const Q4GdnLazyPrev& prev,
+                                  float* const* states, const int* first, const int* rows,
+                                  float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                                  int total_rows, void* stream);
+
 /// Test-only counter incremented once per validated gdn_ro_seqs_p8_dispatch launch.
 uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
 
@@ -338,7 +384,7 @@ uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
 /// (dedicated lazy library poly_gdn_ro_seqs_half).
 const std::string& gdn_ro_seqs_half_source();
 
-/// Bytes currently allocated in GdnSerialXhScratch (guaranteed 0 when STRATA_METAL_A10_SERIAL_FUSE is OFF or non-Apple10).
+/// Bytes currently allocated in GdnSerialXhScratch (guaranteed 0 when serial fuse & R=33..64 adjoint are unused or non-Apple10).
 size_t gdn_serial_xh_scratch_allocated_bytes() noexcept;
 
 /// Direct raw launcher for Stage 1 (conv/L2/gates) + Stage 2 (P=8 float4 strict scan) + Stage 3 (out_sigmoid -> FP16 out_xh).
@@ -348,14 +394,17 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
                              float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                              const float* o_norm, float* gated_scratch, void* out_xh,
                              int s_dim, int v_heads, int k_heads, int total_rows,
-                             float eps, void* stream);
+                             float eps, void* stream, const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 /// Test-only counter incremented once per validated gdn_ro_seqs_to_half_raw launch.
 uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept;
 
 /// Direct raw launcher for the winning 2-dispatch adjoint Tree16/linear GDN champion
-/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true).
-/// d_tree may be nullptr (linear chain). Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
+/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true),
+/// delegating to single-dispatch fused gdn_a10_fused_solo_try when enabled for rows <= 8 (unless FP32 NAX is active).
+/// d_tree may be nullptr (linear chain). Precondition when rows <= 8 and gdn_a10_fused_solo_try is active:
+/// d_tree must satisfy the canonical pre-order DFS invariant (parent[r] < r for r >= 1, hence gdn_anc[r][0..2] < r).
+/// Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
 /// and 16B (FP32) / 8B (BF16) on state; returns false before dispatching if any check fails.
 bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                 const float* past, float* ro_raw_qkv, float* ro_qkv,
@@ -365,8 +414,9 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
                                 uint32_t head_done_stride = 1u, bool state_bf16 = false);
 
-/// Direct raw launcher for 2-dispatch multi-sequence read-only adjoint GDN (p_tiles = 8 or 16, FP32 or BF16 S.s).
-/// d_trees may be nullptr (linear multi-seq); seq_ids may be nullptr (defaults to si).
+/// Direct raw launcher for 2-dispatch multi-sequence read-only Adjoint Query Back-Propagation GDN
+/// (rows[si] <= 8, p_tiles in {1, 8, 16}, FP32 or BF16 S.s; d_trees may be nullptr for linear multi-seq,
+/// seq_ids may be nullptr to default to si; p_tiles == 1 uses zero-seq_cst register epilogue and ignores gated_io/head_done).
 bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                               const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
@@ -378,6 +428,9 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
 /// Test-only counter incremented once per validated gdn_a10_adjoint_tree16_raw launch.
 uint64_t gdn_a10_adjoint_dispatch_count_for_test() noexcept;
+
+/// Test-only counter incremented once per poly_a10_gdn_adjoint_s2_nax_p4 Stage-2 dispatch.
+uint64_t gdn_a10_nax_f32_dispatch_count_for_test() noexcept;
 
 /// Test-only counter incremented once per validated gdn_a10_adjoint_seqs_raw launch.
 uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept;

@@ -3,11 +3,15 @@
 
 #include "basinkv_paged.hpp"
 #include "cpu_experts.hpp"
+#include "join_guard.hpp"
+#include "poly_env.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "vram_physical.hpp"
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+#include "dflash2_poly.hpp"
 #include "nemochonk_kernels.hpp"
+#include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -66,14 +70,11 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 // 0: off; 1: sync the stream at each phase boundary for clean device phase times; 2: host-side times only.
 struct NemoProfile {
     int mode = 0;
-    int every = 16;   ///< frames a printed line averages (STRATA_NEMO_PROFILE_EVERY; a long prompt is many frames)
+    int every = 16;   ///< frames a printed line averages (a long prompt is many frames)
     double acc[32] = {};
     int frames = 0;
     NemoProfile() {
-        const char* v = std::getenv("STRATA_NEMO_PROFILE");
-        if (v && *v) mode = std::atoi(v);
-        const char* e = std::getenv("STRATA_NEMO_PROFILE_EVERY");
-        if (e && *e) every = std::max(16, std::atoi(e));
+        mode = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE", 0, INT_MIN, INT_MAX);
     }
 };
 NemoProfile& nprof() {
@@ -122,15 +123,6 @@ void nemo_prof_frame(int n) {
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr int kHc = 3;
 
-/// Optional WDDM / GPU command buffer flush (opt-in STRATA_NEMO_FLUSH=1; default OFF after RTX 5060 ablation).
-inline void flush_gpu_queue(void* stream) noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_NEMO_FLUSH");
-        return v && v[0] == '1';
-    }();
-    if (on) (void) cudaStreamQuery((cudaStream_t) stream);
-}
-
 /// Matrices of these types read the float activation directly: a Q8_1-only activation helper's output must be
 /// written back to the float buffer before their lin() call.
 bool float_matrix(uint32_t type) { return type == kTypeF32 || type == kTypeBF16; }
@@ -143,10 +135,7 @@ struct DecodeMat {
     float* y;
 };
 bool decode_q8_many(int n_in, int ncols, const DecodeMat* mats, int count, const void* xq, void* stream) {
-    static const bool mixed_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_MIXED");
-        return !(v && v[0] == '0');
-    }();
+    static const bool mixed_on = env::env_flag_default("STRATA_NEMO_MIXED", true);
     if (count < 1 || count > 8 || ncols < 1 || ncols > 8 || !xq) return false;
     kernels::NativeMmvqMany m{};
     int types[8];
@@ -290,8 +279,7 @@ void Nemochonk::load_geometry() {
     need(n_gdp_ > 0, "no GDP layers");
     need(n_layer_ == (int) mixer_of_.size(), "bad layer count");
     if (draft_ && n_layer_ >= 20 && n_expert_ >= 64) {
-        const char* mf = std::getenv("STRATA_NEMO_MTP_FORCE");
-        const bool force_mtp = mf && mf[0] == '1';
+        const bool force_mtp = env::env_flag_default("STRATA_NEMO_MTP_FORCE", false, env::BoolParse::OneFirst);
         if (!force_mtp) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b <= (size_t(10) << 30)) {
@@ -338,21 +326,17 @@ void Nemochonk::load_geometry() {
         }
     }
     kv_q8_ = !basinkv_on() && (opt_.kv_format == KvFmt::kQ8_0 || auto_kv_q8);
-    route_gpu_ = [] {
-        const char* v = std::getenv("STRATA_NEMO_ROUTE_GPU");
-        return !(v && v[0] == '0');
-    }();
+    route_gpu_ = env::env_flag_default("STRATA_NEMO_ROUTE_GPU", true);
     if (host_cache_requested()) {
         // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead from putting
         // those same weights through the page cache (and the disk) again.  On Linux, VRAM experts' source pages are
         // dropped via madvise(DONTNEED) unless STRATA_NEMO_HOST_CACHE_SWAPS=1, so swaps stay off by default there.
         // On Windows, source pages remain mapped in RAM, so dynamic expert swaps stay ON unless set to 0.
         opt_.prefill_prefetch = false;
-        const char* hs = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
 #if defined(_WIN32)
-        if (hs && hs[0] == '0') opt_.expert_swaps = 0;
+        if (!env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", true)) opt_.expert_swaps = 0;
 #else
-        if (!hs || hs[0] != '1') opt_.expert_swaps = 0;
+        if (!env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", false, env::BoolParse::OneFirst)) opt_.expert_swaps = 0;
 #endif
     }
 #endif
@@ -470,6 +454,7 @@ void Nemochonk::on_loaded() {
 #else
     // The whole layer has already run inside layer_head(); the base MoE dispatcher must not run a second time.
     for (Layer& L : layers_) L.moe = false;
+    dec_graphs_on_ = env::env_flag_default("STRATA_NEMO_DEC_GRAPHS", false, env::BoolParse::OneFirst);
     init_host_cache();
 #endif
 }
@@ -480,15 +465,15 @@ void Nemochonk::on_loaded() {
 // use counts, and prefetch the rest into the page cache.  Locked pages are pinned page cache: no second copy of the
 // weights is made and the mapping's pointers stay valid.
 bool Nemochonk::host_cache_requested() const {
-    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
-    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");   // PR #909's name, as an alias
-    return v && *v && std::strcmp(v, "0") != 0;
+    const char* v = env::env_nonempty_str("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v) v = env::env_nonempty_str("NC_HOST_CACHE_MIB");   // PR #909's name, as an alias
+    return v && std::strcmp(v, "0") != 0;
 }
 
 void Nemochonk::init_host_cache() {
     if (!host_cache_requested()) return;
-    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
-    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");
+    const char* v = env::env_nonempty_str("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v) v = env::env_nonempty_str("NC_HOST_CACHE_MIB");
     const bool auto_mode = !v || !*v || std::strcmp(v, "auto") == 0 || std::strcmp(v, "prefetch") == 0 || std::atoll(v) < 0;
     const uint64_t asked = auto_mode ? SIZE_MAX : (uint64_t) std::atoll(v) << 20;
     const size_t ne = (size_t) n_expert_;
@@ -722,8 +707,7 @@ void Nemochonk::init_host_cache() {
     if (locked == 0) return;
     host_cache_experts_ = locked;
     host_cache_bytes_ = locked_bytes;
-    const char* swap_env = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
-    const bool keep_swaps = swap_env && swap_env[0] == '1';
+    const bool keep_swaps = env::env_flag_default("STRATA_NEMO_HOST_CACHE_SWAPS", false, env::BoolParse::OneFirst);
     std::vector<uint8_t> locked_mask(n_layers * ne, 0);
     for (size_t i = 0; i < locked; ++i) locked_mask[(size_t) chosen[i].il * ne + (size_t) chosen[i].e] = 1;
     // Drop mapped pages the prompt does not read: the dense weights and, unless swaps keep their source in RAM,
@@ -973,11 +957,18 @@ void Nemochonk::alloc_caches() {
             kernels::gemm_iq_i8_allow((int) L.d_type, true);
             if (gqa_layer_ok(L)) any_gqa = true;
         }
-        const char* pgpu = std::getenv("STRATA_NEMO_PROMPT_GPU");
-        gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
+        gqa_on_ = any_gqa && env::env_flag_default("STRATA_NEMO_PROMPT_GPU", true);
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
             int route_chunk = 512;
-            if (const char* v = std::getenv("STRATA_NEMO_ROUTE_CHUNK")) {
+            {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    if (tb > (size_t(12) << 30)) route_chunk = 2048;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (const char* v = env::env_nonempty_str("STRATA_NEMO_ROUTE_CHUNK")) {
                 const int x = std::atoi(v);
                 if (x >= 64 && x <= 4096) route_chunk = x;
             }
@@ -1013,11 +1004,10 @@ void Nemochonk::alloc_caches() {
             gqa_desc_bytes_ = gqa_desc_chunk_bytes_ * gqa_max_chunks_;
             gqa_desc_ = (uint8_t*) dmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptors");
             gqa_desc_h_ = (uint8_t*) hmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptor staging");
-            const char* sten = std::getenv("STRATA_NEMO_STREAM");
-            if (sten && sten[0] == '0') stream_on_ = false;
-            const char* smu = std::getenv("STRATA_NEMO_STREAM_MIN_USES");
-            if (smu && *smu) stream_min_uses_ = std::atoi(smu);
-            const char* smb = std::getenv("STRATA_NEMO_STAGE_MB");
+            if (!env::env_flag_default("STRATA_NEMO_STREAM", true)) stream_on_ = false;
+            stream_min_uses_explicit_ = (env::env_nonempty_str("STRATA_NEMO_STREAM_MIN_USES") != nullptr);
+            stream_min_uses_ = env::env_int_atoi_clamped("STRATA_NEMO_STREAM_MIN_USES", stream_min_uses_, INT_MIN, INT_MAX);
+            const char* smb = env::env_str("STRATA_NEMO_STAGE_MB");
             int static_stage_mb = 512;
             int lent_stage_mb = 512;
             {
@@ -1053,12 +1043,20 @@ void Nemochonk::alloc_caches() {
                     cudaStream_t copy = nullptr;
                     try {
                         ck(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking), "nemochonk copy stream");
-                        gqa_copy_bounce_ = hmalloc(2 * stride, "nemochonk copy bounce");
-                        std::memset(gqa_copy_bounce_, 0, 2 * stride);
-                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[0], cudaEventDisableTiming),
-                           "nemochonk copy ev0");
-                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[1], cudaEventDisableTiming),
-                           "nemochonk copy ev1");
+                        gqa_copy_bounce_ = hmalloc((size_t) kGqaBounceSlots * stride, "nemochonk copy bounce");
+                        std::memset(gqa_copy_bounce_, 0, (size_t) kGqaBounceSlots * stride);
+                        for (int bi = 0; bi < kGqaBounceSlots; ++bi) {
+                            ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[bi], cudaEventDisableTiming),
+                               "nemochonk copy ev");
+                            gqa_bounce_armed_[bi] = false;
+                        }
+                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_done_ev_, cudaEventDisableTiming),
+                           "nemochonk copy done ev");
+                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_stage_use_ev_, cudaEventDisableTiming),
+                           "nemochonk stage use ev");
+                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &h_prompt_in_ev_, cudaEventDisableTiming),
+                           "nemochonk prompt in ev");
+                        gqa_stage_use_armed_ = false;
                         gqa_slot_stride_ = stride;
                         gqa_copy_st_ = (void*) copy;
                         gqa_stage_static_bytes_ = slots_static * stride;
@@ -1066,8 +1064,17 @@ void Nemochonk::alloc_caches() {
                         // Actual backing lives inside Engine::prompt_map_ (lent back to the expert cache during
                         // decode on VMM CUDA GPUs; statically allocated inside Engine::alloc() otherwise).
                     } catch (const std::exception& e) {
-                        if (gqa_copy_ev_[0]) { (void) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[0]); gqa_copy_ev_[0] = nullptr; }
-                        if (gqa_copy_ev_[1]) { (void) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[1]); gqa_copy_ev_[1] = nullptr; }
+                        for (int bi = 0; bi < kGqaBounceSlots; ++bi) {
+                            if (gqa_copy_ev_[bi]) {
+                                (void) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[bi]);
+                                gqa_copy_ev_[bi] = nullptr;
+                            }
+                            gqa_bounce_armed_[bi] = false;
+                        }
+                        if (gqa_copy_done_ev_) { (void) cudaEventDestroy((cudaEvent_t) gqa_copy_done_ev_); gqa_copy_done_ev_ = nullptr; }
+                        if (gqa_stage_use_ev_) { (void) cudaEventDestroy((cudaEvent_t) gqa_stage_use_ev_); gqa_stage_use_ev_ = nullptr; }
+                        if (h_prompt_in_ev_) { (void) cudaEventDestroy((cudaEvent_t) h_prompt_in_ev_); h_prompt_in_ev_ = nullptr; }
+                        gqa_stage_use_armed_ = false;
                         if (gqa_copy_bounce_) { hfree(gqa_copy_bounce_); gqa_copy_bounce_ = nullptr; }
                         if (copy) (void) cudaStreamDestroy(copy);
                         gqa_stage_ = nullptr;
@@ -1095,6 +1102,7 @@ void Nemochonk::destroy_decode_graphs() {
     }
     dec_g_scratch_ = nullptr;
     dec_g_state_ = nullptr;
+    dec_g_r_ = nullptr;
     dec_g_failed_ = false;
 #endif
 }
@@ -1111,9 +1119,14 @@ Nemochonk::~Nemochonk() {
     }
     basinkvs_.clear();
     basin_store_.reset();
+    if (gqa_copy_st_) (void) cudaStreamSynchronize(cs(gqa_copy_st_));
     if (moe_ev_) cudaEventDestroy((cudaEvent_t) moe_ev_);
-    if (gqa_copy_ev_[0]) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[0]);
-    if (gqa_copy_ev_[1]) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[1]);
+    for (int bi = 0; bi < kGqaBounceSlots; ++bi) {
+        if (gqa_copy_ev_[bi]) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[bi]);
+    }
+    if (gqa_copy_done_ev_) cudaEventDestroy((cudaEvent_t) gqa_copy_done_ev_);
+    if (gqa_stage_use_ev_) cudaEventDestroy((cudaEvent_t) gqa_stage_use_ev_);
+    if (h_prompt_in_ev_) cudaEventDestroy((cudaEvent_t) h_prompt_in_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
     if (h_prompt_in_) hfree(h_prompt_in_);
@@ -1123,6 +1136,8 @@ Nemochonk::~Nemochonk() {
     if (h_route_w_) hfree(h_route_w_);
     if (h_win_tok_off_) hfree(h_win_tok_off_);
     if (h_win_w_) hfree(h_win_w_);
+    if (h_mtp_q_ids_) hfree(h_mtp_q_ids_);
+    if (h_mtp_q_p_) hfree(h_mtp_q_p_);
     if (gqa_desc_h_) hfree(gqa_desc_h_);
     if (gqa_copy_bounce_) hfree(gqa_copy_bounce_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
@@ -1184,6 +1199,19 @@ bool Nemochonk::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
 
 void Nemochonk::on_prompt_mapped() {
     stage_layer_ = -1;
+    gqa_stage_use_armed_ = false;
+}
+
+void Nemochonk::on_before_lend_prompt() {
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    if (gqa_copy_st_) {
+        (void) cudaStreamSynchronize(cs(gqa_copy_st_));
+        (void) cudaGetLastError();
+    }
+    h_prompt_in_async_ = false;
+    gqa_stage_use_armed_ = false;
+    for (int b = 0; b < kGqaBounceSlots; ++b) gqa_bounce_armed_[b] = false;
+#endif
 }
 
 #if !defined(STRATA_GPU_METAL)
@@ -1191,10 +1219,7 @@ bool Nemochonk::ro_verify_supported() const {
 #if (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     return false;
 #else
-    static const bool ro_en = [] {
-        const char* v = std::getenv("STRATA_NEMO_RO_VERIFY");
-        return !(v && v[0] == '0');
-    }();
+    static const bool ro_en = env::env_flag_default("STRATA_NEMO_RO_VERIFY", true);
     if (!ro_en || n_gdp_ <= 0 || opt_.window <= 1) return false;
     if (split_ || next_ || pass_) return false;
     return true;
@@ -1273,8 +1298,8 @@ void Nemochonk::commit_ro_verify(int n) {
 #endif
 
 int Nemochonk::max_draft_vram_experts() const {
-    if (const char* v = std::getenv("STRATA_NEMO_DRAFT_EXPERTS")) {
-        if (*v) return std::max(0, std::atoi(v));
+    if (const char* v = env::env_nonempty_str("STRATA_NEMO_DRAFT_EXPERTS")) {
+        return std::max(0, std::atoi(v));
     }
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     if (!draft_ || (int) layers_.size() <= n_layer_) return -1;
@@ -1292,6 +1317,13 @@ size_t Nemochonk::prompt_extra_bytes(bool lends) const {
 }
 
 void Nemochonk::set_prompt_extra(void* p, size_t bytes) {
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    if (gqa_copy_st_) {
+        (void) cudaStreamSynchronize(cs(gqa_copy_st_));
+        for (int bi = 0; bi < kGqaBounceSlots; ++bi) gqa_bounce_armed_[bi] = false;
+        gqa_stage_use_armed_ = false;
+    }
+#endif
     gqa_stage_ = p;
     const size_t slots = (p && gqa_slot_stride_ > 0) ? (bytes / gqa_slot_stride_) : 0;
     gqa_stage_slots_ = slots;
@@ -1344,7 +1376,7 @@ void Nemochonk::assign_scratch() {
             idx_w_ = fb(n * (size_t) idx_heads_);
             sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
             int want_score_rows = buf_rows_ < kStageRows ? 16 : 64;
-            if (const char* v = std::getenv("STRATA_NEMO_SCORE_ROWS")) {
+            if (const char* v = env::env_nonempty_str("STRATA_NEMO_SCORE_ROWS")) {
                 const int x = std::atoi(v);
                 if (x >= 1 && x <= 256) want_score_rows = x;
             }
@@ -1444,7 +1476,7 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     const size_t kv_bytes = (size_t) n * kv_row;
     const size_t codes_bytes = (size_t) n * kv_dim, scales_bytes = (size_t) n * (kv_dim / 32) * sizeof(uint16_t);
     const auto save = [&](const void* src, size_t bytes) {
-        ck(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost), "save rows");
+        stream_copy_1d(dst, src, bytes, cudaMemcpyDeviceToHost, st_, "save rows");
         dst += bytes;
     };
     for (const Block& B : blocks_) {
@@ -1461,6 +1493,7 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         }
         save((const uint8_t*) B.idx_keys + (size_t) first * idx_row, idx_bytes);
     }
+    ck(cudaStreamSynchronize(cs(st_)), "save rows");
 #endif
 }
 
@@ -1473,6 +1506,7 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     if (!has_attn_ || n == 0) return;
+    if (!basinkv_on()) cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
@@ -1514,7 +1548,7 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     const size_t scales_skip = (size_t) (first - from) * (kv_dim / 32) * sizeof(uint16_t);
     const size_t scales_bytes = (size_t) n * (kv_dim / 32) * sizeof(uint16_t);
     const auto load = [&](void* dst, const uint8_t* at, size_t bytes) {
-        ck(cudaMemcpy(dst, at, bytes, cudaMemcpyHostToDevice), "load rows");
+        stream_copy_1d(dst, at, bytes, cudaMemcpyHostToDevice, st_, "load rows");
     };
     for (Block& B : blocks_) {
         if (kv_q8_) {
@@ -1539,6 +1573,7 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
         load((uint8_t*) B.idx_keys + (size_t) first * idx_row, src + idx_skip, idx_bytes);
         src += idx_all;
     }
+    ck(cudaStreamSynchronize(cs(st_)), "load rows");
 #endif
 }
 
@@ -1575,6 +1610,7 @@ void Nemochonk::load_extra(const uint8_t* src, int64_t pos) {
 }
 
 void Nemochonk::on_reset() {
+    on_before_lend_prompt();
     if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 
@@ -1647,15 +1683,11 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     };
     Block& B = blocks_[(size_t) il];
     decode_shared_done_ = false;
-    static const bool dec_graphs_on = [] {
-        const char* v = std::getenv("STRATA_NEMO_DEC_GRAPHS");
-        return v && v[0] == '1';
-    }();
     const bool use_dec_graph =
-        dec_graphs_on && opt_.graphs && !opt_.dump && !split_ && n == 1 && !snap_bits_ && !ro_verify_ &&
-        bound_ == 0 && !prof && !basinkv_on() && B.mixer == Mixer::kGdp && !dec_g_failed_;
+        can_use_decode_graph(dec_graphs_on_, opt_.graphs, opt_.dump, split_, n, in_halves_, snap_bits_, ro_verify_,
+                             bound_, prof, basinkv_on(), B.mixer == Mixer::kGdp, dec_g_failed_);
     if (use_dec_graph) {
-        if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_) destroy_decode_graphs();
+        if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_ || dec_g_r_ != r_) destroy_decode_graphs();
         if (dec_g_.size() < blocks_.size()) dec_g_.assign(blocks_.size(), nullptr);
     }
     auto run_or_capture = [&](void*& slot, auto&& fn) {
@@ -1668,23 +1700,24 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             fn();
             return;
         }
-        quiesce_swaps_for_capture();
         cudaGraph_t g = nullptr;
-        if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            (void) cudaGetLastError();
-            dec_g_failed_ = true;
-            fn();
-            return;
+        cudaError_t ee = cudaSuccess;
+        bool begin_ok = false;
+        {
+            const auto swap_cap_lk = quiesce_swaps_for_capture();
+            begin_ok = (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if (begin_ok) {
+                try {
+                    fn();
+                } catch (...) {
+                    if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
+                    (void) cudaGetLastError();
+                    throw;
+                }
+                ee = cudaStreamEndCapture(cs(st_), &g);
+            }
         }
-        try {
-            fn();
-        } catch (...) {
-            if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
-            (void) cudaGetLastError();
-            throw;
-        }
-        const cudaError_t ee = cudaStreamEndCapture(cs(st_), &g);
-        if (ee != cudaSuccess || !g) {
+        if (!begin_ok || ee != cudaSuccess || !g) {
             if (g) (void) cudaGraphDestroy(g);
             (void) cudaGetLastError();
             dec_g_failed_ = true;
@@ -1703,6 +1736,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         slot = (void*) exec;
         dec_g_scratch_ = scratch_;
         dec_g_state_ = state_;
+        dec_g_r_ = r_;
         ck(cudaGraphLaunch(exec, cs(st_)), "nemochonk dec graph first launch");
     };
 
@@ -1721,7 +1755,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                 nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, 1, st_);
             }
         });
-        hip_xn_f16_rows_ = 0;
+        clear_hip_xn_f16();
         return;
     }
 
@@ -1733,6 +1767,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     else
         nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_, n_embd_,
                                 n, rms_eps_, st_);
+    clear_hip_xn_f16();
     mark(0);
     if (B.ffn == Ffn::kMoe) {
         // The router logits (and, for one row, the latent input) depend only on the pre-mixer shortcut, so queue
@@ -1755,7 +1790,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                cudaMemcpyDeviceToHost, cs(st_)),
                "router and latent");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
-            flush_gpu_queue(st_);
             if (use_dec_graph) {
                 // Segment B CUDA Graph for MoE GDP layers: quantize latent + full GDP mixer + hc3_write_ffn_norm +
                 // shared expert (11 launches -> 1 graph launch), keeping moe_ev_ router/latent D2H overlap intact.
@@ -1773,7 +1807,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                         lin(Lm.sh_down, h_, fo_, 1, xq_hid_);
                     }
                 });
-                hip_xn_f16_rows_ = 0;
+                clear_hip_xn_f16();
                 decode_shared_done_ = true;
                 decode_wrote_hc3_ = false;
                 moe_ffn(B, il, 1);
@@ -1795,7 +1829,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                cudaMemcpyDeviceToHost, cs(st_)),
                "win latent");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "win moe ready");
-            flush_gpu_queue(st_);
             // Rows are contiguous and latent_ is a multiple of 32, so quantize as one flat vector
             // (native_quantize_q8_1 caps ncols at 32 while 1 < n < 64 reaches up to 63).
             kernels::native_quantize_q8_1(latent_in_, xq_lat_win_, latent_ * n, 1, st_);
@@ -1818,10 +1851,22 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "router");
             }
-            ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "latent input");
-            ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
+            if (gqa_copy_st_ && h_prompt_in_ev_) {
+                ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
+                const cudaStream_t cst = cs(gqa_copy_st_);
+                ck(cudaStreamWaitEvent(cst, (cudaEvent_t) moe_ev_, 0), "prompt latent wait moe");
+                ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cst),
+                   "latent input");
+                ck(cudaEventRecord((cudaEvent_t) h_prompt_in_ev_, cst), "prompt latent ev");
+                h_prompt_in_async_ = true;
+            } else {
+                ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "latent input");
+                ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
+                h_prompt_in_async_ = false;
+            }
         }
     }
     if (B.mixer == Mixer::kGdp) {
@@ -1841,6 +1886,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     }
     nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
                                   xn_, xq_, n_embd_, n, rms_eps_, st_);
+    clear_hip_xn_f16();
     mark(2);
     decode_wrote_hc3_ = false;
     if (B.ffn == Ffn::kDense) dense_ffn(B, il, n);
@@ -2143,6 +2189,14 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         t0 = t1;
     };
     const int kv_dim = n_kv_attn_ * head_dim_;
+    // Skip indexer query/weight projections whenever pos + n <= idx_top_k_ (dense == n, 0-ULP bit-exact),
+    // and restrict indexer query/weight work to sparse rows [dense, n) on chunks crossing idx_top_k_.
+    // Indexer keys (B.idx_k -> B.idx_keys) still run for all n rows so future tokens >= idx_top_k_ see exact keys.
+    // Preserve the 5-matrix decode_q8_many gate so {wq_a, wk_a, wv_a} never switch away from wide_mma/lin_pair
+    // when B.idx_proj is F32 (guarantees 0-ULP bit-identical logits on real mixed-quant NemoChonk GGUFs).
+    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
+    const bool need_idx = (dense < n);
+    const int idx_n = n - dense;
     const DecodeMat attn_proj[5] = {
         {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
     };
@@ -2158,13 +2212,18 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
             store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
         }
 
-        // Indexer keys (LayerNorm with bias) and queries.
+        // Indexer keys (LayerNorm with bias) for all rows; queries/weights only for sparse rows [dense, n).
         lin(B.idx_k, xn_, h_, n, xq_);
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, n);
-        lin(B.idx_proj, xn_, idx_w_, n, xq_);
+        if (need_idx) {
+            const float* xn_idx = xn_ + (size_t) dense * (size_t) n_embd_;
+            float* idx_q_dst = idx_q_ + (size_t) dense * (size_t) idx_heads_ * (size_t) idx_dim_;
+            float* idx_w_dst = idx_w_ + (size_t) dense * (size_t) idx_heads_;
+            layer_norm(xn_idx, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, idx_n, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_dst, idx_n);
+            lin(B.idx_proj, xn_idx, idx_w_dst, idx_n, dense == 0 ? xq_ : nullptr);
+        }
     } else if (n == 1) {
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, 1, idx_norm_eps_, st_);
         if (kv_q8_) {
@@ -2175,8 +2234,10 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
             nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos,
                                           st_);
         }
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, 1);
+        if (need_idx) {
+            layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_, 1);
+        }
     } else {
         if (kv_q8_) {
             store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, n, st_);
@@ -2187,19 +2248,19 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         }
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, n);
+        if (need_idx) {
+            const float* xn_idx = xn_ + (size_t) dense * (size_t) n_embd_;
+            float* idx_q_dst = idx_q_ + (size_t) dense * (size_t) idx_heads_ * (size_t) idx_dim_;
+            layer_norm(xn_idx, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, idx_n, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_dst, idx_n);
+        }
     }
     mark(9);
 
-    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
-    if (dense < n) {
+    if (need_idx) {
         for (int r0 = dense; r0 < n;) {
             const int c = std::min(score_rows_, n - r0);
-            static const bool idx4_on = [] {
-                const char* v = std::getenv("STRATA_NEMO_IDX4");
-                return !(v && v[0] == '0');
-            }();
+            static const bool idx4_on = env::env_flag_default("STRATA_NEMO_IDX4", true);
             if (idx_heads_ == 4 && idx_dim_ == 128 && idx4_on) {
                 nemochonk::idx_score4(idx_q_ + (size_t) r0 * (size_t) idx_heads_ * (size_t) idx_dim_,
                                       idx_w_ + (size_t) r0 * (size_t) idx_heads_, B.idx_keys, score_,
@@ -2322,23 +2383,12 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 ++stats_.cpu_experts;
             }
         }
-        static const bool dec_stats = [] {
-            const char* v = std::getenv("STRATA_NEMO_DECODE_STATS");
-            return v != nullptr && v[0] != '0';
-        }();
+        static const bool dec_stats = env::env_flag_default("STRATA_NEMO_DECODE_STATS", false);
         if (dec_stats)
             std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
             kernels::MmvqSlots up{}, down{};
-#if !defined(STRATA_USE_HIP)
-            static const bool lanes_on = [] {
-                const char* v = std::getenv("STRATA_NEMO_LANES");
-                return v && v[0] == '1';
-            }();
-            up.lanes = lanes_on;
-            down.lanes = lanes_on;
-#endif
             for (int j = 0; j < nc; ++j) {
                 up.w[j] = L.slot[(size_t) cid[j]];
                 up.x[j] = xq_lat_;
@@ -2369,8 +2419,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !dec_cpu_.empty();
         if (cpu_any) {
-            // Flush WDDM user-mode command buffer so mixer + shared + cached GPU experts run concurrently with CPU.
-            flush_gpu_queue(st_);
             strata::poly::cpu_experts(*workers_, dec_cpu_.data(), (int) dec_cpu_.size(), 1, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_dec_lat_, 16.0f, false,
                                       h_dec_cpu_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
@@ -2449,35 +2497,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ids_p = ids.data();
             ws_p = ws.data();
         }
-        static const bool route_check = std::getenv("STRATA_NEMO_ROUTE_CHECK") != nullptr;
-        if (route_check) {
-            std::vector<float> hl((size_t) n * ne);
-            ck(cudaMemcpyAsync(hl.data(), rl_, hl.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
-            ck(cudaStreamSynchronize(cs(st_)), "check");
-            std::vector<int> cid((size_t) n_used_);
-            std::vector<float> cw((size_t) n_used_);
-            std::vector<float> tmp(2 * ne);
-            int bad = 0;
-            for (int t = 0; t < n && bad < 3; ++t) {
-                route(il, hl.data() + (size_t) t * ne, -1, cid.data(), cw.data(), tmp.data());
-                bool same = true;
-                for (int k = 0; k < n_used_; ++k)
-                    if (cid[(size_t) k] != ids_p[(size_t) t * n_used_ + k] ||
-                        cw[(size_t) k] != ws_p[(size_t) t * n_used_ + k])
-                        same = false;
-                if (!same) {
-                    ++bad;
-                    std::fprintf(stderr, "nemo route check row %d: cpu", t);
-                    for (int k = 0; k < 4; ++k) std::fprintf(stderr, " %d:%.6f", cid[(size_t) k], cw[(size_t) k]);
-                    std::fprintf(stderr, " gpu");
-                    for (int k = 0; k < 4; ++k)
-                        std::fprintf(stderr, " %d:%.6f", ids_p[(size_t) t * n_used_ + k],
-                                     ws_p[(size_t) t * n_used_ + k]);
-                    std::fprintf(stderr, "\n");
-                }
-            }
-            std::fprintf(stderr, "nemo route check: %d rows differ of %d checked\n", bad, n);
-        }
     } else {
         // Multi-row verify/window (1 < n < 64): layer_head() queued router + latent D2H behind moe_ev_ before the
         // mixer, and the shared expert above is already executing on the GPU.  Wait only on moe_ev_, route on host
@@ -2542,14 +2561,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 const int nc = h_win_tok_off_[t_end] - slot_base;
                 if (nc > 0) {
                     kernels::MmvqSlots up{}, down{};
-#if !defined(STRATA_USE_HIP)
-                    static const bool lanes_on = [] {
-                        const char* v = std::getenv("STRATA_NEMO_LANES");
-                        return v && v[0] == '1';
-                    }();
-                    up.lanes = lanes_on;
-                    down.lanes = lanes_on;
-#endif
                     for (int j = 0; j < nc; ++j) {
                         const int e = win_cid_[(size_t) (slot_base + j)];
                         const int row = win_crow_[(size_t) (slot_base + j)];
@@ -2592,7 +2603,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !prompt_ce_.empty();
         if (cpu_any) {
-            flush_gpu_queue(st_);
             const size_t nl = (size_t) n * (size_t) latent_;
             strata::poly::cpu_experts(*workers_, prompt_ce_.data(), (int) prompt_ce_.size(), n, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_prompt_in_, 16.0f,
@@ -2691,9 +2701,19 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             }
             ++stage_epoch_;
             std::vector<int> cache_slot((size_t) n_expert_, -1);
-            for (size_t sl = 0; sl < stage_slot_exp_.size(); ++sl)
+            size_t empty_slots = 0;
+            for (size_t sl = 0; sl < stage_slot_exp_.size(); ++sl) {
                 if (stage_slot_exp_[sl] >= 0) cache_slot[(size_t) stage_slot_exp_[sl]] = (int) sl;
-            sc.reserve(128);
+                else ++empty_slots;
+            }
+            // During long multi-call layer-major reads (n >= 512), an expert copied into an empty stage slot is
+            // reused across the remaining calls of the layer: allow empty-slot admission above 4 uses without
+            // slowing short prompts (< 512 tokens) or ever letting a low-use miss outrank a cached hit.
+            const bool allow_empty_admit = !stream_min_uses_explicit_ && in_read_ && empty_slots > 0 && n >= 512;
+            const int empty_min_uses = allow_empty_admit ? std::min(stream_min_uses_, 4) : stream_min_uses_;
+            sc.reserve(256);
+            std::vector<StreamCand> empty_cands;
+            if (allow_empty_admit && empty_min_uses < stream_min_uses_) empty_cands.reserve(256);
             for (int e = 0; e < n_expert_; ++e) {
                 const int u = s_cpu_counts_[(size_t) e];
                 if (u <= 0) continue;
@@ -2702,6 +2722,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     sc.push_back({u, u, e, sl});
                 } else if (u > stream_min_uses_) {
                     sc.push_back({u - stream_min_uses_, u, e, -1});
+                } else if (allow_empty_admit && u > empty_min_uses) {
+                    empty_cands.push_back({u, u, e, -1});
                 }
             }
             std::sort(sc.begin(), sc.end(), [](const StreamCand& a, const StreamCand& b) {
@@ -2736,6 +2758,23 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 stage_slot_epoch_[(size_t) sl] = stage_epoch_;
                 copy_list.emplace_back(sl, c.e);
             }
+            if (!empty_cands.empty() && fi < free_slots.size() && stage_slot_epoch_[(size_t) free_slots[fi]] < 0) {
+                std::sort(empty_cands.begin(), empty_cands.end(), [](const StreamCand& a, const StreamCand& b) {
+                    if (a.uses != b.uses) return a.uses > b.uses;
+                    return a.e < b.e;
+                });
+                for (const StreamCand& c : empty_cands) {
+                    if (fi >= free_slots.size() || stage_slot_epoch_[(size_t) free_slots[fi]] >= 0) break;
+                    const int sl = free_slots[fi++];
+                    s_slot_[(size_t) c.e] = sl;
+                    stage_slot_exp_[(size_t) sl] = c.e;
+                    stage_slot_epoch_[(size_t) sl] = stage_epoch_;
+                    copy_list.emplace_back(sl, c.e);
+                }
+            }
+            // Sweep host mmap / page-cache memory in ascending file order for sequential prefetch bandwidth.
+            std::sort(copy_list.begin(), copy_list.end(),
+                      [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.second < b.second; });
         }
         int n_selected_stream = 0;
         for (int e = 0; e < n_expert_; ++e)
@@ -2775,6 +2814,85 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             }
         }
         const int total_stream = any_stream ? (int) s_all_tok_.size() : 0;
+        const bool cpu_any = !prompt_ce_.empty();
+        static const bool route_stats = env::env_flag_default("STRATA_NEMO_ROUTES", false);
+        cudaError_t copy_err = cudaSuccess;
+        std::atomic<double> copy_elapsed{0.0};
+        const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
+        const bool par_copy_no_cpu =
+            !cpu_any && copy_list.size() >= (size_t) kGqaBounceSlots && gqa_copy_bounce_ && gqa_copy_ev_[0] &&
+            workers_ != nullptr && workers_->threads() >= 2;
+        // Declared BEFORE copy_thr/copy_guard so exception unwinding joins copy_thr first, then drains
+        // any in-flight async DMA on gqa_copy_st_ before prompt_map_ can ever be unmapped.
+        struct GqaCopyUnwindGuard {
+            Nemochonk* self;
+            bool committed = false;
+            ~GqaCopyUnwindGuard() {
+                if (!committed) self->on_before_lend_prompt();
+            }
+        } copy_unwind_guard{this, false};
+        std::thread copy_thr;
+        // Declared after copy_thr and every local captured by reference so unwinding joins
+        // copy_thr before any referenced stack variable is destroyed.
+        strata::poly::JoinGuard copy_guard(copy_thr);
+        if (!copy_list.empty() && !par_copy_no_cpu) {
+            const int copy_dev = device_;
+            copy_thr = std::thread([&, copy_dev]() {
+                cudaError_t err = cudaSetDevice(copy_dev);
+                if (err != cudaSuccess) {
+                    copy_err = err;
+                    return;
+                }
+                const cudaStream_t cst = cs(gqa_copy_st_);
+                if (gqa_stage_use_armed_ && gqa_stage_use_ev_) {
+                    err = cudaStreamWaitEvent(cst, (cudaEvent_t) gqa_stage_use_ev_, 0);
+                    if (err != cudaSuccess) {
+                        copy_err = err;
+                        return;
+                    }
+                    gqa_stage_use_armed_ = false;
+                }
+                const bool use_bounce = gqa_copy_bounce_ && gqa_copy_ev_[0];
+                for (size_t ci = 0; ci < copy_list.size(); ++ci) {
+                    const auto& cp = copy_list[ci];
+                    const int e = cp.second;
+                    const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                    const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                    uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
+                    if (use_bounce) {
+                        const int buf = (int) (ci & (size_t) (kGqaBounceSlots - 1));
+                        if (gqa_bounce_armed_[buf]) {
+                            err = cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[buf]);
+                            if (err != cudaSuccess) {
+                                copy_err = err;
+                                return;
+                            }
+                            gqa_bounce_armed_[buf] = false;
+                        }
+                        uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) buf * gqa_slot_stride_;
+                        std::memcpy(bdst, src_up, L.gu_bytes);
+                        std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
+                        err = cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err == cudaSuccess) {
+                            err = cudaEventRecord((cudaEvent_t) gqa_copy_ev_[buf], cst);
+                            if (err == cudaSuccess) gqa_bounce_armed_[buf] = true;
+                        }
+                    } else {
+                        err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err == cudaSuccess)
+                            err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
+                    }
+                    if (err != cudaSuccess) {
+                        copy_err = err;
+                        return;
+                    }
+                }
+                if (gqa_copy_done_ev_) err = cudaEventRecord((cudaEvent_t) gqa_copy_done_ev_, cst);
+                if (err == cudaSuccess && (route_stats || !gqa_copy_done_ev_)) err = cudaStreamSynchronize(cst);
+                copy_err = err;
+                if (route_stats) copy_elapsed.store(nemo_now_ms() - copy_t0, std::memory_order_relaxed);
+            });
+        }
         auto group_routes = [&](std::vector<int>& counts, const std::vector<int32_t>& all_exp,
                                 const std::vector<int32_t>& all_tok, const std::vector<float>& all_wf,
                                 std::vector<int32_t>& grouped_tok, std::vector<float>& grouped_w,
@@ -2918,61 +3036,46 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                "prompt gpu descriptors");
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
-            flush_gpu_queue(st_);
         }
-        static const bool route_stats = [] {
-            const char* v = std::getenv("STRATA_NEMO_ROUTES");
-            return v != nullptr && v[0] != '0';
-        }();
-        std::thread copy_thr;
-        cudaError_t copy_err = cudaSuccess;
-        std::atomic<double> copy_elapsed{0.0};
-        const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
-        if (!copy_list.empty()) {
-            const int copy_dev = device_;
-            copy_thr = std::thread([&, copy_dev]() {
-                cudaError_t err = cudaSetDevice(copy_dev);
-                if (err != cudaSuccess) {
-                    copy_err = err;
-                    return;
+        if (par_copy_no_cpu) {
+            // No CPU experts to run on this call: fill the 4 pinned bounce slots in parallel via the existing worker
+            // pool while the GPU executes n_res_chunks, saturating PCIe H2D without spawning extra threads.
+            const cudaStream_t cst = cs(gqa_copy_st_);
+            if (gqa_stage_use_armed_ && gqa_stage_use_ev_) {
+                ck(cudaStreamWaitEvent(cst, (cudaEvent_t) gqa_stage_use_ev_, 0), "stage use wait");
+                gqa_stage_use_armed_ = false;
+            }
+            for (size_t base_ci = 0; base_ci < copy_list.size(); base_ci += (size_t) kGqaBounceSlots) {
+                const int batch_n = (int) std::min<size_t>((size_t) kGqaBounceSlots, copy_list.size() - base_ci);
+                for (int b = 0; b < batch_n; ++b) {
+                    if (gqa_bounce_armed_[b]) {
+                        ck(cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[b]), "stream bounce ev");
+                        gqa_bounce_armed_[b] = false;
+                    }
                 }
-                const cudaStream_t cst = cs(gqa_copy_st_);
-                const bool use_bounce = gqa_copy_bounce_ && gqa_copy_ev_[0] && gqa_copy_ev_[1];
-                for (size_t ci = 0; ci < copy_list.size(); ++ci) {
-                    const auto& cp = copy_list[ci];
+                on_threads(batch_n, [&](int b) {
+                    const auto& cp = copy_list[base_ci + (size_t) b];
                     const int e = cp.second;
                     const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
                     const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                    uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) b * gqa_slot_stride_;
+                    std::memcpy(bdst, src_up, L.gu_bytes);
+                    std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
+                });
+                for (int b = 0; b < batch_n; ++b) {
+                    const auto& cp = copy_list[base_ci + (size_t) b];
+                    uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) b * gqa_slot_stride_;
                     uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
-                    if (use_bounce) {
-                        const int buf = (int) (ci & 1u);
-                        if (ci >= 2) {
-                            err = cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[buf]);
-                            if (err != cudaSuccess) {
-                                copy_err = err;
-                                return;
-                            }
-                        }
-                        uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) buf * gqa_slot_stride_;
-                        std::memcpy(bdst, src_up, L.gu_bytes);
-                        std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
-                        err = cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst);
-                        if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) gqa_copy_ev_[buf], cst);
-                    } else {
-                        err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
-                        if (err == cudaSuccess)
-                            err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
-                    }
-                    if (err != cudaSuccess) {
-                        copy_err = err;
-                        return;
-                    }
+                    ck(cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst),
+                       "stream expert h2d");
+                    ck(cudaEventRecord((cudaEvent_t) gqa_copy_ev_[b], cst), "stream bounce record");
+                    gqa_bounce_armed_[b] = true;
                 }
-                copy_err = cudaStreamSynchronize(cst);
-                if (route_stats) copy_elapsed.store(nemo_now_ms() - copy_t0, std::memory_order_relaxed);
-            });
+            }
+            if (gqa_copy_done_ev_) ck(cudaEventRecord((cudaEvent_t) gqa_copy_done_ev_, cst), "stream copy done");
+            if (route_stats || !gqa_copy_done_ev_) ck(cudaStreamSynchronize(cst), "stream copy sync");
+            if (route_stats) copy_elapsed.store(nemo_now_ms() - copy_t0, std::memory_order_relaxed);
         }
-        const bool cpu_any = !prompt_ce_.empty();
         if (route_stats) {
             int cpu_uniq = 0;
             std::vector<int> seen((size_t) n_expert_, 0);
@@ -2995,20 +3098,33 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                          n_stream_chunks);
         }
         const double cc0 = pmode ? nemo_now_ms() : 0.0;
-        if (cpu_any)
+        if (cpu_any) {
+            if (h_prompt_in_async_ && h_prompt_in_ev_)
+                ck(cudaEventSynchronize((cudaEvent_t) h_prompt_in_ev_), "prompt latent d2h");
             strata::poly::cpu_experts(*workers_, prompt_ce_.data(), (int) prompt_ce_.size(), n, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, lin_h, 16.0f, false,
                                       lat_h, nullptr, nullptr, nullptr, 0.f, 0.f, true);
+        } else if (h_prompt_in_async_ && h_prompt_in_ev_) {
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) h_prompt_in_ev_, 0), "prompt latent stream wait");
+        }
+        h_prompt_in_async_ = false;
         if (pmode) nemo_prof_add(19, nemo_now_ms() - cc0);
         const double join_t0 = route_stats ? nemo_now_ms() : 0.0;
-        if (copy_thr.joinable()) copy_thr.join();
+        copy_guard.join();
         if (route_stats)
             std::fprintf(stderr, "nemo stream il=%d selected=%d hits=%d misses=%d bytes=%.1fMiB copy=%.2f join=%.2f ms\n",
                          il, n_selected_stream, stream_hits, (int) copy_list.size(),
                          (double) copy_list.size() * (double) gqa_slot_stride_ / 1048576.0,
                          copy_elapsed.load(std::memory_order_relaxed), nemo_now_ms() - join_t0);
         if (copy_err != cudaSuccess) ck(copy_err, "streamed expert copy");
+        if (!copy_list.empty() && n_stream_chunks > 0 && gqa_copy_done_ev_)
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) gqa_copy_done_ev_, 0), "streamed expert wait");
+        copy_unwind_guard.committed = true;
         for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
+        if (n_stream_chunks > 0 && gqa_stage_use_ev_) {
+            ck(cudaEventRecord((cudaEvent_t) gqa_stage_use_ev_, cs(st_)), "stage use ev");
+            gqa_stage_use_armed_ = true;
+        }
         if (n_total_chunks > 0) {
             if (cpu_any) {
                 ck(cudaMemcpyAsync(gqa_cpu_dev_, lat_h, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
@@ -3146,6 +3262,7 @@ void Nemochonk::draft_step(int32_t token, int i) {
 #elif (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     (void) token; (void) i;
 #else
+    mtp_draw_slot_ = i;
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
@@ -3169,7 +3286,6 @@ void Nemochonk::draft_step(int32_t token, int i) {
                        cudaMemcpyDeviceToHost, cs(st_)),
        "draft router");
     ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "draft moe ready");
-    flush_gpu_queue(st_);
     kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
 
     attn_layer(B, n_layer_, 1, pos_ + i);
@@ -3187,5 +3303,47 @@ void Nemochonk::draft_step(int32_t token, int i) {
     finish_logits(logits_, 1);
 #endif
 }
+
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+void Nemochonk::ensure_mtp_leviathan_scratch() {
+    if (!d_mtp_q_ids_) {
+        d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "nemochonk mtp q_ids");
+        d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "nemochonk mtp q_p");
+        h_mtp_q_ids_ = (int32_t*) hmalloc(16 * sizeof(int32_t), "nemochonk mtp host q_ids");
+        h_mtp_q_p_ = (float*) hmalloc(16 * sizeof(float), "nemochonk mtp host q_p");
+    }
+    if (!mtp_topk_scratch_) {
+        mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "nemochonk mtp topk scratch");
+    }
+}
+
+bool Nemochonk::pick_guess(Likeliest* out) {
+    mtp_drew_stochastic_ = false;
+    const auto& dctx = dflash2_draw_context();
+    if (dctx.temperature <= 0.0f) return false;
+    ensure_mtp_leviathan_scratch();
+    q4_mtp_logits_topk16_sample(logits_, nullptr, (int64_t) draft_rows(), dctx.temperature, dctx.seed,
+                                dctx.counter + (uint64_t) mtp_draw_slot_, mtp_topk_scratch_, out, d_mtp_q_ids_,
+                                d_mtp_q_p_, st_);
+    ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk mtp q_ids d2h");
+    ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk mtp q_p d2h");
+    mtp_drew_stochastic_ = true;
+    return true;
+}
+
+void Nemochonk::on_draft_picked(int i) {
+    if (!mtp_drew_stochastic_) return;
+    mtp_drew_stochastic_ = false;
+    if (i < 0 || i >= DFlash2Drafter::kMaxDrafts || !h_mtp_q_ids_ || !h_mtp_q_p_) return;
+    auto& dctx = dflash2_draw_context();
+    std::memcpy(dctx.q_ids + (size_t) i * 16u, h_mtp_q_ids_, 16u * sizeof(int32_t));
+    std::memcpy(dctx.q_p + (size_t) i * 16u, h_mtp_q_p_, 16u * sizeof(float));
+    dctx.n_drafts = std::max(dctx.n_drafts, i + 1);
+    dctx.top_k = 16;
+    dctx.valid = true;
+}
+#endif
 
 }  // namespace strata::poly

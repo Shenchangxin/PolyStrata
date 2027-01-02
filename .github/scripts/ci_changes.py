@@ -125,7 +125,13 @@ def _classify_single_file(p: str) -> Optional[set]:
 
     # --- Engine: PolyStrata C++/CUDA/HIP ---
     if p.startswith("engine/src/poly/"):
-        if p == "engine/src/poly/main.cpp":
+        if p in (
+            "engine/src/poly/main.cpp",
+            "engine/src/poly/main_cli_helpers.cpp",
+            "engine/src/poly/main_cli_helpers.hpp",
+            "engine/src/poly/cli_options.cpp",
+            "engine/src/poly/cli_options.hpp",
+        ):
             return {
                 "cmake_cpu",
                 "py_serve",

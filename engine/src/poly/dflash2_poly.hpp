@@ -30,15 +30,25 @@
 
 namespace strata::poly {
 
+struct Df2BatchSelectorView;
+
+namespace muse_nvfp4_dense {
+struct Nvfp4Matrix;
+}  // namespace muse_nvfp4_dense
+
 class DFlash2Drafter {
 public:
-    static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
+    static constexpr int kMaxRows = 8;      ///< legacy Qwen4 max block size (anchor + up to 7 mask rows; DO NOT CHANGE)
 #if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
-    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
+    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify & block_size=16)
+    static constexpr int kMaxBlockRows = 16;   ///< max supported block_size (e.g. Muse-Glimmer B=16)
+    static constexpr int kMaxBlockDrafts = 15; ///< max supported drafted tokens per round (B - 1)
 #else
     static constexpr int kLandingRows = kMaxRows;
+    static constexpr int kMaxBlockRows = kMaxRows;
+    static constexpr int kMaxBlockDrafts = 7;
 #endif
-    static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
+    static constexpr int kMaxDrafts = 7;    ///< legacy Qwen4 max drafted tokens per round (DO NOT CHANGE)
 #if defined(STRATA_GPU_METAL)
     static constexpr int kMaxBatchSlots = 65;    ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
     static constexpr int kMaxBatchReqs = 64;     ///< max simultaneous sequences per draft_batch() call (R256 opt-in; 16 for R64; 8 when off)
@@ -53,6 +63,7 @@ public:
     static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
     static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
 #endif
+    static constexpr int kMaxSlotRings = kMaxBatchReqs + 1;  ///< slot 0 + up to kMaxBatchReqs sequence rings (65 on CUDA/Metal, 9 on HIP/SYCL)
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
 
@@ -67,7 +78,7 @@ public:
         return kMaxBatchSlots;
 #endif
     }
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN))
     int max_batch_slots() const noexcept { return kMaxBatchSlots; }
     bool wide_batch_supported() const noexcept { return false; }
 #else
@@ -82,13 +93,16 @@ public:
         int n_new = 0;        ///< number of new accepted context rows to ingest [0..kMaxRows]
         int64_t pos0 = 0;     ///< starting sequence position of those n_new rows (anchor pos = pos0 + n_new)
         int32_t anchor = 0;   ///< anchor token ID for the new draft block
+        uint8_t tree_early = 0;   ///< 1 when Step A1 was precomputed by commit_batch_tree_step_a1_after()
+        int8_t tree_idx[16] = {}; ///< pre-compaction local row indices within [row_off, row_off + tree_n)
     };
 
     enum class WeightQuant {
-        kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0), else backend/tier default
+        kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0/nvfp4), else backend/tier default
         kBF16 = 1,   ///< native BF16 weights (Tensor Core m16n8k16 on sm_80+, FP32 fallback on HIP/older)
         kQ8_0 = 2,   ///< GPU-quantized tiled Q8_0 weights (dp4a / INT8 TC m16n8k32)
         kQ4_0 = 3,   ///< GPU-quantized tiled Q4_0 weights (dp4a / INT8 TC m16n8k32)
+        kNVFP4 = 4,  ///< native ModelOpt NVFP4 weights (cuBLASLt sm_120+ persistent arena, BF16 conv/selector)
     };
 
     struct LoadOptions {
@@ -96,6 +110,8 @@ public:
         bool codebook_q4 = false;     ///< quantize selector codebooks to Q4_0 rows (~183 MiB VRAM saved)
         bool head_q4 = false;         ///< opt-in 4-bit (Q4_0) draft LM head copy (CUDA & HIP; target head untouched)
         bool head_screen = false;     ///< opt-in universal 2-bit shortlist + exact rescoring head (STRATA_POLY_DRAFT_SCREEN=1)
+        bool ring_window_fallback = false; ///< clamp use_sliding_window=false configs to bounded (kRing-16) drafter ring
+        int default_is_causal = -1; ///< fallback when config.json omits "is_causal": -1=backend default (Metal=false, CUDA=true), 0=false, 1=true
         int target_n_layer = 0;       ///< if > 0, enforces 0 <= tap < target_n_layer for every tap layer
         int target_n_embd = 0;        ///< if > 0, enforces hidden_size == target_n_embd
         int target_n_vocab = 0;       ///< if > 0, enforces draft vocab <= target_n_vocab
@@ -130,6 +146,10 @@ public:
     using EmbedFn = std::function<void(const int32_t* tok_dev, int n, float* out_dev, void* stream)>;
     /// Host embedding fallback: token id -> out_host[hidden_size] fp32.
     using HostEmbedFn = std::function<void(int32_t token, float* out_host)>;
+    /// Optional custom LM head GEMM callback: computes Y[M, N] = X[M, K] @ W[N, K]^T * head_scale using caller scratch
+    /// (zero alloc, CUDA Graph capture safe). Returns true iff executed (with head_scale already applied).
+    using HeadGemmFn = std::function<bool(const void* head_w, float head_scale, const float* x_f32, float* y_f32,
+                                          int M, int N, int K, void* stream, void* scratch, size_t scratch_bytes)>;
 
     DFlash2Drafter();
     ~DFlash2Drafter();
@@ -160,6 +180,22 @@ public:
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
 
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    /// Bind target model's persistent cuBLASLt NVFP4 LM head (non-owning). Bypasses 2-bit DraftHeadScreen
+    /// and executes 1-pass cuBLASLt NVFP4 + topk directly inside solo & batched CUDA Graphs.
+    bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix& head, std::string& err);
+    /// Bind an optional custom LM head GEMM callback (runs inside captured solo & batched CUDA/HIP Graphs).
+    /// Invoked only for quantized head types taking the non-F32/non-BF16/non-cuBLASLt-NVFP4/non-screen/non-Q4
+    /// path (e.g. `kTypeNVFP4` type 40). Cleared on subsequent bind_head() / bind_nvfp4_head() calls.
+    void bind_head_gemm_fn(HeadGemmFn fn);
+#else
+    bool bind_nvfp4_head(const muse_nvfp4_dense::Nvfp4Matrix&, std::string& err) {
+        err = "dflash2_poly: bind_nvfp4_head not supported on this backend";
+        return false;
+    }
+    void bind_head_gemm_fn(HeadGemmFn) {}
+#endif
+
 #if !defined(STRATA_GPU_METAL)
     /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
     /// allocating a duplicate 151.6 MiB table when shared across drafters.
@@ -170,6 +206,27 @@ public:
 
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
+
+#if defined(STRATA_GPU_METAL)
+    /// Observe prompt tokens for dynamic 2-segment DFlash2 LM head slice tier selection.
+    void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
+    /// Observe a single generated/anchor token for dynamic 2-segment DFlash2 LM head slice tier escalation.
+    void observe_anchor_token(int slot, int32_t anchor);
+    /// Side-effect-free probe: returns true iff observing `anchor` would escalate `slot`'s raw slice tier.
+    bool peek_anchor_escalates_slice_tier(int slot, int32_t anchor) const noexcept;
+    /// Reset language-tier slice state for `slot` (or all slots when `slot < 0`) at true session boundaries.
+    void reset_slice_tier(int slot);
+    /// Transfer language-tier slice state from `from_slot` to `to_slot` (e.g., deferred co-read retargeting).
+    void copy_slot_slice_tier(int from_slot, int to_slot);
+    /// Diagnostics / unit tests: current raw language-tier state for `slot`.
+    uint8_t slot_slice_tier_for_test(int slot) const noexcept;
+#else
+    void observe_prompt_tokens(int, const int32_t*, int64_t) {}
+    void observe_anchor_token(int, int32_t) {}
+    bool peek_anchor_escalates_slice_tier(int, int32_t) const noexcept { return false; }
+    void reset_slice_tier(int) {}
+    void copy_slot_slice_tier(int, int) {}
+#endif
 
     /// Ingest `n` context rows of concatenated tapped features (`taps_dev`: [n][n_taps * N] fp32 on device)
     /// for positions `[pos0, pos0 + n)`. Supports arbitrary `n` (batched in chunks of 64 during prefill).
@@ -183,6 +240,14 @@ public:
     /// deadlocks when commit_after() launches beside a live doorbell window; Basalt #1734). Resets the ring after.
     bool warm_commit(std::string& err);
 
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    /// Pre-warm cuBLAS handle, scratch, and BF16 TC kernels for large-context prefill (STRATA_POLY_DF2_CTX_CUBLAS=1).
+    void warm_ctx_cublas() noexcept;
+#else
+    void warm_ctx_cublas() noexcept {}
+#endif
+
     /// Launch async context commit for `n` rows (`1..kMaxRows`) at `[pos0, pos0 + n)` from `taps_dev` on the
     /// drafter's dedicated early-commit stream once `ev_after` (cudaEvent_t) fires, overlapping target LM head.
     bool commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err);
@@ -193,9 +258,70 @@ public:
     /// Host-synchronize any in-flight commit_after() (no-op if idle).
     bool early_commit_sync(std::string& err);
 
+    /// Device metadata layout for GPU-staged solo Tree16 cross-queue pre-submit.
+    struct SoloMetaLayout {
+        int meta_half = 0;
+        int blk_off = 0;
+        int anc_off = 0;
+        int tok_off = 0;
+        int total_ints = 0;
+        int32_t epoch = 0;
+        int32_t mask_tok = 0;
+    };
+
+    /// Read-only device pointers exposed for Stage-2 (T2) GPU Stage Kernels running on `q_cs`.
+    struct SoloPresubmitDeviceRefs {
+        const void* d_tree16 = nullptr;
+        const int32_t* out_tok = nullptr;
+        const float* out_prob = nullptr;
+        const float* hsel = nullptr;
+        const float* topval = nullptr;
+        const int32_t* toptok = nullptr;
+        const void* pred_cb = nullptr;
+        const void* succ_cb = nullptr;
+        int64_t vocab_size = 0;
+        int rank = 0;
+        int ndraft = 0;
+        float out_mult = 1.0f;
+        float softcap = 0.0f;
+        bool cb_q4 = false;
+    };
+
 #if defined(STRATA_GPU_METAL)
     /// True when device-side token embedding (kDeviceBuf or kCallback) is bound so anchor can be read on GPU.
     bool has_device_embed() const;
+
+    /// Expose `d_meta` layout for GPU-staged solo Tree16 cross-queue pre-submit.
+    bool solo_meta_layout(SoloMetaLayout& out) const noexcept;
+
+    /// Expose read-only GPU selector & tree16 device pointers for Stage-2 (T2) GPU Stage Kernels on `q_cs`.
+    bool solo_presubmit_device_refs(SoloPresubmitDeviceRefs& out) const noexcept;
+
+    /// Side-effect-free readiness check for Stage-2 (T2) async handoff while Draft(k) is still in-flight on `cs`.
+    bool solo_presubmit_t2_graph_ready(const float* taps_dev, int n_ctx, int32_t anchor_next) const noexcept;
+
+    /// Complete in-flight Draft(k) metadata handoff on `cs` without host stream sync (Stage(k) + ev_dv already queued).
+    bool complete_solo_presubmit_async_handoff(int64_t pos0, int kept_n) noexcept;
+
+    /// Pre-capture `fused_exec[n_ctx]` on idle drafter stream `cs` before target Verify begins.
+    bool prepare_solo_presubmit_graph(const float* taps_dev, int n_ctx, std::string& err);
+
+    /// Pure public Metal 4 cross-queue handoff: wait `ev_after` on `cs`, launch `fused_exec[n_ctx]`, and submit `cs`.
+    bool launch_solo_presubmit_after_event(void* ev_after, const float* taps_dev, int n_ctx, int64_t pos0,
+                                           std::string& err);
+
+    /// Synchronize the pre-submitted draft on `cs`, advance slot 0 metadata by `kept_n`, and read outputs.
+    bool finish_solo_presubmit(int64_t pos0, int kept_n, int32_t* drafts, float* probs, std::string& err);
+
+    /// Record that the in-flight pre-submitted draft wrote `kept_n` rows at `pos0` into slot 0 KV ring,
+    /// so even a subsequent `discard_solo_presubmit()` updates slot 0 CoW `high_pos` via `on_slot_write`.
+    void mark_solo_presubmit_committed(int64_t pos0, int kept_n) noexcept;
+
+    /// Synchronize and discard any in-flight pre-submitted draft (safe no-op when idle).
+    void discard_solo_presubmit() noexcept;
+
+    /// Unit-test accessor for slot 0 CoW `high_pos`.
+    int64_t solo_slot0_high_pos_for_test() const noexcept;
 
     /// Single-sync verify+draft on `target_stream` (STRATA_METAL_DF2_FUSE_NEXT=1): evaluates greedy accept
     /// from `d_picks` vs `d_win_tok` on GPU, commits accepted rows `[0..right]`, and drafts the next block.
@@ -207,6 +333,25 @@ public:
                           int32_t* anchor_out = nullptr);
 #else
     bool has_device_embed() const { return false; }
+    bool solo_meta_layout(SoloMetaLayout&) const noexcept { return false; }
+    bool solo_presubmit_device_refs(SoloPresubmitDeviceRefs&) const noexcept { return false; }
+    bool solo_presubmit_t2_graph_ready(const float*, int, int32_t) const noexcept { return false; }
+    bool complete_solo_presubmit_async_handoff(int64_t, int) noexcept { return false; }
+    bool prepare_solo_presubmit_graph(const float*, int, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    bool launch_solo_presubmit_after_event(void*, const float*, int, int64_t, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    bool finish_solo_presubmit(int64_t, int, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    void mark_solo_presubmit_committed(int64_t, int) noexcept {}
+    void discard_solo_presubmit() noexcept {}
+    int64_t solo_slot0_high_pos_for_test() const noexcept { return 0; }
     bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err) {
         err = "dflash2_poly: fused draft not implemented on this backend";
         return false;
@@ -307,6 +452,12 @@ public:
     /// fires, reading contiguous `batch_taps_dev[0..total_ctx-1]` directly into per-slot KV rings.
     bool commit_batch_after(void* ev_after, const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
                             std::string& err);
+    /// Launch async Tree16 Step-A1 precomputation (FC + hidden_norm + per-layer K/V projections into
+    /// `kc_early`/`vc_early` scratch; zero KV ring/tag/epoch mutation) on `commit_cs` once `ev_after` fires.
+    bool commit_batch_tree_step_a1_after(void* ev_after, const float* batch_taps_dev, int total_ctx,
+                                         std::string& err);
+    /// True iff an unconsumed Step-A1 tree precomputation for `batch_taps_dev` is pending on `commit_cs`.
+    bool has_tree_step_a1_ready(const float* batch_taps_dev) const noexcept;
     /// Batched multi-slot context ingest + block forward + LM head + selector (reads all weights ONCE across `n_items` slots).
     bool draft_slots(const SlotDraftItem* items, int n_items, int ndraft_req, std::string& err);
     bool ensure_slot_rings(int, std::string& err) {
@@ -314,6 +465,9 @@ public:
         return false;
     }
     int num_slot_rings() const { return n_slot_rings(); }
+    int slot_ring_limit() const noexcept { return kMaxSlotRings; }
+    bool has_slot_ring(int slot) const { return debug_slot_has_private_ring(slot); }
+    size_t debug_batch_slot_graph_count() const { return 0; }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     float* batch_taps(std::string& err) {
@@ -330,40 +484,21 @@ public:
 #elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
     int n_slot_rings() const { return num_slot_rings(); }
-    bool copy_slot(int, int, std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
-    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
-        if (src_empty) {
-            for (int to : to_slots) {
-                if (to != from_slot) reset_slot(to);
-            }
-            return true;
-        }
-        for (int to : to_slots) {
-            if (to == from_slot) continue;
-            if (!copy_slot(from_slot, to, err)) return false;
-        }
-        return true;
-    }
+    int slot_ring_limit() const noexcept { return kMaxSlotRings; }
+    size_t debug_batch_slot_graph_count() const;
+    bool copy_slot(int from_slot, int to_slot, std::string& err);
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);
     }
     void flush_async() {}
-    bool draft_slot(int, const float*, int, int64_t, int32_t, int32_t*, float*, std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
-    float* batch_landing(std::string& err) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return nullptr;
-    }
-    int batch_landing_rows() const { return kBatchLandingRows; }
-    bool draft_batch(const float*, const BatchSlotReq*, int, int32_t*, float*, int, std::string& err, int = 0) {
-        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
-        return false;
-    }
+    bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                    int32_t* drafts, float* probs, std::string& err);
+    float* batch_landing(std::string& err);
+    int batch_landing_rows() const;
+    bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                     int32_t* drafts_out, float* probs_out, int stride_drafts, std::string& err,
+                     int max_drafts_override = 0);
     bool draft_batch_mini_tree(const float*, const BatchSlotReq*, int, int, int, float, float,
                                int32_t*, float*, int, int*, PolyTreeSpec*, std::string& err, int = 0) {
         err = "dflash2_poly: multi-slot batch mini-tree draft not implemented on this backend";
@@ -373,12 +508,18 @@ public:
         err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
         return false;
     }
+    bool commit_batch_tree_step_a1_after(void*, const float*, int, std::string& err) {
+        err = "dflash2_poly: batch tree Step-A1 early commit not implemented on this backend";
+        return false;
+    }
+    bool has_tree_step_a1_ready(const float*) const noexcept { return false; }
     bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
         err = "dflash2_poly: SlotDraftItem draft_slots Metal-only";
         return false;
     }
     bool ensure_slot_rings(int n_slots, std::string& err);
     int num_slot_rings() const;
+    bool has_slot_ring(int slot) const;
     void set_active_slot(int slot);
     int active_slot() const;
     void reset_slot(int slot);
@@ -445,6 +586,11 @@ public:
         err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
         return false;
     }
+    bool commit_batch_tree_step_a1_after(void*, const float*, int, std::string& err) {
+        err = "dflash2_poly: batch tree Step-A1 early commit not implemented on this backend";
+        return false;
+    }
+    bool has_tree_step_a1_ready(const float*) const noexcept { return false; }
     bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
 #if defined(STRATA_GPU_VULKAN)
         err = "dflash2_poly: draft_slots not implemented on Vulkan";
@@ -458,6 +604,9 @@ public:
         return false;
     }
     int num_slot_rings() const { return 1; }
+    int slot_ring_limit() const noexcept { return 1; }
+    bool has_slot_ring(int slot) const { return slot == 0 && loaded(); }
+    size_t debug_batch_slot_graph_count() const { return 0; }
     void set_active_slot(int) {}
     int active_slot() const { return 0; }
     void reset_slot(int slot) { if (slot == 0) reset(); }
@@ -490,6 +639,14 @@ public:
     size_t batch_work_vram_bytes() const { return 0; }
 #endif
 
+#if defined(STRATA_GPU_METAL)
+    /// Read-only UMA host view of the last completed `draft_batch()` selector inputs
+    /// (`hsel`, `topval`, `toptok`, `pred_cb`, `succ_cb`). Returns `false` if unavailable.
+    bool last_batch_selector_view(Df2BatchSelectorView& out) const;
+#else
+    bool last_batch_selector_view(Df2BatchSelectorView&) const { return false; }
+#endif
+
 #if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
@@ -517,7 +674,7 @@ public:
 #else
     bool draft_launch_mega(void*, std::string&) { return false; }
     void draft_discard_inflight() {}
-    int32_t* device_meta() const { return nullptr; }
+    int32_t* device_meta() const;
     int32_t epoch_value() const { return 0; }
     bool uses_device_embed() const { return false; }
 #endif
@@ -552,6 +709,33 @@ public:
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
 #endif
 
+    /// Zero-copy UMA host view of the single-slot DFlash2 selector inputs populated by the latest
+    /// completed `draft()` / `draft_slot()` call (Metal UMA only; empty on other backends).
+    struct SoloDf2SelectorView {
+        const float* hsel = nullptr;      ///< [ndraft][rank] fp32 selector hidden states
+        const float* topval = nullptr;    ///< [ndraft][16] fp32 unary top-16 logits
+        const int32_t* toptok = nullptr;  ///< [ndraft][16] int32 unary top-16 token IDs
+        const void* pred_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        const void* succ_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        int64_t vocab_size = 0;
+        int rank = 0;
+        int ndraft = 0;
+        float out_mult = 1.0f;
+        float softcap = 0.0f;
+        bool cb_q4 = false;
+
+        bool valid() const noexcept {
+            return hsel != nullptr && topval != nullptr && toptok != nullptr &&
+                   pred_cb != nullptr && succ_cb != nullptr &&
+                   vocab_size > 0 && rank > 0 && (rank & 31) == 0 && ndraft >= 1;
+        }
+    };
+#if defined(STRATA_GPU_METAL)
+    SoloDf2SelectorView solo_selector_view() const noexcept;
+#else
+    SoloDf2SelectorView solo_selector_view() const noexcept { return {}; }
+#endif
+
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).
     void set_graphs_enabled(bool on);
 
@@ -562,11 +746,7 @@ public:
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
     bool codebook_q4() const;
-#if !defined(STRATA_GPU_METAL)
     bool head_screen() const;
-#else
-    bool head_screen() const { return false; }
-#endif
     int device() const;
     uint64_t vram_bytes() const;
     float* landing() const;   ///< fixed device buffer [kMaxRows][n_taps * N] for target layer taps
@@ -599,6 +779,7 @@ public:
     double ms_head = 0.0;
     double ms_batch_slots = 0.0;
     int64_t rounds = 0;
+    int64_t batch_calls = 0;
     int64_t batch_slot_rounds = 0;
     int64_t batch_slot_graph_captures = 0;
     int64_t batch_slot_graph_hits = 0;
@@ -622,8 +803,8 @@ struct DFlash2DrawContext {
     int32_t anchor = -1;
     int n_drafts = 0;
     int top_k = DFlash2Drafter::kTopK;
-    int32_t q_ids[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
-    float q_p[DFlash2Drafter::kMaxDrafts * DFlash2Drafter::kTopK] = {};
+    int32_t q_ids[DFlash2Drafter::kMaxBlockDrafts * DFlash2Drafter::kTopK] = {};
+    float q_p[DFlash2Drafter::kMaxBlockDrafts * DFlash2Drafter::kTopK] = {};
 
     void clear() noexcept {
         temperature = 0.0f;
@@ -681,12 +862,23 @@ inline int64_t sanitize_df2_ring_tags_at_pos(int64_t* tag_host, int64_t pos, int
 
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
-/// Opt-in Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE=1, default OFF).
+/// Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE; default ON on
+/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere).
 /// Fails closed with 0 B allocated on < 64 GiB unified memory Macs.
 bool metal_df2_ring_cache_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_DF2_RING_CACHE (-1 = env default, 0 = off, 1 = on).
 void set_metal_df2_ring_cache_for_test(int mode) noexcept;
+
+/// Direct Metal dispatcher for `df2_select_batch_{bf16,q4}` with optional per-request Leviathan
+/// `draw_meta` (`[n_reqs * 8]` int32) / `out_q_ids` (`[n_reqs * nd * 16]` int32) / `out_q_p` (`[n_reqs * nd * 16]` float).
+/// When `draw_meta == nullptr`, dispatches the exact 7-resource greedy path (`has_draw_meta = 0`).
+void dispatch_df2_select_batch_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_meta,
+    int32_t* out_buf, int n_reqs, int64_t vocab_size, int rank, int nd,
+    float out_mult, float softcap, void* stream,
+    const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
 
 /// Direct Metal dispatcher for `df2_select_mini_tree_batch_{bf16,q4}` (M in [4, 6], max_branch_nodes <= 2).
 void dispatch_df2_select_mini_tree_batch_test(
@@ -741,6 +933,30 @@ void dispatch_df2_select_tree_test(
 
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+/// True when opt-in CUDA cuBLAS BF16 TC DFlash2 context projection is enabled (STRATA_POLY_DF2_CTX_CUBLAS=1).
+bool df2_ctx_cublas_enabled() noexcept;
+/// Test override for STRATA_POLY_DF2_CTX_CUBLAS: -1 = read env/tier, 0 = force OFF, 1 = force ON.
+void set_df2_ctx_cublas_for_test(int mode) noexcept;
+/// True when CUDA B<=16 pipelined INT8 Tensor Core GEMM is enabled (active_cuda_tier_defaults().df2_b16_fast + test override).
+bool df2_b16_fast_enabled() noexcept;
+/// Test override for df2_b16_fast_enabled(): -1 = tier default, 0 = force OFF, 1 = force ON.
+void set_df2_b16_fast_for_test(int mode) noexcept;
+/// True when CUDA sm_80+ cp.async pipelined batched INT8 TC GEMM (32x64/64x64) + 512-row ctx batching is enabled
+/// (active_cuda_tier_defaults().df2_ctx_batch_tc + test override; default ON strictly on verified sm89-24g-linux-resident Muse).
+bool df2_ctx_batch_tc_enabled() noexcept;
+/// Test override for df2_ctx_batch_tc_enabled(): -1 = tier default, 0 = force OFF, 1 = force ON.
+void set_df2_ctx_batch_tc_for_test(int mode) noexcept;
+#else
+inline bool df2_ctx_cublas_enabled() noexcept { return false; }
+inline void set_df2_ctx_cublas_for_test(int) noexcept {}
+inline bool df2_b16_fast_enabled() noexcept { return false; }
+inline void set_df2_b16_fast_for_test(int) noexcept {}
+inline bool df2_ctx_batch_tc_enabled() noexcept { return false; }
+inline void set_df2_ctx_batch_tc_for_test(int) noexcept {}
+#endif
+
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 namespace cuda_df2_test {
 
 /// Direct CUDA unit-test dispatcher comparing `attn_part_tc_batch_kernel<KV_BF16>` + `attn_merge_batch_kernel`
@@ -765,6 +981,13 @@ bool dispatch_kv_ring_slots(bool kv_bf16, bool indirect, const float* kin, const
                             void* const* vring_host, int64_t* const* tag_host, const uint8_t* row_slot,
                             const int32_t* epochs, int n_items, int total_ctx, int ring_slots, int heads,
                             float eps, void* stream, std::string& err);
+
+/// Direct CUDA unit-test dispatcher comparing `df2_batch_tc_detail::launch_df2_gemm_batch_tc` (when
+/// `df2_ctx_batch_tc_enabled()` and preconditions hold) against legacy `gemm_batch_tc_kernel<Q4>`.
+/// Sets `kernel_tag_out` to the launched kernel tag ("gemm{4,8}_batch_tc_{32x64,64x64}" or "gemm{4,8}_batch_tc_legacy").
+bool dispatch_gemm_batch_tc(bool is_q4, int n_segs, const void* const* q_ptrs, const void* const* d_ptrs,
+                            float* const* y_ptrs, const int* n_outs, const int8_t* xq, const float* xd,
+                            int n_in, int ncols, void* stream, const char*& kernel_tag_out, std::string& err);
 
 }  // namespace cuda_df2_test
 #endif

@@ -135,10 +135,22 @@ if(MSVC)
 endif()
 
 add_library(strata_poly_vulkan_engine OBJECT
-  ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
-  ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
+  ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
+  ${_poly_src}/poly/prefetch_expert_async.cpp ${_poly_src}/poly/engine_dispatch_summary.cpp
+  ${_poly_src}/poly/engine_mirror_stage.cpp ${_poly_src}/poly/engine_stage_plan.cpp
+  ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
+  ${_poly_src}/poly/cuda_window_graph.cpp ${_poly_src}/poly/dense_vmm_elastic.cpp
+  ${_poly_src}/poly/spec/lend_lite.cpp ${_poly_src}/poly/engine_muse_ops.cpp
+  ${_poly_src}/poly/muse_glimmer.cpp ${_poly_src}/poly/muse_glimmer_state.cpp ${_poly_src}/poly/muse_glimmer_exec.cpp
+  ${_poly_src}/poly/expert_card.cpp
+  ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/qwen35_compact.cpp ${_poly_src}/poly/gemma4.cpp
   ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-  ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
+  ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp
+  ${_poly_src}/poly/qwen4_state_io.cpp ${_poly_src}/poly/qwen4_draft_head.cpp ${_poly_src}/poly/qwen4_cuda_solo_decode.cpp
+  ${_poly_src}/poly/qwen4_cuda_qsa_prefill.cpp ${_poly_src}/poly/qwen4_cuda_bmtp_ro.cpp
+  ${_poly_src}/poly/qwen4_batch_tree16.cpp ${_poly_src}/poly/qwen4_solo_tree16_presubmit.cpp
+  ${_poly_src}/poly/tree_leviathan.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp ${_poly_src}/poly/ple_dequant_simd.cpp
+  ${_poly_src}/poly/inkling2.cpp
   ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
   ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp
   ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
@@ -164,7 +176,8 @@ target_link_libraries(strata_poly_vulkan_engine PUBLIC strata_poly_vulkan_kernel
 if(NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
-add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/grammar.cpp)
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/main_cli_helpers.cpp
+               ${_poly_src}/poly/duplex_session.cpp ${_poly_src}/poly/grammar.cpp)
 target_include_directories(strata-poly BEFORE PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include/poly_compat ${STRATA_ROOT}/metal/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include ${_poly_src}/poly ${_poly_src})

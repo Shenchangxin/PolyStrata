@@ -6,6 +6,7 @@
 #include "dev.hpp"
 #include "xe.hpp"
 #include "q4_split_view.hpp"
+#include "poly_env.hpp"
 
 #include "strata/poly/kernels.hpp"
 
@@ -77,7 +78,7 @@ void gemv_rows(const W* w, const float* x, float* y, int n_in, int n_out, int ro
 int g_gemv_rowsp_force = -1;
 bool gemv_rowsp_on() {
     if (g_gemv_rowsp_force >= 0) return g_gemv_rowsp_force == 1;
-    static const bool on = [] { const char* v = std::getenv("STRATA_SYCL_GEMV_ROWSP"); return !(v && v[0] == '0'); }();
+    static const bool on = env::env_flag_default("STRATA_SYCL_GEMV_ROWSP", true);
     return on;
 }
 template <class W, int R, int P>
@@ -138,8 +139,7 @@ void gemv_rowsp(const W* w, const float* x, float* y, int n_in, int n_out, int r
 // a work-group of up to 1,024 items and two barriers on an output: Qwen4's router (2048 x 256, BF16) took 19.5 us a
 // launch on an Arc B390, against 9.2 us to read its weights.  STRATA_SYCL_GEMV_SG=0 runs gemv() (read at each call).
 bool gemv_sg_on() {
-    const char* v = std::getenv("STRATA_SYCL_GEMV_SG");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_SYCL_GEMV_SG", true);
 }
 constexpr int kSgOuts = 8;
 template <class W, int NW>
@@ -251,7 +251,7 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
     // a wide matrix faster (2048 x 8192 BF16: one token 459 -> 327 us, two 645 -> 433), but leaves few outputs to few
     // sub-groups (2048 x 1: 4.0 -> 19.5 us; 2048 x 128 BF16: 11.2 -> 13.7) and, a window's tokens 4 a work-group, loses
     // to gemv_rows() below 2048 outputs (2048 x 512 BF16, 2 tokens: 47.5 against 50.9 us).
-    static const bool pick = [] { const char* e = std::getenv("STRATA_SYCL_GEMV_PICK"); return !(e && e[0] == '0'); }();
+    static const bool pick = env::env_flag_default("STRATA_SYCL_GEMV_PICK", true);
     if (rows > 1) {
         // Below 2048 outputs, up to 8 tokens: gemv_rowsp() with 2 outputs a work-group (1 where a token's input is
         // shared by an odd number of outputs).  On an Arc B390 (poly_tests/gemv_rows_test.cpp): 2048 x 256, 4 tokens
@@ -519,25 +519,35 @@ void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int 
         const Cu c{it};
         const float* xr = x + size_t(c.bx()) * x_stride;
         float* yr = y + size_t(c.bx()) * dim;
-        float ss = 0.0f;
-        for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
-        ss = block_sum(ss, part, it, c.dx());
-        const float scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
+        // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
+        float scale = 1.0f;
+        if (eps >= 0.0f) {
+            float ss = 0.0f;
+            for (int i = c.tx(); i < dim; i += c.dx()) ss += xr[i] * xr[i];
+            ss = block_sum(ss, part, it, c.dx());
+            scale = 1.0f / sycl::sqrt(ss / float(dim) + eps);
+        }
         const int tok = c.bx() / heads;
         const float own = float((at ? *at : p0) + tok);
-        const int half = n_rot / 2;
+        const bool norm_pair = n_rot < 0;
+        const int rot = norm_pair ? -n_rot : n_rot;
+        const int half = rot / 2;
         for (int i = c.tx(); i < dim; i += c.dx()) {
-            if (i >= n_rot) {
+            if (i >= rot) {
                 yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
                 continue;
             }
-            const int j = i < half ? i : i - half;
+            const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
+            const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
+            const int i0 = norm_pair ? (2 * j) : j;
+            const int i1 = norm_pair ? (2 * j + 1) : (j + half);
             const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
             const float turn = p * sycl::pow(theta_scale, float(j));
             const float theta = freq ? turn / freq[j] : turn;
-            const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
-            const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
-            yr[i] = i < half ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta) : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
+            const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
+            const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
+            yr[i] = first ? x0 * sycl::cos(theta) - x1 * sycl::sin(theta)
+                          : x0 * sycl::sin(theta) + x1 * sycl::cos(theta);
         }
     });
 }
@@ -913,10 +923,7 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
 inline bool gdn_chunk_on(const sycl::device& d) {
     // STRATA_SYCL_GDN_CHUNK=0: the token-by-token recurrence (float sums) for prompt batches too.  The chunked scan's
     // products are tf32 on SG16 XMX (nsize == 16), so #775 also gates it off on Alchemist (DG2 / SG8 XMX).
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_SYCL_GDN_CHUNK");
-        return !(v && v[0] == '0');
-    }();
+    static const bool env_on = env::env_flag_default("STRATA_SYCL_GDN_CHUNK", true);
     return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 
@@ -1425,8 +1432,7 @@ void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, l
 }
 
 bool attend_dec_on() {   // read at each call: attend_test compares both paths in one process
-    const char* v = std::getenv("STRATA_SYCL_ATTN_DEC");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_SYCL_ATTN_DEC", true);
 }
 
 }  // namespace

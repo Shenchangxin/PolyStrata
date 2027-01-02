@@ -2,12 +2,18 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "attn_flash_dec128_q8.hpp"
+#include "muse_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "bell.cuh"
+#include "bell_fast_policy.hpp"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
+#include "poly_env.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "gdn_head_map.hpp"
@@ -22,6 +28,10 @@
 #include <cuda_bf16.h>
 #endif
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__)
+#include "attn_flash_dec128_q8.cuh"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "hip_prefill_gemm.cuh"
 #include "hip_split_attend.cuh"
@@ -1122,6 +1132,62 @@ __global__ void hc_read_kernel(const float* __restrict__ r, const float* __restr
     cur[i] = s;
 }
 
+__global__ void hc_read_f4_kernel(const float* __restrict__ r, const float* __restrict__ mix,
+                                  const float* __restrict__ scale, const float* __restrict__ base,
+                                  float* __restrict__ hcw, float* __restrict__ cur, int n_embd, float norm_eps,
+                                  float hc_eps, int iters) {
+    __shared__ float pre[HC];
+    r += size_t(blockIdx.y) * HC * n_embd;
+    mix += size_t(blockIdx.y) * (HC * (2 + HC) + 1);
+    hcw += size_t(blockIdx.y) * (HC + HC * HC);
+    cur += size_t(blockIdx.y) * n_embd;
+    if (threadIdx.x == 0) {
+        const float rs = 1.0f / sqrtf(mix[HC * (2 + HC)] / float(HC * n_embd) + norm_eps);
+        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+        if (blockIdx.x == 0) {
+            for (int h = 0; h < HC; ++h) hcw[h] = 2.0f * sigmoid(mix[HC + h] * rs * scale[1] + base[HC + h]);
+            float comb[HC * HC];
+            for (int src = 0; src < HC; ++src) {   // softmax over dst
+                float mx = -INFINITY;
+                for (int dst = 0; dst < HC; ++dst) {
+                    const int k = dst + HC * src;
+                    comb[k] = mix[2 * HC + k] * rs * scale[2] + base[2 * HC + k];
+                    mx = fmaxf(mx, comb[k]);
+                }
+                float sum = 0.0f;
+                for (int dst = 0; dst < HC; ++dst) {
+                    const int k = dst + HC * src;
+                    comb[k] = expf(comb[k] - mx);
+                    sum += comb[k];
+                }
+                const float inv = 1.0f / sum;
+                for (int dst = 0; dst < HC; ++dst) comb[dst + HC * src] = comb[dst + HC * src] * inv + hc_eps;
+            }
+            comb_norm_cols(comb, hc_eps);
+            for (int it = 1; it < iters; ++it) {
+                comb_norm_rows(comb, hc_eps);
+                comb_norm_cols(comb, hc_eps);
+            }
+            for (int k = 0; k < HC * HC; ++k) hcw[HC + k] = comb[k];
+        }
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(h) * n_embd)[v];
+        const float w = pre[h];
+        s.x += rv.x * w;
+        s.y += rv.y * w;
+        s.z += rv.z * w;
+        s.w += rv.w * w;
+    }
+    reinterpret_cast<float4*>(cur)[v] = s;
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ x, const float* __restrict__ hcw, float* r, int n_embd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) return;
@@ -1137,6 +1203,35 @@ __global__ void hc_post_kernel(const float* __restrict__ x, const float* __restr
         out[dst] = v;
     }
     for (int s = 0; s < HC; ++s) r[size_t(s) * n_embd + i] = out[s];
+}
+
+__global__ void hc_post_f4_kernel(const float* __restrict__ x, const float* __restrict__ hcw, float* r, int n_embd) {
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    x += size_t(blockIdx.y) * n_embd;
+    hcw += size_t(blockIdx.y) * (HC + HC * HC);
+    r += size_t(blockIdx.y) * HC * n_embd;
+    float4 in[HC], out[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) in[s] = reinterpret_cast<const float4*>(r + size_t(s) * n_embd)[v];
+    const float4 xi = reinterpret_cast<const float4*>(x)[v];
+#pragma unroll
+    for (int dst = 0; dst < HC; ++dst) {
+        const float wd = hcw[dst];
+        float4 o = make_float4(xi.x * wd, xi.y * wd, xi.z * wd, xi.w * wd);
+#pragma unroll
+        for (int src = 0; src < HC; ++src) {
+            const float wc = hcw[HC + dst + HC * src];
+            o.x += in[src].x * wc;
+            o.y += in[src].y * wc;
+            o.z += in[src].z * wc;
+            o.w += in[src].w * wc;
+        }
+        out[dst] = o;
+    }
+#pragma unroll
+    for (int s = 0; s < HC; ++s) reinterpret_cast<float4*>(r + size_t(s) * n_embd)[v] = out[s];
 }
 
 // DeepSeek V4's output read: hc weights from mix (hc_mix_kernel's, n_mix = HC), then their sum of the streams.
@@ -1158,6 +1253,33 @@ __global__ void hc_head_kernel(const float* __restrict__ r, const float* __restr
     y[size_t(blockIdx.y) * n_embd + i] = s;
 }
 
+__global__ void hc_head_f4_kernel(const float* __restrict__ r, const float* __restrict__ mix,
+                                  const float* __restrict__ scale, const float* __restrict__ base,
+                                  float* __restrict__ y, int n_embd, float norm_eps, float hc_eps) {
+    __shared__ float pre[HC];
+    r += size_t(blockIdx.y) * HC * n_embd;
+    mix += size_t(blockIdx.y) * (HC + 1);
+    if (threadIdx.x == 0) {
+        const float rs = 1.0f / sqrtf(mix[HC] / float(HC * n_embd) + norm_eps);
+        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(h) * n_embd)[v];
+        const float w = pre[h];
+        s.x += rv.x * w;
+        s.y += rv.y * w;
+        s.z += rv.z * w;
+        s.w += rv.w * w;
+    }
+    reinterpret_cast<float4*>(y + size_t(blockIdx.y) * n_embd)[v] = s;
+}
+
 __global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ y, int n_embd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) return;
@@ -1165,6 +1287,25 @@ __global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ 
     float acc = r[i];
     for (int s = 1; s < HC; ++s) acc += r[size_t(s) * n_embd + i];
     y[size_t(blockIdx.y) * n_embd + i] = acc * (1.0f / HC);
+}
+
+__global__ void hc_mean_f4_kernel(const float* __restrict__ r, float* __restrict__ y, int n_embd) {
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    r += size_t(blockIdx.y) * HC * n_embd;
+    float4 acc = reinterpret_cast<const float4*>(r)[v];
+#pragma unroll
+    for (int s = 1; s < HC; ++s) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(s) * n_embd)[v];
+        acc.x += rv.x;
+        acc.y += rv.y;
+        acc.z += rv.z;
+        acc.w += rv.w;
+    }
+    constexpr float kInvHc = 1.0f / HC;
+    reinterpret_cast<float4*>(y + size_t(blockIdx.y) * n_embd)[v] =
+        make_float4(acc.x * kInvHc, acc.y * kInvHc, acc.z * kInvHc, acc.w * kInvHc);
 }
 
 // d_conv is 4: three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.
@@ -1434,24 +1575,49 @@ __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict_
 }
 
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
-__global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restrict__ out,
-                                int n, int rows, int nb) {
-    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gb >= nb * rows) return;
-    const int row = gb / nb, blk = gb % nb;
-    const float* xr = x + (size_t) row * n + blk * 32;
-    float amax = 0.f, mval = 0.f;
+// Matches qwen4_hostkv.cu (hk_k8v4_quant_row / hk_k8v4_v_nibble) on non-finite and extreme values.
+__device__ __forceinline__ void q4_block_scale(const float* xr, float& d_out, float& id_out) {
+    float amax = 0.0f, mval = 0.0f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) {
         const float v = xr[j];
+        if (!isfinite(v)) continue;
         const float a = fabsf(v);
         if (a > amax || (a == amax && v > mval)) {
             amax = a;
             mval = v;
         }
     }
-    const float d = mval / -8.0f;
-    const float id = d != 0.f ? 1.0f / d : 0.0f;
+    float d = mval / -8.0f;
+    float id = 0.0f;
+    if (!isfinite(d)) {
+        d = 0.0f;
+    } else {
+        if (fabsf(d) > 65504.0f) d = d > 0.0f ? 65504.0f : -65504.0f;
+        if (d != 0.0f) {
+            const float inv = 1.0f / d;
+            if (isfinite(inv)) id = inv;
+            else d = 0.0f;
+        }
+    }
+    d_out = d;
+    id_out = id;
+}
+
+__device__ __forceinline__ uint8_t q4_quant_nibble(float val, float id) {
+    if (!isfinite(val)) return 8u;
+    const float s = fminf(fmaxf(val * id + 8.5f, 0.0f), 15.0f);
+    return (uint8_t) __float2int_rz(s);
+}
+
+__global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restrict__ out,
+                                int n, int rows, int nb) {
+    const int gb = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gb >= nb * rows) return;
+    const int row = gb / nb, blk = gb % nb;
+    const float* xr = x + (size_t) row * n + blk * 32;
+    float d, id;
+    q4_block_scale(xr, d, id);
     block_q4_0& b = out[(size_t) row * nb + blk];
     // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even and
     // device buffers are >= 256-byte aligned). Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits
@@ -1461,12 +1627,8 @@ __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restr
         d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const float x0 = xr[j] * id + 8.5f;
-        const float x1 = xr[j + 16] * id + 8.5f;
-        const int q0 = __float2int_rz(x0);
-        const int q1 = __float2int_rz(x1);
-        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        const uint8_t c0 = q4_quant_nibble(xr[j], id);
+        const uint8_t c1 = q4_quant_nibble(xr[j + 16], id);
         b.qs[j] = (uint8_t) (c0 | (c1 << 4));
     }
 }
@@ -1479,30 +1641,16 @@ __global__ void store_q4_at_kernel(const float* __restrict__ x, block_q4_0* __re
     const int trow = gb / nb, blk = gb % nb;
     const long long row = ring > 0 ? (*at + trow) % ring : *at + trow;
     const float* xr = x + (size_t) trow * n + blk * 32;
-    float amax = 0.f, mval = 0.f;
-#pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        const float v = xr[j];
-        const float a = fabsf(v);
-        if (a > amax || (a == amax && v > mval)) {
-            amax = a;
-            mval = v;
-        }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.f ? 1.0f / d : 0.0f;
+    float d, id;
+    q4_block_scale(xr, d, id);
     block_q4_0& b = out[(size_t) row * nb + blk];
     const uint16_t d_bits = __half_as_ushort(__float2half(d));
     *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
         d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const float x0 = xr[j] * id + 8.5f;
-        const float x1 = xr[j + 16] * id + 8.5f;
-        const int q0 = __float2int_rz(x0);
-        const int q1 = __float2int_rz(x1);
-        const uint8_t c0 = (uint8_t) (q0 < 0 ? 0 : (q0 > 15 ? 15 : q0));
-        const uint8_t c1 = (uint8_t) (q1 < 0 ? 0 : (q1 > 15 ? 15 : q1));
+        const uint8_t c0 = q4_quant_nibble(xr[j], id);
+        const uint8_t c1 = q4_quant_nibble(xr[j + 16], id);
         b.qs[j] = (uint8_t) (c0 | (c1 << 4));
     }
 }
@@ -1764,101 +1912,193 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 }
 
 // A token's n_top pools with the highest scores, the lower pool first among equals, as rows of its list in that
-// order, then the rows no pool has yet.  One block of IDX_SELECT a token.  The cut, the n_top-th highest key, comes
-// a byte at a time: each warp counts the next byte of the keys that agree with it so far.  Then a thread has a run
-// of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
+// order, then the rows no pool has yet.  One block of IDX_SELECT a token.  Uses a 3-pass 11+11+10-bit descending
+// radix histogram (8 KiB static SMEM vs 32 KiB per-warp 8-bit tables), 16-byte vectorized float4 global loads,
+// parallel O(1) prefix search via block_before, exact early-exit when the cut bucket fits `want` exactly, and an
+// O(n_pool) fast path when n_pool <= n_top.  Output is 0-ULP bit-identical to the prior 4-pass 8-bit kernel.
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
                       int n_top, int kpool, long long pos) {
-    // The chosen pools are packed as (ordered score key << 32) | ~pool index in this dynamic shared array, padded
-    // to a power of two with ~0 and bitonic-sorted descending by score (ties: lower pool index first).  That order
-    // is what the previous O(n_top^2) rank loop produced, in O(n_top log^2 n_top).
+    // The chosen pools are packed as (~ordered score key << 32) | pool index in this dynamic shared array, padded
+    // to a power of two with ~0 and bitonic-sorted ascending (= descending score, lower pool index first on tie).
     extern __shared__ uint64_t chosen[];
-    __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
+    __shared__ int hist[2048];
+    __shared__ int part[IDX_SELECT / WARP];
+    __shared__ int pick[3];
     const long long at = pos + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
     const float* s = score + size_t(blockIdx.x) * score_stride;
-    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
-    uint32_t cut = 0, mask = 0;
-    int want = n_top;   // the cut's place among the keys that agree with it on mask
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
-        __syncwarp();
-        for (int i = threadIdx.x; i < n_pool; i += blockDim.x) {
-            const uint32_t k = idx_key(s[i]);
-            if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
-        }
+    const int tid = (int) threadIdx.x;
+
+    if (n_top > 0) {
+        int npow = 1;
+        while (npow < n_top) npow <<= 1;
+        for (int i = tid; i < npow; i += IDX_SELECT) chosen[i] = ~uint64_t(0);
         __syncthreads();
-        if (threadIdx.x < 256) {
-            int t = 0;
-            for (int k = 0; k < IDX_SELECT / WARP; ++k) t += hist[k][threadIdx.x];
-            hist[0][threadIdx.x] = t;   // a thread reads and writes its own column only
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int d = 255, above = 0;
-            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
-            pick[0] = d;
-            pick[1] = above;
-        }
-        __syncthreads();
-        cut |= uint32_t(pick[0]) << shift;
-        mask |= 255u << shift;
-        want -= pick[1];
-        __syncthreads();
-    }
-    int npow = 1;
-    while (npow < n_top) npow <<= 1;
-    for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) chosen[i] = ~uint64_t(0);
-    __syncthreads();
-    // the pools above the cut, and of those on it the lowest, in pool order
-    const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
-    const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
-    int g = 0, e = 0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        g += k > cut;
-        e += k == cut;
-    }
-    int g_all, e_all;   // above and on the cut in all the threads
-    const int g0 = block_before(g, part, &g_all);   // in the threads before this one
-    int e0 = block_before(e, part, &e_all);
-    const int need = n_top - g_all;
-    const int out0 = g0 + min(e0, need);
-    int out = out0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        if (k > cut || (k == cut && e0++ < need))
-            chosen[out++] = ((uint64_t) (~k) << 32) | uint32_t(i);
-    }
-    __syncthreads();
-    // Bitonic sort ascending over (~key, pool): higher score first, the lower pool first on a tie; padding ~0 last.
-    for (int k = 2; k <= npow; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) {
-                const int ixj = i ^ j;
-                if (ixj > i) {
-                    uint64_t* a = &chosen[i];
-                    uint64_t* b = &chosen[ixj];
-                    const uint64_t va = *a, vb = *b;
-                    const bool up = ((i & k) == 0);
-                    if (up ? (va > vb) : (va < vb)) {
-                        *a = vb;
-                        *b = va;
+
+        if (n_pool <= n_top) {
+            for (int i = tid; i < n_pool; i += IDX_SELECT) {
+                const uint32_t k = idx_key(s[i]);
+                chosen[i] = ((uint64_t) (~k) << 32) | uint32_t(i);
+            }
+            __syncthreads();
+        } else {
+            uint32_t cut = 0, mask = 0;
+            int want = n_top;
+            constexpr int kShifts[3] = {21, 10, 0};
+            constexpr int kBins[3] = {2048, 2048, 1024};
+            constexpr uint32_t kBMask[3] = {2047u, 2047u, 1023u};
+
+            const uintptr_t s_addr = reinterpret_cast<uintptr_t>(s);
+            const int align_rem = (int) ((s_addr >> 2) & 3u);
+            const int head_end = (align_rem == 0) ? 0 : min(4 - align_rem, n_pool);
+            const int vec_n = (n_pool - head_end) >> 2;
+            const int tail_start = head_end + (vec_n << 2);
+            const float4* s4 = reinterpret_cast<const float4*>(s + head_end);
+
+            for (int pass = 0; pass < 3; ++pass) {
+                const int shift = kShifts[pass];
+                const int nbins = kBins[pass];
+                const uint32_t bmask = kBMask[pass];
+
+                hist[tid] = 0;
+                if (nbins > IDX_SELECT) hist[tid + IDX_SELECT] = 0;
+                __syncthreads();
+
+                if (pass == 0) {
+                    if (tid < head_end) {
+                        const uint32_t b = (idx_key(s[tid]) >> shift) & bmask;
+                        atomicAdd(&hist[b], 1);
+                    }
+                    for (int vi = tid; vi < vec_n; vi += IDX_SELECT) {
+                        const float4 v = s4[vi];
+                        const uint32_t b0 = (idx_key(v.x) >> shift) & bmask;
+                        const uint32_t b1 = (idx_key(v.y) >> shift) & bmask;
+                        const uint32_t b2 = (idx_key(v.z) >> shift) & bmask;
+                        const uint32_t b3 = (idx_key(v.w) >> shift) & bmask;
+                        if (b0 == b1 && b0 == b2 && b0 == b3) {
+                            atomicAdd(&hist[b0], 4);
+                        } else {
+                            atomicAdd(&hist[b0], 1);
+                            atomicAdd(&hist[b1], 1);
+                            atomicAdd(&hist[b2], 1);
+                            atomicAdd(&hist[b3], 1);
+                        }
+                    }
+                    if (tail_start + tid < n_pool) {
+                        const uint32_t b = (idx_key(s[tail_start + tid]) >> shift) & bmask;
+                        atomicAdd(&hist[b], 1);
+                    }
+                } else {
+                    if (tid < head_end) {
+                        const uint32_t k = idx_key(s[tid]);
+                        if ((k & mask) == cut) atomicAdd(&hist[(k >> shift) & bmask], 1);
+                    }
+                    for (int vi = tid; vi < vec_n; vi += IDX_SELECT) {
+                        const float4 v = s4[vi];
+                        const uint32_t k0 = idx_key(v.x);
+                        const uint32_t k1 = idx_key(v.y);
+                        const uint32_t k2 = idx_key(v.z);
+                        const uint32_t k3 = idx_key(v.w);
+                        if ((k0 & mask) == cut) atomicAdd(&hist[(k0 >> shift) & bmask], 1);
+                        if ((k1 & mask) == cut) atomicAdd(&hist[(k1 >> shift) & bmask], 1);
+                        if ((k2 & mask) == cut) atomicAdd(&hist[(k2 >> shift) & bmask], 1);
+                        if ((k3 & mask) == cut) atomicAdd(&hist[(k3 >> shift) & bmask], 1);
+                    }
+                    if (tail_start + tid < n_pool) {
+                        const uint32_t k = idx_key(s[tail_start + tid]);
+                        if ((k & mask) == cut) atomicAdd(&hist[(k >> shift) & bmask], 1);
                     }
                 }
+                __syncthreads();
+
+                int total_all = 0;
+                if (nbins == 2048) {
+                    const int b0 = 2047 - (tid << 1);
+                    const int b1 = b0 - 1;
+                    const int c0 = hist[b0];
+                    const int c1 = hist[b1];
+                    const int before = block_before(c0 + c1, part, &total_all);
+                    if (before < want && before + c0 >= want) {
+                        pick[0] = b0;
+                        pick[1] = before;
+                        pick[2] = c0;
+                    } else if (before + c0 < want && before + c0 + c1 >= want) {
+                        pick[0] = b1;
+                        pick[1] = before + c0;
+                        pick[2] = c1;
+                    }
+                } else {
+                    const int b0 = 1023 - tid;
+                    const int c0 = hist[b0];
+                    const int before = block_before(c0, part, &total_all);
+                    if (before < want && before + c0 >= want) {
+                        pick[0] = b0;
+                        pick[1] = before;
+                        pick[2] = c0;
+                    }
+                }
+                __syncthreads();
+
+                cut |= uint32_t(pick[0]) << shift;
+                mask |= bmask << shift;
+                want -= pick[1];
+                const int bucket_cnt = pick[2];
+                __syncthreads();
+                if (bucket_cnt == want) break;
+            }
+
+            // the pools above the cut (under mask), and of those on it the lowest, in pool order
+            const int per = (n_pool + IDX_SELECT - 1) / IDX_SELECT;
+            const int lo = tid * per, hi = min(lo + per, n_pool);
+            int g = 0, e = 0;
+            for (int i = lo; i < hi; ++i) {
+                const uint32_t km = idx_key(s[i]) & mask;
+                g += km > cut;
+                e += km == cut;
+            }
+            int g_all = 0, e_all = 0;
+            const int g0 = block_before(g, part, &g_all);
+            int e0 = block_before(e, part, &e_all);
+            const int need = n_top - g_all;
+            int out = g0 + min(e0, need);
+            for (int i = lo; i < hi; ++i) {
+                const uint32_t k = idx_key(s[i]);
+                const uint32_t km = k & mask;
+                if (km > cut || (km == cut && e0++ < need))
+                    chosen[out++] = ((uint64_t) (~k) << 32) | uint32_t(i);
             }
             __syncthreads();
         }
+
+        // Bitonic sort ascending over (~key, pool): higher score first, the lower pool first on a tie; padding ~0 last.
+        for (int k = 2; k <= npow; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < npow; i += IDX_SELECT) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        uint64_t* a = &chosen[i];
+                        uint64_t* b = &chosen[ixj];
+                        const uint64_t va = *a, vb = *b;
+                        const bool up = ((i & k) == 0);
+                        if (up ? (va > vb) : (va < vb)) {
+                            *a = vb;
+                            *b = va;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        int32_t* dst = sel + size_t(blockIdx.x) * sel_stride;
+        for (int c = tid; c < n_top; c += IDX_SELECT) {
+            const int pool = (int) (uint32_t) chosen[c];
+            int32_t* row = dst + size_t(c) * kpool;
+            for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
+        }
     }
-    int32_t* dst = sel + size_t(blockIdx.x) * sel_stride;
-    for (int c = (int) threadIdx.x; c < n_top; c += (int) blockDim.x) {
-        const int pool = (int) (uint32_t) chosen[c];
-        int32_t* row = dst + size_t(c) * kpool;
-        for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
-    }
-    if (threadIdx.x != 0) return;
-    int32_t* tail = dst + size_t(n_top) * kpool;
+    if (tid != 0) return;
+    int32_t* tail = sel + size_t(blockIdx.x) * sel_stride + size_t(n_top) * kpool;
     for (long long p = (long long) n_pool * kpool; p <= at; ++p) *tail++ = int32_t(p);
 }
 
@@ -2566,25 +2806,34 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
     __shared__ float part[8];
     const float* xr = x + size_t(blockIdx.x) * x_stride;
     float* yr = y + size_t(blockIdx.x) * dim;
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
-    ss = block_sum(ss, part);
-    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    // eps < 0 skips per-head RMSNorm; n_rot < 0 rotates adjacent pairs (2j, 2j+1) (LLAMA_ROPE_TYPE_NORM).
+    float scale = 1.0f;
+    if (eps >= 0.0f) {
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += xr[i] * xr[i];
+        ss = block_sum(ss, part);
+        scale = 1.0f / sqrtf(ss / float(dim) + eps);
+    }
     const int tok = blockIdx.x / heads;
     // at_stride: a row of its own sequence, its turn at[tok * at_stride] (head_norm_rope_rows())
     const float own = at_stride ? float(at[size_t(tok) * at_stride]) : float((at ? *at : pos) + tok);
-    const int half = n_rot / 2;
+    const bool norm_pair = n_rot < 0;
+    const int rot = norm_pair ? -n_rot : n_rot;
+    const int half = rot / 2;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        if (i >= n_rot) {
+        if (i >= rot) {
             yr[i] = w ? xr[i] * scale * w[i] : xr[i] * scale;
             continue;
         }
-        const int j = i < half ? i : i - half;
+        const int j = norm_pair ? (i >> 1) : (i < half ? i : i - half);
+        const bool first = norm_pair ? ((i & 1) == 0) : (i < half);
+        const int i0 = norm_pair ? (2 * j) : j;
+        const int i1 = norm_pair ? (2 * j + 1) : (j + half);
         const float p = axes ? float(axes[size_t(tok) * 3 + (j % sections) % 3]) : own;
         const float turn = p * powf(theta_scale, float(j));
         const float theta = freq ? turn / freq[j] : turn;
-        const float x0 = w ? xr[j] * scale * w[j] : xr[j] * scale;
-        const float x1 = w ? xr[j + half] * scale * w[j + half] : xr[j + half] * scale;
+        const float x0 = w ? xr[i0] * scale * w[i0] : xr[i0] * scale;
+        const float x1 = w ? xr[i1] * scale * w[i1] : xr[i1] * scale;
         if constexpr (YARN) {
             // ggml's rope_yarn: the interpolated angle, mixed with the extrapolated one by the ramp over the pairs
             // (rope_yarn_ramp: pair j's place between corr_low and corr_high), and the magnitude on cos and sin
@@ -2596,10 +2845,10 @@ __global__ void head_norm_rope_kernel(const float* __restrict__ x, int x_stride,
                 angle = interp * (1.0f - ramp) + theta * ramp;
             }
             const float c = cosf(angle) * yarn.mscale, s = sinf(angle) * yarn.mscale;
-            yr[i] = i < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+            yr[i] = first ? x0 * c - x1 * s : x0 * s + x1 * c;
         } else {
             (void) yarn;
-            yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
+            yr[i] = first ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
         }
     }
 }
@@ -4869,7 +5118,7 @@ void* blas_create(void* stream) {
     // 4 s with the card idle (an RX 9070 XT, ROCm 10.2), inside the first prompt.  A prompt's two other kinds of
     // product, halves into floats and floats (gemm_f32), are made here once on the zeroed scratch, so the load happens
     // while the model loads.  Nothing reads their results.  STRATA_POLY_WARMUP=0 leaves them out.
-    if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0')) {
+    if (strata::poly::env::env_flag_default("STRATA_POLY_WARMUP", true, strata::poly::env::BoolParse::NonZeroFirst)) {
         float* c = (float*) (a + 2 * n * n);
         cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &zero, c,
                      CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -4877,13 +5126,26 @@ void* blas_create(void* stream) {
         const float* f = (const float*) a;
         cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, m, m, &one, f, m, f + m * m, m, &zero, c, m);
     }
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    // Warm up cuBLAS BF16 Tensor Core kernels during load strictly on verified sm120-96g-linux autotune tiers
+    // (active_cuda_tier_defaults().default_prompt_batch >= 4096 is 0 on all other tiers and when STRATA_CUDA_AUTOTUNE=0,
+    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp),
+    // or when opt-in STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1 is enabled.
+    if (strata::poly::env::env_flag_default("STRATA_POLY_WARMUP", true, strata::poly::env::BoolParse::NonZeroFirst) &&
+        (STRATA_CUDA_TIER_INT("default_prompt_batch", 0) >= 4096 || prefill_q8_fuse_enabled())) {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) {
+            cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16BF, n, a + n * n, CUDA_R_16BF, n,
+                         &zero, (float*) (a + 2 * n * n), CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+    }
 #endif
     cudaStreamSynchronize(cs(stream));
-#if defined(STRATA_USE_HIP)
-    // hipBLAS on Windows can leave a stale error behind a product that worked (prefill/gemm.cu): nothing reads these
-    // products, so whatever they leave must not reach the next launch's check
+    // Warmup probes are best-effort; clear any sticky error so nothing leaks to the next launch's check.
     (void) cudaGetLastError();
-#endif
     cudaFree(p);
     return h;
 }
@@ -4907,13 +5169,13 @@ bool cuda_bf16_wide_gemv_enabled() noexcept {
     const int ov = g_bf16_wide_gemv_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_BF16_WIDE_GEMV");
+        if (!v) return -1;
         return v[0] != '0' ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().cuda_bf16_wide_gemv;
+    return STRATA_CUDA_TIER_BOOL("cuda_bf16_wide_gemv");
 #else
     return false;
 #endif
@@ -4926,10 +5188,10 @@ void cuda_bf16_wide_gemv_override(int mode) noexcept {
 bool cuda_fuse_sh_gate_wide_enabled() noexcept {
     const int ov = g_fuse_sh_gate_wide_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* v = std::getenv("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
-    if (v != nullptr && *v != '\0') return v[0] != '0';
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
+    if (v != nullptr) return v[0] != '0';
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().cuda_fuse_sh_gate_wide;
+    return STRATA_CUDA_TIER_BOOL("cuda_fuse_sh_gate_wide");
 #else
     return false;
 #endif
@@ -5138,27 +5400,49 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     layer_norm_kernel<<<rows, 128, 0, cs(stream)>>>(x, w, b, y, n, eps);
 }
 
+static inline bool hc_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 void hc_pre(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
             float* cur, int n_embd, int rows, float norm_eps, float hc_eps, int sinkhorn_iters, void* stream) {
     const int n_mix = HC * (2 + HC);
     hc_mix(r, fn, mix, HC * n_embd, n_mix, rows, cs(stream));
-    hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, hcw, cur, n_embd,
-                                                                         norm_eps, hc_eps, sinkhorn_iters);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(cur)) {
+        hc_read_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, hcw, cur, n_embd, norm_eps, hc_eps, sinkhorn_iters);
+    } else {
+        hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, hcw, cur, n_embd, norm_eps, hc_eps, sinkhorn_iters);
+    }
 }
 
 void hc_post(const float* x, const float* hcw, float* r, int n_embd, int rows, void* stream) {
-    hc_post_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    if ((n_embd & 3) == 0 && hc_aligned16(x) && hc_aligned16(r)) {
+        hc_post_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    } else {
+        hc_post_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    }
 }
 
 void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream) {
-    hc_mean_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(y)) {
+        hc_mean_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    } else {
+        hc_mean_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    }
 }
 
 void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
              int n_embd, int rows, float norm_eps, float hc_eps, void* stream) {
     hc_mix(r, fn, mix, HC * n_embd, HC, rows, cs(stream));
-    hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, y, n_embd, norm_eps,
-                                                                         hc_eps);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(y)) {
+        hc_head_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, y, n_embd, norm_eps, hc_eps);
+    } else {
+        hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, y, n_embd, norm_eps, hc_eps);
+    }
 }
 
 void kda_conv(const float* proj, float* state, const float* wq, const float* wk, const float* wv, float* out,
@@ -5551,6 +5835,45 @@ void count_picks(const int32_t* ids, int rr, int n_expert, int32_t* uses, void* 
     if (rr > 0) count_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, n_expert, uses);
 }
 
+__global__ void record_window_picks_kernel(const int32_t* __restrict__ ids, int rr, int32_t* __restrict__ dst) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < rr) dst[k] = ids[k];
+}
+
+void record_window_picks(const int32_t* ids, int rr, int32_t* win_layer_ids, void* stream) {
+    if (rr > 0 && ids && win_layer_ids)
+        record_window_picks_kernel<<<(rr + 255) / 256, 256, 0, cs(stream)>>>(ids, rr, win_layer_ids);
+}
+
+__global__ void count_window_picks_accepted_kernel(int32_t* __restrict__ d_win_ids, int n_layers, int max_rows,
+                                                   int n_used, int n_expert, WinKeepRows keep,
+                                                   int32_t* __restrict__ d_use) {
+    const int total = n_layers * max_rows * n_used;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t id = d_win_ids[idx];
+    d_win_ids[idx] = -1;
+    if (id < 0 || id >= n_expert) return;
+    const int per_layer = max_rows * n_used;
+    const int il = idx / per_layer;
+    const int row = (idx - il * per_layer) / n_used;
+    const int kn = keep.n <= 0 ? 0 : (keep.n < kWinKeepMaxRows ? keep.n : kWinKeepMaxRows);
+    for (int i = 0; i < kn; ++i) {
+        if (static_cast<int>(keep.idx[i]) == row) {
+            atomicAdd(&d_use[static_cast<size_t>(il) * static_cast<size_t>(n_expert) + static_cast<size_t>(id)], 1);
+            return;
+        }
+    }
+}
+
+void count_window_picks_accepted(int32_t* d_win_ids, int n_layers, int max_rows, int n_used, int n_expert,
+                                 WinKeepRows keep, int32_t* d_use, void* stream) {
+    if (!d_win_ids || !d_use || n_layers <= 0 || max_rows <= 0 || n_used <= 0 || n_expert <= 0) return;
+    const int total = n_layers * max_rows * n_used;
+    count_window_picks_accepted_kernel<<<(total + 255) / 256, 256, 0, cs(stream)>>>(
+        d_win_ids, n_layers, max_rows, n_used, n_expert, keep, d_use);
+}
+
 void far_plan(const void* const* slots, const void* const* far, const int32_t* ids, int rr, int n_expert,
               uint8_t* stage, size_t stride, void** tab, FarFetch* fetch, int* count, void* stream) {
     far_plan_kernel<<<1, 256, 0, cs(stream)>>>(slots, far, ids, rr, n_expert, stage, stride, tab, fetch, count);
@@ -5669,6 +5992,13 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
 void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
                int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows,
                bool tail_renorm, const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_fast(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, bell, seq, stream, rows,
+                       tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
                                                seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5681,6 +6011,12 @@ __global__ void bell_ack_kernel(ExpertBell* bell, uint32_t seq) {
 }
 
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_add_fast(bell, seq, hy, acc, n, stream);
+        return;
+    }
+#endif
     bell_add_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy, acc, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_add: ") + cudaGetErrorString(e));
@@ -5825,6 +6161,13 @@ void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
                      ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
                      const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_defer_fast(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x, hx0, hx1, n, bell, seq,
+                             stream, rows, tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
                                                       hx0, hx1, n, rows, bell, seq, tail_renorm, escale, false);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5835,6 +6178,13 @@ void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w
                           int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
                           ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
                           const float* escale) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_ring_defer_rows_fast(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x, hx0, hx1, n, bell,
+                                  seq, stream, rows, tail_renorm, escale);
+        return;
+    }
+#endif
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
                                                       hx0, hx1, n, rows, bell, seq, tail_renorm, escale, true);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -5843,6 +6193,12 @@ void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w
 
 void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,
                     const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_bell_fast_enabled()) {
+        bell_add_defer_fast(bell, seq, hy_imm, imm_acc, hy_def0, hy_def1, def_acc, n, stream);
+        return;
+    }
+#endif
     bell_add_defer_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy_imm, imm_acc, hy_def0, hy_def1, def_acc, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_add_defer: ") + cudaGetErrorString(e));
@@ -5997,6 +6353,11 @@ void add_bias(const float* b, float* acc, int n, int rows, void* stream) {
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                     float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq,
                     const int32_t* axes, int sections, const long long* at) {
+    if (fast_head_norm_rope_enabled()) {
+        launch_head_norm_rope_fast(x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, rows, eps,
+                                   axes, sections, at, 0, stream);
+        return;
+    }
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, (long long) pos, eps, axes, sections, at, 0, RopeYarn{});
 }
@@ -6010,6 +6371,11 @@ void head_norm_rope_yarn(const float* x, int x_stride, const float* w, float* y,
 
 void head_norm_rope_rows(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot,
                          float theta_scale, int rows, float eps, void* stream, int sections, const long long* turns) {
+    if (fast_head_norm_rope_enabled()) {
+        launch_head_norm_rope_fast(x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, rows, eps,
+                                   nullptr, sections, turns, 2, stream);
+        return;
+    }
     head_norm_rope_kernel<false><<<rows * heads, dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
         x, x_stride, w, y, dim, heads, n_rot, theta_scale, nullptr, 0LL, eps, nullptr, sections, turns, 2, RopeYarn{});
 }
@@ -6025,6 +6391,12 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
     const long long last = !whole ? -1 : at ? -2 : pos + rows - 1;   // -2: the launch's last token (attn_last())
     const int per = n_head / kv_heads;
     const bool kq = kq8.codes != nullptr, vq = vq8.codes != nullptr;
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (try_attend_g16_muse(q, kcache, vcache, pos, rows, score, out, dim, n_head, kv_heads, scale, stream, window,
+                            ring, whole, at, room, score_floats, kq8, vq8, sinks, ml_out)) {
+        return;
+    }
+#endif
     // attn_split_kernel, a launch as many tokens as score has room for every block's sums of at the longest the call
     // can attend
     const int most = grid(size_t(at ? room : pos + rows), SPLIT_KEYS);
@@ -6033,7 +6405,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
 #if defined(STRATA_USE_HIP)
     // STRATA_HIP_SPLIT_ATTEND=1 (opt-in): up to 4 tokens over a long q8_0 cache, heads of 256 values in groups of 8, in one flash-decoding pass that
     // reads each key and value once for all the tokens (hip_split_attend.cuh).  `part_floats` of `score` hold its partial sums.
-    if (!ml_out && kq && vq && part_floats > 0 && hip_split_attend::requested(std::getenv("STRATA_HIP_SPLIT_ATTEND"))) {
+    if (!ml_out && kq && vq && part_floats > 0 && hip_split_attend::requested(strata::poly::env::env_str("STRATA_HIP_SPLIT_ATTEND"))) {
         const int all = int(at ? room : pos + rows);
         if (all >= 4096 && hip_split_attend::fits(dim, n_head, kv_heads, all, std::min(rows, hip_split_attend::kMaxRows), window, ring, whole,
                                                   sinks != nullptr, part_floats)) {
@@ -6042,7 +6414,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                 const int keys = int(at ? room : pos + first + c);
                 hip_split_attend::run(q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, score, out, n_head, kv_heads, (long long) pos, first, c,
                                       scale, (keys + hip_split_attend::kKeys - 1) / hip_split_attend::kKeys, at, (hipStream_t) cs(stream),
-                                      hip_split_attend::mode(std::getenv("STRATA_HIP_SPLIT_ATTEND")));
+                                      hip_split_attend::mode(strata::poly::env::env_str("STRATA_HIP_SPLIT_ATTEND")));
             }
             return;
         }
@@ -6067,6 +6439,12 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                                   first, c, blocks, at, sinks, ml_out);
             }
         }
+        return;
+    }
+    if (dim == 128 && kq && vq &&
+        attn_flash_dec128_q8::try_launch(q, score, score_floats, out, rows, dim, n_head, kv_heads, pos, scale,
+                                         window, ring, whole, at, room, sinks, ml_out, kq8.codes, kq8.scales,
+                                         kq8.rs, kq8.ss, vq8.codes, vq8.scales, vq8.rs, vq8.ss, stream)) {
         return;
     }
     for (int first = 0; first < rows; first += chunk) {
@@ -6117,7 +6495,7 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
         // The scores are dead after softmax. Reuse them for the partial sums,
         // leaving the transposed weights behind them intact. Off by default.
 #if defined(STRATA_USE_HIP)
-        if (wt && hip_value_split::requested(std::getenv("STRATA_HIP_VALUE_SPLIT")) &&
+        if (wt && hip_value_split::requested(strata::poly::env::env_str("STRATA_HIP_VALUE_SPLIT")) &&
             hip_value_split::fits(dim, n_head, kv_heads, keys, c, window, ring, whole, size_t(wt - score))) {
             hip_value_split::run(wt, vcache, vq8.codes, vq8.scales, score, out, keys, n_head, kv_heads, first, c,
                                  (long long) pos, at, (hipStream_t) stream);
@@ -6180,6 +6558,11 @@ int attend_value_tiles(int c, int chunk, int dim, int n_head, int kv_heads) {
 bool attend_seqs_plan(AttnSeqs& a, float* score, size_t score_floats, int chunk, int dim, int n_head, int kv_heads) {
     const int per = n_head / kv_heads;
     if (a.n < 1 || a.n > AttnSeqs::kMax) return false;
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 &&
+        attend_seqs_g16_plan(a, score, score_floats, chunk, dim, n_head, kv_heads, 0, 0))
+        return true;
+#endif
     // attend() reads an fp16 cache of these shapes through its split kernels where `score` holds a call's
     // blocks (its fit): so do the sequences here, each its blocks in score[k]
     if (a.f16 && ((dim == 64 && per == 4) || (dim == 128 && per == 8))) {
@@ -6217,6 +6600,12 @@ bool attend_seqs_plan(AttnSeqs& a, float* score, size_t score_floats, int chunk,
 
 void attend_seqs(const AttnSeqs& a, int dim, int n_head, int kv_heads, float scale, void* stream) {
     const int per = n_head / kv_heads, dims = grid(dim, VALUE_DIMS);
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 && flash_dec_g16_enabled() && kernels_ptx() >= 80 && a.wt[0] == nullptr) {
+        attend_seqs_g16(a, dim, n_head, kv_heads, scale, 0, 0, stream);
+        return;
+    }
+#endif
     if (a.f16 && ((dim == 64 && per == 4) || (dim == 128 && per == 8))) {
         int most = 0;
         for (int k = 0; k < a.n; ++k) most = std::max(most, (int) grid(size_t(a.keys[k]), SPLIT_KEYS));
@@ -6676,7 +7065,7 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
             // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = strata::poly::env::env_str("STRATA_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
             // STRATA_KV_MMA cannot force it there, since the kernel would not load
@@ -6688,7 +7077,7 @@ void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = strata::poly::env::env_str("STRATA_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -6758,7 +7147,7 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
             // register-blocked one also uses fewer registers.  STRATA_KV_MMA=1 forces it everywhere, =0 turns it
             // off; unset means pick by size.  A card whose int8 mma is missing should answer probe_mma_layout()
             // instead, once that is wired in.
-            static const char* mma_env = std::getenv("STRATA_KV_MMA");
+            static const char* mma_env = strata::poly::env::env_str("STRATA_KV_MMA");
             const int mma_choice = mma_env ? std::atoi(mma_env) : -1;
             // a card without the int8 mma steps (HIP, or a PTX version below 8.0) takes the dp4a tiers instead:
             // STRATA_KV_MMA cannot force it there, since the kernel would not load
@@ -6770,7 +7159,7 @@ void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h,
                 kernel<<<grid(warps, SCORE_WARPS), threads, 0, cs(stream)>>>(
                     q8, k, score, keys, n_head, kv_heads, (long long) pos, first, c, scale, window, ring, last, at);
             };
-            static const char* reg_env = std::getenv("STRATA_KV_REG");
+            static const char* reg_env = strata::poly::env::env_str("STRATA_KV_REG");
             const bool use_reg = !reg_env || std::atoi(reg_env) != 0;
             if (use_mma) mgo(attn_score_mma_int8_kernel<256 / WARP>);
             else if (use_reg && dim == 256 && per % 8 == 0) reg(attn_score_reg_int8_kernel<8, 256 / WARP>);
@@ -6952,6 +7341,13 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    if (dim == 128 && per == 16 && !whole && !ml_out && !bias &&
+        try_attend_batch_flash128_muse(q, kcache, vcache, pos, rows, out, dim, n_head, kv_heads, scale, stream,
+                                       window, ring, kq8, vq8, sinks)) {
+        return;
+    }
+#endif
     if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
         kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
@@ -6982,7 +7378,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     // workspace holds a block of FP32 rows, and scratch for the grouped queries; the scores and the weights then
     // take half of what is left each.
     // =2: our own kernels (hip_prefill_gemm.cuh) read the q8 cache as it lies, with no FP32 copy of it and no workspace.
-    const char* fp32_env = std::getenv("STRATA_HIP_PREFILL_FP32");
+    const char* fp32_env = strata::poly::env::env_str("STRATA_HIP_PREFILL_FP32");
     const int level = fp32_env && !fp32_env[1] && (fp32_env[0] == '1' || fp32_env[0] == '2') ? fp32_env[0] - '0' : 0;
     const size_t qres = std::max<size_t>(kAttendResults / sizeof(float), size_t(16) * n_head * dim);
     const int work_rows_f = width > 0 ? (int) std::min<size_t>(work_halves / 2 / (size_t) width, (size_t) INT_MAX) : 0;
@@ -6995,14 +7391,19 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const bool own = level == 2 && kq && vq && !strided && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
                      cells_f / n_head >= 64 * chunk_max;
     const bool f32 = own || (level >= 1 && kq && vq && !strided && work_rows_f >= 256 && score_floats >= 4 * qres);
-    const size_t cells = f32 ? cells_f : score_floats / 3 * 2;
+    // Keep `weight = (half*)(score + cells)` 16-byte aligned whenever `score` is 16-byte aligned so
+    // cuBLAS/hipBLAS FP16 Tensor Core GEMM picks the same aligned kernel independent of `score_floats`.
+    const size_t cells_half = score_floats >= 6 ? ((score_floats / 3 * 2) & ~size_t(3)) : (score_floats / 3 * 2);
+    const size_t cells = f32 ? cells_f : cells_half;
     float* weight32 = score + cells;
     float* qg32 = score + 2 * cells;   // the grouped queries as floats, in the scratch past the scores and weights
 #else
     const bool own = false;
     const bool f32 = false;
     const int work_rows_f = 0;
-    const size_t cells = score_floats / 3 * 2;
+    // Keep `weight = (half*)(score + cells)` 16-byte aligned whenever `score` is 16-byte aligned so
+    // cuBLAS/hipBLAS FP16 Tensor Core GEMM picks the same aligned kernel independent of `score_floats`.
+    const size_t cells = score_floats >= 6 ? ((score_floats / 3 * 2) & ~size_t(3)) : (score_floats / 3 * 2);
 #endif
     if (bias && (own || f32)) throw std::invalid_argument("attend_batch: a bias is not taken on the FP32 products");
     half* weight = (half*) (score + cells);
@@ -7237,7 +7638,8 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
 #if defined(__HIP_PLATFORM_AMD__)
     // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
-    static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
+    static const bool pairs =
+        strata::poly::env::env_flag_default("STRATA_GDN_PAIR", true, strata::poly::env::BoolParse::NonZeroFirst);
 #else
     constexpr bool pairs = false;
 #endif
@@ -7414,6 +7816,16 @@ bool& poly_pdl_scope() {
     static thread_local bool on = false;
     return on;
 }
+
+namespace qwen4_preload_detail {
+void preload_kernels_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemv_set_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(bf16_to_f32_kernel));
+#endif
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 

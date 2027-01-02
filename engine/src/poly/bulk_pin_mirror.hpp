@@ -1,6 +1,9 @@
 #pragma once
 
+#include "cuda_agg_defer_save.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_moe_agg.hpp"
+#include "poly_env.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -57,6 +60,8 @@ struct BulkPinSlab {
     size_t bytes = 0;
     bool registered = false;
     bool win_valloc = false;
+    void* dev_base = nullptr;
+    bool mapped = false;
 };
 
 struct BulkPinMirror {
@@ -65,7 +70,11 @@ struct BulkPinMirror {
     int n_expert = 0;
     std::vector<const uint8_t*> gu_of;
     std::vector<const uint8_t*> d_of;
+    std::vector<const void*> dev_gu_of;
+    std::vector<const void*> dev_d_of;
+    bool any_mapped = false;
     size_t total_bytes = 0;
+    size_t lent_bytes = 0;
 
     bool empty() const noexcept { return slabs.empty() || gu_of.empty(); }
 
@@ -77,6 +86,16 @@ struct BulkPinMirror {
     const uint8_t* d(int il, int e) const noexcept {
         if (d_of.empty() || il < 0 || il >= n_layer || e < 0 || e >= n_expert) return nullptr;
         return d_of[(size_t) il * (size_t) n_expert + (size_t) e];
+    }
+
+    const void* dev_gu(int il, int e) const noexcept {
+        if (dev_gu_of.empty() || il < 0 || il >= n_layer || e < 0 || e >= n_expert) return nullptr;
+        return dev_gu_of[(size_t) il * (size_t) n_expert + (size_t) e];
+    }
+
+    const void* dev_d(int il, int e) const noexcept {
+        if (dev_d_of.empty() || il < 0 || il >= n_layer || e < 0 || e >= n_expert) return nullptr;
+        return dev_d_of[(size_t) il * (size_t) n_expert + (size_t) e];
     }
 
     bool has(int il, int e) const noexcept { return gu(il, e) != nullptr && d(il, e) != nullptr; }
@@ -95,9 +114,13 @@ struct BulkPinMirror {
         slabs.clear();
         gu_of.clear();
         d_of.clear();
+        dev_gu_of.clear();
+        dev_d_of.clear();
+        any_mapped = false;
         n_layer = 0;
         n_expert = 0;
         total_bytes = 0;
+        lent_bytes = 0;
     }
 };
 
@@ -336,10 +359,12 @@ inline bool bulk_pin_layer_registered(const BulkPinLayerPlan& lp, size_t registe
 
 inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t registered_slabs,
                                         size_t& kept_cold_out, size_t& kept_lent_out,
-                                        size_t* used_slabs_out = nullptr) noexcept {
+                                        size_t* used_slabs_out = nullptr,
+                                        size_t* kept_lent_bytes_out = nullptr) noexcept {
     kept_cold_out = 0;
     kept_lent_out = 0;
     if (used_slabs_out) *used_slabs_out = 0;
+    if (kept_lent_bytes_out) *kept_lent_bytes_out = 0;
     const size_t n_slabs = std::min<size_t>(registered_slabs, plan.slabs.size());
     if (n_slabs == 0) return 0;
 
@@ -348,8 +373,14 @@ inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t register
     for (const BulkPinLayerPlan& lp : plan.layers) {
         if (lp.experts.empty() || !bulk_pin_layer_registered(lp, n_slabs)) continue;
         const size_t nc = std::min<size_t>(lp.n_cold, lp.experts.size());
+        const size_t nl = lp.experts.size() - nc;
         kept_cold_out += nc;
-        kept_lent_out += lp.experts.size() - nc;
+        kept_lent_out += nl;
+        if (kept_lent_bytes_out && nl > 0) {
+            const size_t per_exp = detail::bulk_pin_sat_add(lp.gu_step, lp.d_bytes);
+            *kept_lent_bytes_out =
+                detail::bulk_pin_sat_add(*kept_lent_bytes_out, detail::bulk_pin_sat_mul(nl, per_exp));
+        }
         const size_t max_slab = (size_t) std::max(lp.gu_slab, lp.d_slab);
         if (max_slab + 1 > used_slabs) used_slabs = max_slab + 1;
         ++kept_layers;
@@ -362,6 +393,85 @@ inline size_t plan_bulk_pin_keep_prefix(const BulkPinPlan& plan, size_t register
         kept_bytes = detail::bulk_pin_sat_add(kept_bytes, plan.slabs[s].bytes);
     }
     return kept_bytes;
+}
+
+inline void sort_bulk_pin_cold_experts_by_hotness(
+    std::vector<int>& cold_experts,
+    int il, int n_expert,
+    const std::vector<float>& recent,
+    const std::vector<int64_t>& prior,
+    const std::vector<int64_t>& use) noexcept {
+    if (cold_experts.size() <= 1) return;
+    const bool valid_layer =
+        (il >= 0 && n_expert > 0 &&
+         static_cast<size_t>(il) <= std::numeric_limits<size_t>::max() / static_cast<size_t>(n_expert));
+    const size_t base = valid_layer ? static_cast<size_t>(il) * static_cast<size_t>(n_expert) : 0;
+    auto idx_of = [&](int e, size_t& out) noexcept -> bool {
+        if (!valid_layer || e < 0 || e >= n_expert) return false;
+        const size_t ue = static_cast<size_t>(e);
+        if (base > std::numeric_limits<size_t>::max() - ue) return false;
+        out = base + ue;
+        return true;
+    };
+    auto recent_of = [&](int e) noexcept -> float {
+        size_t idx = 0;
+        if (!idx_of(e, idx) || idx >= recent.size()) return 0.0f;
+        const float r = recent[idx];
+        return std::isnan(r) ? 0.0f : r;
+    };
+    auto total_of = [&](int e) noexcept -> int64_t {
+        size_t idx = 0;
+        if (!idx_of(e, idx)) return 0;
+        const int64_t p = idx < prior.size() ? prior[idx] : 0;
+        const int64_t u = idx < use.size() ? use[idx] : 0;
+        if (u > 0 && p > std::numeric_limits<int64_t>::max() - u) return std::numeric_limits<int64_t>::max();
+        if (u < 0 && p < std::numeric_limits<int64_t>::min() - u) return std::numeric_limits<int64_t>::min();
+        return p + u;
+    };
+    std::sort(cold_experts.begin(), cold_experts.end(), [&](int a, int b) noexcept {
+        const float ra = recent_of(a);
+        const float rb = recent_of(b);
+        if (ra != rb) return ra > rb;
+        const int64_t ta = total_of(a);
+        const int64_t tb = total_of(b);
+        if (ta != tb) return ta > tb;
+        return a < b;
+    });
+}
+
+struct SwapRankThresholds {
+    float swap_min = 2.0f;
+    float once_min = 1.0f;
+};
+
+inline SwapRankThresholds resolve_swap_rank_thresholds(float base_swap_min, float keep,
+                                                       bool direct_bulk_swap_active) noexcept {
+    if (!direct_bulk_swap_active || !(keep > 0.0f) || keep >= 1.0f) {
+        return {base_swap_min, 1.0f};
+    }
+    // Post-add decay multiplies `recent_` by `keep = exp2(-written / swap_half())`.
+    // Scaling thresholds by `keep * (1 - 1e-5f)` restores exact decay-before-add semantics across
+    // all decode paths (including AsyncRank & finish_fold_use): 2-use hits (`2*keep`) enter Phase 1,
+    // cross-step 2-hits (`>=1.5*keep`) enter Phase 2, and 1-use noise (`1*keep < 1.5*keep`) never
+    // evicts warm prior_ residents.
+    constexpr float kEps = 1.0f - 1e-5f;
+    return {base_swap_min * keep * kEps, 1.5f * keep * kEps};
+}
+
+inline int resolve_direct_bulk_swap_budget(int base_swaps, size_t avg_slot_bytes,
+                                           bool direct_bulk_swap) noexcept {
+    if (!direct_bulk_swap || base_swaps <= 0 || avg_slot_bytes == 0) return base_swaps;
+    constexpr size_t kTargetBytes = size_t(36) << 20;
+    const size_t by_bytes = kTargetBytes / avg_slot_bytes;
+    const int hi = std::max(base_swaps, 28);
+    const int capped = by_bytes > static_cast<size_t>(hi) ? hi : static_cast<int>(by_bytes);
+    return std::clamp(capped, base_swaps, hi);
+}
+
+inline int resolve_direct_bulk_unpinned_cap(int base_swaps, int eff_swaps) noexcept {
+    if (eff_swaps <= 0) return 0;
+    if (base_swaps > 0 && eff_swaps > base_swaps) return std::min(base_swaps, 8);
+    return eff_swaps;
 }
 
 inline void sort_experts_by_bulk_pin_ptr(int32_t* first, int32_t* last,
@@ -406,11 +516,26 @@ inline void coalesce_bulk_pin_runs(const int32_t* experts, int m, size_t stride,
     }
 }
 
+inline bool is_win_tiered_oversize_bulk_pin(bool win_tiered_cold_cache, bool ple_direct,
+                                            uint64_t outside_bytes, uint64_t total_ram_bytes) noexcept {
+    // Keep win_tiered_cold_cache (strictly sm120-8g-wddm-32g) active under --ple-direct so
+    // oversize (>10 GiB) checkpoints retain cache-less DirectIO bulk_pin_mirror fill and skip
+    // the background cold mapper_.
+    (void) ple_direct;
+    return win_tiered_cold_cache && outside_bytes > (uint64_t(10) << 30) &&
+           total_ram_bytes >= (uint64_t(28) << 30);
+}
+
+inline bool should_skip_bulk_pin_cold_mapper(bool bulk_pin_direct_active, bool lock_experts) noexcept {
+    return bulk_pin_direct_active && !lock_experts;
+}
+
 inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                             bool ple_direct, bool is_windows,
                                             uint64_t override_mib = 0,
                                             uint64_t host_min_free_bytes = 0,
-                                            uint64_t outside_bytes = 0) noexcept {
+                                            uint64_t outside_bytes = 0,
+                                            bool win_tiered_cold_cache = false) noexcept {
     constexpr uint64_t kMaxSizeT = (uint64_t) std::numeric_limits<size_t>::max();
     if (override_mib > 0) {
         const uint64_t max_mib = kMaxSizeT >> 20;
@@ -418,13 +543,23 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
     }
     if (is_windows) {
         if (total_ram_bytes == 0) return 0;
-        constexpr uint64_t kWinHardCap = uint64_t(8704) << 20;   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
-        const uint64_t pct27 = (total_ram_bytes / 100) * 27 + ((total_ram_bytes % 100) * 27) / 100;
-        uint64_t cap = std::min<uint64_t>(kWinHardCap, pct27);
+        const bool tiered_oversize =
+            is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache, ple_direct, outside_bytes, total_ram_bytes);
+        const uint64_t win_hard_cap =
+            tiered_oversize
+                ? (uint64_t(10240) << 20)   // 10.0 GiB: oversize (>10 GiB) cache-less DirectIO bulk_pin cap on 32 GiB Win11
+                : (uint64_t(8704) << 20);   // 8.5 GiB: keep >= 1.5 GiB headroom below 10 GiB WDDM cliff
+        const uint64_t pct_num = tiered_oversize ? 34u : 27u;
+        const uint64_t pct_cap =
+            (total_ram_bytes / 100) * pct_num + ((total_ram_bytes % 100) * pct_num) / 100;
+        uint64_t cap = std::min<uint64_t>(win_hard_cap, pct_cap);
         const uint64_t base_reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
         constexpr uint64_t kWinConvVisionReserve = uint64_t(3584) << 20;   // 3.5 GiB: conv/prefix + Vision/transient
+        constexpr uint64_t kWinPleDirectConvVisionReserve = uint64_t(1536) << 20;  // 1.5 GiB: PLE shard unmapped (0 B Standby/WS)
+        const uint64_t conv_vision_reserve =
+            (win_tiered_cold_cache && ple_direct) ? kWinPleDirectConvVisionReserve : kWinConvVisionReserve;
         const uint64_t floor_reserve =
-            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, kWinConvVisionReserve) : 0;
+            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, conv_vision_reserve) : 0;
         const uint64_t reserve = std::max<uint64_t>(base_reserve, floor_reserve);
         const bool apply_total_fallback = (host_min_free_bytes > 0) || (total_ram_bytes > (uint64_t(8) << 30));
         if (avail_ram_bytes > 0) {
@@ -464,16 +599,13 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 inline bool bulk_pin_mirror_explicit_env_on() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
+    return env::env_flag_default("STRATA_POLY_BULK_PIN_MIRROR", false, env::BoolParse::ExactOne);
 }
 
 inline bool bulk_pin_mirror_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_MIRROR");
-    if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_BULK_PIN_MIRROR")) return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const char* m = std::getenv("STRATA_POLY_MIRROR");
-    if (m != nullptr && m[0] != '\0') return false;
+    if (env::env_nonempty_str("STRATA_POLY_MIRROR") != nullptr) return false;
     return cuda_detail::active_cuda_tier_defaults().bulk_pin_mirror;
 #else
     return false;
@@ -481,7 +613,7 @@ inline bool bulk_pin_mirror_enabled() noexcept {
 }
 
 inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
-    const char* v = std::getenv("STRATA_POLY_BULK_PIN_CAP_MIB");
+    const char* v = env::env_str("STRATA_POLY_BULK_PIN_CAP_MIB");
     if (!v || v[0] < '0' || v[0] > '9') return 0;
     errno = 0;
     char* end = nullptr;
@@ -492,15 +624,74 @@ inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
 
 inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                         bool ple_direct, uint64_t host_min_free_bytes = 0,
-                                        uint64_t outside_bytes = 0) noexcept {
+                                        uint64_t outside_bytes = 0,
+                                        bool allow_tiered_cold = true) noexcept {
 #ifdef _WIN32
     constexpr bool kIsWin = true;
 #else
     constexpr bool kIsWin = false;
 #endif
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool win_tiered_cold_cache =
+        allow_tiered_cold && cuda_detail::cuda_autotune_enabled() &&
+        cuda_detail::active_cuda_tier_defaults().win_tiered_cold_cache;
+#else
+    (void) allow_tiered_cold;
+    const bool win_tiered_cold_cache = false;
+#endif
     return bulk_pin_mirror_cap_bytes_for(total_ram_bytes, avail_ram_bytes, ple_direct, kIsWin,
-                                         bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes);
+                                         bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes,
+                                         win_tiered_cold_cache);
 }
 #endif
+
+inline size_t bulk_pin_cuda_agg_loan_bytes(bool cuda_moe_agg_on, bool all_cached, bool split,
+                                           int win_outer_cap, int max_rows, int n_embd,
+                                           int tail_floats, int n_used, int n_expert,
+                                           int rr_cap, size_t xq_bytes, size_t part_floats,
+                                           bool defer_save, size_t ids_tail = 128,
+                                           bool need_xn_buf = false,
+                                           size_t wup_cache_bytes = 0u) noexcept {
+    if (!cuda_moe_agg_on || all_cached || split) return 0;
+    if (max_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return 0;
+    const bool win_outer = (win_outer_cap > 0);
+    const int eff_win_rows =
+        win_outer ? std::max(win_outer_cap, max_rows) : std::max(kCudaAggMaxWindow, max_rows);
+    const int64_t packs64 =
+        (static_cast<int64_t>(eff_win_rows) + static_cast<int64_t>(max_rows) - 1) / static_cast<int64_t>(max_rows);
+    const int max_win_packs =
+        win_outer ? static_cast<int>(std::clamp<int64_t>(packs64, 2, std::numeric_limits<int>::max()))
+                  : kCudaAggMaxPacksPerWin;
+    const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
+        eff_win_rows, n_embd, tail_floats, n_used, n_expert, rr_cap, ids_tail, xq_bytes,
+        /*single_window=*/false, max_win_packs, part_floats, win_outer, need_xn_buf,
+        /*use_bf16_r=*/false, wup_cache_bytes);
+    if (lay.total_bytes == 0) return 0;
+    return defer_save ? detail::bulk_pin_sat_add(lay.total_bytes, kCudaAggSaveSnapTotalBytes) : lay.total_bytes;
+}
+
+/// Estimates KV-growth eviction margin (up to min(max_context, 65536) tokens, capped at 640 MiB) to include
+/// in bulk_pin_mirror lent-expert coverage on high-RAM (>=48 GiB) partial-cache tiers with cuda_agg_loan.
+inline size_t bulk_pin_kv_growth_margin_bytes(bool bulk_pin_cuda_agg_loan, bool cuda_moe_agg_on,
+                                              bool all_cached, bool split, int max_context,
+                                              size_t kv_step_b, uint64_t total_ram_bytes,
+                                              int64_t kv_grow_tokens = 4096) noexcept {
+    if (!bulk_pin_cuda_agg_loan || !cuda_moe_agg_on || all_cached || split) return 0;
+    if (total_ram_bytes < (uint64_t(48) << 30) || max_context <= 0 || kv_step_b == 0 || kv_grow_tokens <= 0) return 0;
+    const int64_t target_tok = std::min<int64_t>(static_cast<int64_t>(max_context), int64_t(65536));
+    const int64_t steps = (target_tok + kv_grow_tokens - 1) / kv_grow_tokens;
+    constexpr size_t kCap = size_t(640) << 20;
+    const size_t raw = detail::bulk_pin_sat_mul(static_cast<size_t>(steps), kv_step_b);
+    return std::min<size_t>(raw, kCap);
+}
+
+inline bool direct_bulk_swap_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::active_cuda_tier_defaults().direct_bulk_swap && bulk_pin_mirror_enabled();
+#else
+    return false;
+#endif
+}
 
 }   // namespace strata::poly

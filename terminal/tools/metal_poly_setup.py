@@ -10,11 +10,11 @@ from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
 QWEN4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "inkling"}) | QWEN4_FAMILIES
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "minicpmo", "inkling", "muse"}) | QWEN4_FAMILIES
 Q4_FAMILIES = frozenset({"inkling"})
-NVFP4_FAMILIES = QWEN4_FAMILIES
+NVFP4_FAMILIES = QWEN4_FAMILIES | frozenset({"muse"})
 BASINKV_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "clover"}) | QWEN4_FAMILIES
-GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel"}) | QWEN4_FAMILIES
+GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "minicpmo"}) | QWEN4_FAMILIES
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
     "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
@@ -43,7 +43,7 @@ def add_arguments(parser):
     parser.add_argument("--metal-memory", choices=("legacy", "balanced"), default=None,
                         help="strata-poly memory policy (default balanced); omitted keeps a saved setting")
     parser.add_argument("--poly-kv", choices=("fp16", "q8_0", "q4_0", "nvfp4", "fp4"), default=None,
-                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4 models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2; nvfp4/fp4 for Qwen4)")
+                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4/Muse-Glimmer models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2; nvfp4/fp4 for Qwen4 and Muse-Glimmer)")
     parser.add_argument("--attn-requant", choices=("off", "q5_k", "q6_k", "q5_0", "q4_0", "iq4_nl"), default=None,
                         help="Inkling 2: requantize attention matrices at load (off disables)")
     parser.add_argument("--prompt-cache", type=int, default=None,
@@ -72,11 +72,11 @@ def validate(a, poly_families):
         )
     kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
-        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or inkling")
+        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv, minicpmo (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift), inkling or muse")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
     if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:
-        raise ValueError("--poly-kv nvfp4 requires qwen4 (qwen4, qwen4-gsq or qwen4-gsq-swift)")
+        raise ValueError("--poly-kv nvfp4 requires qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or muse")
     if getattr(a, "attn_requant", None) is not None and a.family != "inkling":
         raise ValueError("--attn-requant requires inkling")
     prompt_cache = getattr(a, "prompt_cache", None)
@@ -150,8 +150,8 @@ def kv_header_error(headers, kv) -> str | None:
         if kv == "q4_0":
             return "--kv q4_0 requires a verified Inkling 2 GGUF header (key_length=128, value_length=128, relative_length=16)"
         if kv == "nvfp4":
-            return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (head_dim multiple of 16 up to 256, GQA group size in [1, 16])"
-        return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header"
+            return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) or Muse-Glimmer (muse-glimmer) GGUF header (multiple of 16 for Qwen4 / multiple of 32 for Muse-Glimmer, up to 256, GQA group size in [1, 16])"
+        return "--kv q8_0 requires a verified Qwen35MoE, Qwen4, Inkling 2 or Muse-Glimmer GGUF header"
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
     def pos_int(key):
@@ -164,7 +164,18 @@ def kv_header_error(headers, kv) -> str | None:
             return None
         if arch in ("inkling2_loop", "inkling2") and key_len is not None and key_len % 32 == 0 and val_len == key_len:
             return None
-        return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header (key_length == value_length, multiple of 32)"
+        if arch in ("muse-glimmer", "muse_glimmer"):
+            n_head = pos_int("attention.head_count")
+            n_kv = pos_int("attention.head_count_kv") or n_head
+            embd = pos_int("embedding_length")
+            eff_key = key_len if key_len is not None else (
+                embd // n_head if (embd is not None and n_head is not None and embd % n_head == 0) else None
+            )
+            eff_val = val_len if val_len is not None else eff_key
+            if (eff_key is not None and eff_key <= 256 and eff_key % 32 == 0 and eff_val == eff_key
+                    and n_head is not None and n_kv is not None and n_head % n_kv == 0):
+                return None
+        return "--kv q8_0 requires a verified Qwen35MoE, Qwen4, Inkling 2 or Muse-Glimmer GGUF header (key_length == value_length, multiple of 32)"
     if kv == "nvfp4":
         n_kv = pos_int("attention.head_count_kv")
         n_head = pos_int("attention.head_count")
@@ -172,7 +183,18 @@ def kv_header_error(headers, kv) -> str | None:
                 val_len == key_len and n_kv is not None and n_head is not None and
                 n_head % n_kv == 0 and 1 <= (n_head // n_kv) <= 16):
             return None
-        return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (key_length == value_length, multiple of 16 up to 256, GQA group size in [1, 16])"
+        if arch in ("muse-glimmer", "muse_glimmer"):
+            eff_kv = n_kv or n_head
+            embd = pos_int("embedding_length")
+            eff_key = key_len if key_len is not None else (
+                embd // n_head if (embd is not None and n_head is not None and embd % n_head == 0) else None
+            )
+            eff_val = val_len if val_len is not None else eff_key
+            if (eff_key is not None and eff_key <= 256 and eff_key % 32 == 0 and eff_val == eff_key
+                    and eff_kv is not None and n_head is not None and
+                    n_head % eff_kv == 0 and 1 <= (n_head // eff_kv) <= 16):
+                return None
+        return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) or Muse-Glimmer (muse-glimmer) GGUF header (key_length == value_length, multiple of 16 for Qwen4 / multiple of 32 for Muse-Glimmer, up to 256, GQA group size in [1, 16])"
     rel_len = pos_int("attention.relative_length")
     if arch in ("inkling2_loop", "inkling2") and key_len == 128 and val_len == 128 and rel_len == 16:
         return None
@@ -237,7 +259,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
     result["architecture"] = arch
-    if arch not in ("qwen35moe", "qwen4exp", "inkling2_loop", "inkling2"):
+    if arch not in ("qwen35moe", "qwen4exp", "inkling2_loop", "inkling2", "muse-glimmer", "muse_glimmer"):
         return result
     if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1 or (
             batch is not None and (not isinstance(batch, int) or isinstance(batch, bool) or batch < 0)):
@@ -349,6 +371,72 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
                       draft_enabled=False,
                       reason=None)
         return result
+    if arch in ("muse-glimmer", "muse_glimmer"):
+        if not isinstance(prompt_batch, int) or isinstance(prompt_batch, bool) or prompt_batch <= 0:
+            result["reason"] = "prompt batch size is not a valid positive integer"
+            return result
+        def num(key):
+            v = meta.get(arch + "." + key)
+            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+        block_count = num("block_count")
+        n_head = num("attention.head_count")
+        n_kv_raw = num("attention.head_count_kv")
+        n_kv = n_kv_raw if n_kv_raw else n_head
+        embd = num("embedding_length")
+        key_len = num("attention.key_length")
+        dim = key_len if key_len else (embd // n_head if (embd and n_head and embd % n_head == 0) else None)
+        val_len = num("attention.value_length")
+        vdim = val_len if val_len else dim
+        window = num("attention.sliding_window")
+        if (not block_count or not n_head or not n_kv or n_head % n_kv != 0 or
+                not dim or dim > 256 or vdim != dim or not window):
+            result["reason"] = "Muse-Glimmer KV geometry incomplete"
+            return result
+        pattern = meta.get(arch + ".attention.sliding_window_pattern")
+        if pattern is None:
+            n_swa = sum(1 for il in range(block_count) if ((il + 1) % 4) != 0)
+        elif isinstance(pattern, list) and len(pattern) == block_count and all(isinstance(x, (bool, int)) for x in pattern):
+            n_swa = sum(1 for x in pattern if bool(x))
+        elif isinstance(pattern, int) and not isinstance(pattern, bool) and pattern > 0:
+            n_swa = sum(1 for il in range(block_count) if ((il + 1) % pattern) != 0)
+        else:
+            result["reason"] = "Muse-Glimmer KV geometry incomplete"
+            return result
+        n_full = block_count - n_swa
+        kv_fmt = normalize_poly_kv(kv)
+        if kv_fmt == "auto":
+            kv_fmt = "q8_0" if (dim % 32 == 0) else "fp16"
+        nvfp4_ok = dim % 32 == 0 and 1 <= (n_head // n_kv) <= 16
+        if (kv_fmt not in ("fp16", "q8_0", "nvfp4") or
+                (kv_fmt == "q8_0" and dim % 32 != 0) or
+                (kv_fmt == "nvfp4" and not nvfp4_ok)):
+            result["reason"] = "Muse-Glimmer layer or KV geometry incomplete"
+            return result
+        fp16_row = 2 * n_kv * (dim * 2)
+        q8_row = 2 * n_kv * (dim + (dim // 32) * 2)
+        nvfp4_row = 2 * n_kv * (dim // 2 + dim // 16)
+        if kv_fmt == "fp16":
+            swa_row = full_row = fp16_row
+        elif kv_fmt == "q8_0":
+            swa_row = full_row = q8_row
+        else:
+            # MuseGlimmer::alloc_caches() keeps SWA rings in Q8_0 and Global layers in NVFP4.
+            swa_row = q8_row
+            full_row = nvfp4_row
+        swa_rows = min(context, window + prompt_batch)
+        full_initial = min(context, 4096) if memory == "balanced" else context
+        full_max = context
+        init_bytes = (n_swa * swa_row * swa_rows + n_full * full_row * full_initial) * slots
+        max_bytes = (n_swa * swa_row * swa_rows + n_full * full_row * full_max) * slots
+        result.update(kv_initial_bytes=init_bytes,
+                      kv_max_bytes=max_bytes,
+                      kv_format=kv_fmt,
+                      attention_layers=block_count,
+                      sequence_count=slots,
+                      draft_enabled=False,
+                      recurrent_bytes=0,
+                      reason=None)
+        return result
     names = {t.name for header in headers for t in header.tensors}
     def number(key, default=None):
         n = meta.get(arch + "." + key, default)
@@ -423,95 +511,17 @@ def default_min_free_mib(ram_gb: float) -> int | None:
     return max(512, min(2560, total_mib // 16))
 
 
-def recommend_linger_tier(ram_gb: float) -> dict:
-    """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
+def recommend_linger_tier(
+    ram_gb: float,
+    *,
+    chip: str = "",
+    gpu_cores: int = 0,
+    model_info: dict | None = None,
+) -> dict:
+    """Delegate Apple Silicon Linger tier recommendation to ``serve.linger_profile`` (single source of truth)."""
+    from serve.linger_profile import recommend_linger_tier as _recommend_linger_tier
 
-    All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot native NVFP4 KV (--kv nvfp4, conv cache 512 MiB, fp16 snapshots)
-    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot native NVFP4 KV (--kv nvfp4, conv cache 1024 MiB, fp16 snapshots)
-    - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
-    - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
-    """
-    ram = float(ram_gb or 0.0)
-    if ram >= 96.0:
-        return {
-            "tier": ">=96GB",
-            "mode": "linger-flagship-batch8",
-            "context": 131072,
-            "parallel": 8,
-            "max_active_decode": 8,
-            "decode_quantum": 16,
-            "kv": "q8_0",
-            "kv_whole": True,
-            "basinkv_pool_mib": None,
-            "lossless": True,
-            "snap_dtype": None,
-            "shared_prefix_mib": 8192,
-            "conversation_cache_mib": 8192,
-            "min_free_mib": 2560,
-            "swap_adaptive": False,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    if ram >= 48.0:
-        return {
-            "tier": "48-95GB",
-            "mode": "linger-lossless-batch4",
-            "context": 65536,
-            "parallel": 4,
-            "max_active_decode": 4,
-            "decode_quantum": 8,
-            "kv": "q8_0",
-            "kv_whole": True,
-            "basinkv_pool_mib": None,
-            "lossless": True,
-            "snap_dtype": None,
-            "shared_prefix_mib": 2048,
-            "conversation_cache_mib": 2048,
-            "min_free_mib": 2560,
-            "swap_adaptive": False,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    if ram > 18.0:
-        return {
-            "tier": "24-36GB",
-            "mode": "linger-batch2",
-            "context": 32768,
-            "parallel": 2,
-            "max_active_decode": 2,
-            "decode_quantum": 8,
-            "kv": "nvfp4",
-            "kv_whole": False,
-            "basinkv_pool_mib": None,
-            "lossless": False,
-            "snap_dtype": "fp16",
-            "shared_prefix_mib": 512,
-            "conversation_cache_mib": 1024,
-            "min_free_mib": default_min_free_mib(ram) or 2560,
-            "swap_adaptive": ram <= 24.0,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    return {
-        "tier": "<=18GB",
-        "mode": "linger-compact-batch2",
-        "context": 24576,
-        "parallel": 2,
-        "max_active_decode": 2,
-        "decode_quantum": 8,
-        "kv": "nvfp4",
-        "kv_whole": False,
-        "basinkv_pool_mib": None,
-        "lossless": False,
-        "snap_dtype": "fp16",
-        "shared_prefix_mib": 512,
-        "conversation_cache_mib": 512,
-        "min_free_mib": default_min_free_mib(ram) or 2560,
-        "swap_adaptive": True,
-        "effort_position": "start",
-        "reasoning_budget_tokens": 0,
-    }
+    return _recommend_linger_tier(ram_gb, chip=chip, gpu_cores=gpu_cores, model_info=model_info)
 
 
 def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192, parallel=1,
@@ -620,7 +630,8 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     use_basinkv = (family in BASINKV_FAMILIES) and want_sparse_kv and not use_nvfp4
     if use_nvfp4:
         args += ["--kv", "nvfp4"]
-        reasons.append(f"native NVFP4 KV cache (576 B/cell, -47% vs Q8_0) for Qwen4 {regime} long/batch workload")
+        label = "Qwen4" if family in QWEN4_FAMILIES else "Muse-Glimmer"
+        reasons.append(f"native NVFP4 KV cache (-47% global KV vs Q8_0) for {label} {regime} long/batch workload")
     elif use_basinkv and ram_gb > 0.0:
         if ram_gb <= 18.0:
             pool_mib = 384 if parallel <= 2 else 480
@@ -648,7 +659,8 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--batch-mtp", "auto"]
         reasons.append("adaptive batched speculative decoding (--batch-mtp auto)")
 
-    if regime == "partial_cache":
+    is_dense = family == "muse" or ("arena_gb" in spec and float(spec.get("arena_gb") or 0.0) <= 0.0)
+    if regime == "partial_cache" and not is_dense:
         args += ["--defer-rank", "0"]
         reasons.append("async cold-expert deferral overlaps CPU experts with Metal GPU execution")
 

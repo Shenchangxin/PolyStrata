@@ -4,12 +4,16 @@
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
 #include "qwen4_kernels.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
+#include "qwen4_qsa_score_v3_ldm.hpp"
+#include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -41,8 +45,8 @@ int select_v2_mode() {
     const int ov = g_qsa_select_v2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
     static const int env_mode = []() {
-        const char* s = std::getenv("STRATA_QSA_SELECT_V2");
-        if (!s || !s[0]) return 1;
+        const char* s = strata::poly::env::env_nonempty_str("STRATA_QSA_SELECT_V2");
+        if (!s) return 1;
         if (s[0] == '0') return 0;
         const int v = std::atoi(s);
         return v > 0 ? v : 1;
@@ -119,11 +123,16 @@ __device__ __forceinline__ float heads_score(float a0, float a1, float a2, float
     return ((r + g1) + g2) + g3;
 }
 
-template <int NQ>
+template <int NQ, bool TWO_SEG = false>
 __global__ void __launch_bounds__(SCORE_WARPS * 32)
-block_scores_rg_kernel(const float* idx_q, const float* idx_pool, float* score,
-                       int score_stride, int max_blocks, int idx_block,
+block_scores_rg_kernel(const float* idx_q, const float* idx_pool,
+                       const float* pfx_idx_pool, int pfx_blocks,
+                       float* score, int score_stride, int max_blocks, int idx_block,
                        long long pos, const long long* at, int rows) {
+    if constexpr (!TWO_SEG) {
+        (void) pfx_idx_pool;
+        (void) pfx_blocks;
+    }
     pdl_trigger();
     pdl_wait();
     const int q0 = (int) blockIdx.y * NQ;
@@ -156,12 +165,22 @@ block_scores_rg_kernel(const float* idx_q, const float* idx_pool, float* score,
     const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
     const float NEG = sel_neg_inf();
 
-    float4 kp = (b < lim) ? __ldg(reinterpret_cast<const float4*>(idx_pool + (size_t) b * IDX_DIM + lane * 4))
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
+    auto load_pool4 = [&](int64_t idx_b) -> float4 {
+        if constexpr (TWO_SEG) {
+            const float* rp = (idx_b < (int64_t) pfx_blocks)
+                                  ? (pfx_idx_pool + (size_t) idx_b * IDX_DIM)
+                                  : (idx_pool + (size_t) (idx_b - pfx_blocks) * IDX_DIM);
+            return __ldg(reinterpret_cast<const float4*>(rp + lane * 4));
+        } else {
+            return __ldg(reinterpret_cast<const float4*>(idx_pool + (size_t) idx_b * IDX_DIM + lane * 4));
+        }
+    };
+
+    float4 kp = (b < lim) ? load_pool4(b) : make_float4(0.f, 0.f, 0.f, 0.f);
     for (; b < max_blocks; b += wstride) {
         const float4 cur = kp;
         if (b + wstride < lim) {
-            kp = __ldg(reinterpret_cast<const float4*>(idx_pool + (size_t) (b + wstride) * IDX_DIM + lane * 4));
+            kp = load_pool4(b + wstride);
         }
         if (b >= lim) {
             if (lane == 0) {
@@ -221,21 +240,27 @@ constexpr int BF_NB = 64;
 constexpr int BF_KS = IDX_DIM + 8;
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
+template <bool TWO_SEG = false>
 __global__ void __launch_bounds__(256, 2)
 block_scores_bf16_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                         const float* __restrict__ pfx_idx_pool, int pfx_blocks,
                          float* __restrict__ score, int score_stride, int max_blocks,
                          int idx_block, long long pos, const long long* __restrict__ at, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (!TWO_SEG) {
+        (void) pfx_idx_pool;
+        (void) pfx_blocks;
+    }
     extern __shared__ __align__(16) uint16_t ksm[];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
-    const int q0 = (int) blockIdx.y * BF_QT;
+    const int q0 = (int) blockIdx.x * BF_QT;
     if (q0 >= rows) return;
     const long long p0 = at ? at[0] : pos;
     const int q_end = min(q0 + BF_QT, rows);
     const long long hi_nv = (p0 + q_end) / idx_block;
     const int64_t hi = min((int64_t) max_blocks, (int64_t) hi_nv);
-    const int64_t first = (int64_t) blockIdx.x * BF_NB;
-    const int64_t stride = (int64_t) gridDim.x * BF_NB;
+    const int64_t first = (int64_t) blockIdx.y * BF_NB;
+    const int64_t stride = (int64_t) gridDim.y * BF_NB;
     const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
     const float NEG = sel_neg_inf();
 
@@ -267,8 +292,19 @@ block_scores_bf16_kernel(const float* __restrict__ idx_q, const float* __restric
             const int e = i * 256 + t;
             const int row = e / (IDX_DIM / 4);
             const int c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = (b0 + row < hi) ? __ldg(reinterpret_cast<const float4*>(idx_pool + (size_t) (b0 + row) * IDX_DIM + c))
-                                    : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int64_t idx_b = b0 + row;
+            if (idx_b < hi) {
+                if constexpr (TWO_SEG) {
+                    const float* rp = (idx_b < (int64_t) pfx_blocks)
+                                          ? (pfx_idx_pool + (size_t) idx_b * IDX_DIM)
+                                          : (idx_pool + (size_t) (idx_b - pfx_blocks) * IDX_DIM);
+                    pf[i] = __ldg(reinterpret_cast<const float4*>(rp + c));
+                } else {
+                    pf[i] = __ldg(reinterpret_cast<const float4*>(idx_pool + (size_t) idx_b * IDX_DIM + c));
+                }
+            } else {
+                pf[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
         }
     };
     auto store = [&](int buf) {
@@ -345,17 +381,23 @@ constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;
 constexpr int TC_KS = IDX_DIM + 4;
 constexpr int TC_SMEM = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
 
+template <bool TWO_SEG = false>
 __global__ void __launch_bounds__(128)
 block_scores_tc_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                       const float* __restrict__ pfx_idx_pool, int pfx_blocks,
                        float* __restrict__ score, int score_stride, int max_blocks,
                        int idx_block, long long pos, const long long* __restrict__ at, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (!TWO_SEG) {
+        (void) pfx_idx_pool;
+        (void) pfx_blocks;
+    }
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;
     float* sK = sm + TC_QT * TC_QS;
     __shared__ long long s_nbid[TC_QT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
-    const int q0 = (int) blockIdx.y * TC_QT;
+    const int q0 = (int) blockIdx.x * TC_QT;
     if (q0 >= rows) return;
     const long long p0 = at ? at[0] : pos;
     const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
@@ -378,7 +420,7 @@ block_scores_tc_kernel(const float* __restrict__ idx_q, const float* __restrict_
     const int64_t hi = min((int64_t) max_blocks, (int64_t) hi_nbid);
 
     for (int it = 0; it < TC_ITER; ++it) {
-        const int64_t b0 = ((int64_t) blockIdx.x * TC_ITER + it) * TC_NB;
+        const int64_t b0 = ((int64_t) blockIdx.y * TC_ITER + it) * TC_NB;
         if (b0 >= max_blocks) break;
         if (b0 >= hi) {
             const int nb_here = (int) min((int64_t) TC_NB, (int64_t) max_blocks - b0);
@@ -394,7 +436,17 @@ block_scores_tc_kernel(const float* __restrict__ idx_q, const float* __restrict_
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi) v = reinterpret_cast<const float4*>(idx_pool + (size_t) (b0 + r) * IDX_DIM)[c];
+            const int64_t idx_b = b0 + r;
+            if (idx_b < hi) {
+                if constexpr (TWO_SEG) {
+                    const float* rp = (idx_b < (int64_t) pfx_blocks)
+                                          ? (pfx_idx_pool + (size_t) idx_b * IDX_DIM)
+                                          : (idx_pool + (size_t) (idx_b - pfx_blocks) * IDX_DIM);
+                    v = reinterpret_cast<const float4*>(rp)[c];
+                } else {
+                    v = reinterpret_cast<const float4*>(idx_pool + (size_t) idx_b * IDX_DIM)[c];
+                }
+            }
             *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
         }
         __syncthreads();
@@ -505,6 +557,7 @@ struct PartStorage {
         int histogram[4][256];
         unsigned differences[16];
         uint64_t ties[512];
+        uint32_t sort_ids[KMAX];
     } temp;
     uint64_t prefix, anchor, mask;
     int shift, remaining, selected_count;
@@ -612,7 +665,7 @@ __device__ void select_topk_exact(uint64_t (&keys)[Items], int count, int K, Par
 
 template <int Items, class Store>
 __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, PartStorage& s, Store store) {
-    static_assert(Items <= 16);
+    static_assert(Items <= 32);
     if (count <= K) {
         select_topk_exact(keys, count, K, s, store);
         return;
@@ -660,13 +713,13 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
         select_topk_exact(keys, count, K, s, store);
         return;
     }
-    unsigned in_m = 0, eq_m = 0;
+    uint32_t in_m = 0, eq_m = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         if (!keys[j]) continue;
         const unsigned bin = bin_for(keys[j]);
-        if (bin > cutoff || (keep == boundary && bin == cutoff)) in_m |= (1u << j);
-        else if (bin == cutoff) eq_m |= (1u << j);
+        if (bin > cutoff || (keep == boundary && bin == cutoff)) in_m |= (uint32_t(1) << j);
+        else if (bin == cutoff) eq_m |= (uint32_t(1) << j);
     }
     const int packed_rank = block_excl_scan_256((__popc(in_m) << 16) + __popc(eq_m), s.scan, total);
     uint64_t* ties = s.temp.ties;
@@ -674,8 +727,8 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
     int t_pos = packed_rank & 65535;
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
-        if (in_m & (1u << j)) store(i_pos++, keys[j]);
-        if (eq_m & (1u << j)) ties[t_pos++] = keys[j];
+        if (in_m & (uint32_t(1) << j)) store(i_pos++, keys[j]);
+        if (eq_m & (uint32_t(1) << j)) ties[t_pos++] = keys[j];
     }
     if (keep == boundary) return;
     __syncthreads();
@@ -688,32 +741,42 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
 }
 
 __device__ void emit_poly_cells(const uint64_t* sel, int nv, int top_blocks, int idx_block, int n_tail,
-                                unsigned* bits, PartStorage& s, int32_t* out, int32_t* sel_count_ptr) {
+                                PartStorage& s, int32_t* out, int32_t* sel_count_ptr) {
+    static_assert(KMAX == 512 && PT == 256 && sizeof(PartStorage::temp) >= KMAX * sizeof(uint32_t));
     const int tid = threadIdx.x;
-    const int words = (nv + 31) >> 5;
-    for (int i = tid; i < words; i += PT) bits[i] = 0u;
+    uint32_t* sort_ids = s.temp.sort_ids;
     __syncthreads();
-    for (int i = tid; i < top_blocks; i += PT) {
-        const int b = key_id(sel[i]);
-        atomicOr(&bits[b >> 5], 1u << (b & 31));
+    for (int i = tid; i < KMAX; i += PT) {
+        sort_ids[i] = (i < top_blocks) ? static_cast<uint32_t>(key_id(sel[i])) : 0xFFFFFFFFu;
     }
     __syncthreads();
-    const int per = (words + PT - 1) / PT;
-    const int w0 = tid * per;
-    const int w1 = min(words, w0 + per);
-    int c = 0;
-    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
-    int total;
-    int run = block_excl_scan_256(c, s.scan, total);
-    for (int w = w0; w < w1; ++w) {
-        unsigned m = bits[w];
-        while (m) {
-            const int bit = __ffs(m) - 1;
-            m &= m - 1;
-            const int b = (w << 5) + bit;
-            const int base = run * idx_block;
+#pragma unroll 1
+    for (int k = 2; k <= KMAX; k <<= 1) {
+#pragma unroll 1
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int partner = ixj | j;
+            const uint32_t a = sort_ids[ixj];
+            const uint32_t b = sort_ids[partner];
+            const bool dir = ((ixj & k) == 0);
+            if ((a > b) == dir) {
+                sort_ids[ixj] = b;
+                sort_ids[partner] = a;
+            }
+            __syncthreads();
+        }
+    }
+    if (idx_block == 4 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+        int4* out4 = reinterpret_cast<int4*>(out);
+        for (int i = tid; i < top_blocks; i += PT) {
+            const int base = static_cast<int>(sort_ids[i]) * 4;
+            out4[i] = make_int4(base, base + 1, base + 2, base + 3);
+        }
+    } else {
+        for (int i = tid; i < top_blocks; i += PT) {
+            const int b = static_cast<int>(sort_ids[i]);
+            const int base = i * idx_block;
             for (int k = 0; k < idx_block; ++k) out[base + k] = b * idx_block + k;
-            ++run;
         }
     }
     const int head = top_blocks * idx_block;
@@ -734,18 +797,17 @@ q4_topk_part_kernel(const float* __restrict__ score, int score_stride,
                     int parts, uint64_t* __restrict__ cand) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ PartSelection m;
-    __shared__ unsigned bits[PART / 32];
     const int qi = (int) (blockIdx.x / (unsigned) parts);
     const int part = (int) (blockIdx.x % (unsigned) parts);
     const long long p = (at ? at[0] : pos) + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
-    int32_t* out = sel_ids + (size_t) qi * sel_cap;
     const int tid = threadIdx.x;
 
     if (nv <= top_blocks) {
         if (part == 0) {
+            int32_t* out = sel_ids + (size_t) qi * sel_cap;
             if (tid == 0) sel_count[qi] = n_kv;
             for (int j = tid; j < n_kv; j += PT) out[j] = j;
         }
@@ -763,8 +825,8 @@ q4_topk_part_kernel(const float* __restrict__ score, int score_stride,
     }
     if (nv <= PART) {
         select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, bits, m.s, out, sel_count + qi);
+        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, m.s,
+                        sel_ids + (size_t) qi * sel_cap, sel_count + qi);
     } else {
         uint64_t* dst = cand + ((size_t) qi * parts + part) * KMAX;
         select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { dst[r] = k; });
@@ -807,13 +869,11 @@ q4_topk_part_merge_kernel(int32_t* __restrict__ sel_ids, int sel_cap, int32_t* _
         keys[j] = (i < count) ? src[(size_t) p_i * stride * KMAX + r_i] : 0ull;
     }
     if constexpr (Last) {
-        select_topk_exact(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail,
-                        reinterpret_cast<unsigned*>(cand + (size_t) qi * parts * KMAX), m.s,
+        select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, m.s,
                         sel_ids + (size_t) qi * sel_cap, sel_count + qi);
     } else {
-        select_topk_exact(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { src[r] = k; });
+        select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { src[r] = k; });
     }
 #endif
 }
@@ -1426,27 +1486,146 @@ struct PartScratch {
     std::mutex mu;
     uint64_t* ptr = nullptr;
     size_t bytes = 0;
+    size_t total_b_cached = 0;
+    std::chrono::steady_clock::time_point next_high_probe_at{};
+    cudaStream_t last_stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    bool has_work = false;
+    bool ev_recorded = false;
 };
 PartScratch g_part_scratch[64];
 
-uint64_t* ensure_part_scratch(int dev, size_t want_bytes, size_t& got_bytes) {
-    constexpr size_t kMaxCap = 16ull * 1024 * 1024;   // cap at 16 MB (sub-batch rows above that)
-    const size_t target = std::min(want_bytes, kMaxCap);
+struct PartScratchLease {
+    std::unique_lock<std::mutex> lk;
+    PartScratch* ps = nullptr;
+    uint64_t* ptr = nullptr;
+    size_t bytes = 0;
+    bool capturing = false;
+};
+
+PartScratchLease acquire_part_scratch(int dev, size_t want_bytes, cudaStream_t st,
+                                      bool allow_high_cap, bool for_launch) {
+    constexpr size_t kBaseCap = 16ull * 1024 * 1024;    // 16 MiB cap on <= 24 GiB / prealloc / tight VRAM
+    constexpr size_t kHighCap = 64ull * 1024 * 1024;    // 64 MiB cap on >= 32 GiB class GPUs with >= 8 GiB free
+    constexpr size_t kHighTotalMin = size_t(28) << 30;  // strictly excludes <= 24 GiB consumer cards
+    constexpr size_t kHighFreeMin = size_t(8) << 30;
+    constexpr auto kHighProbeCooldown = std::chrono::seconds(5);
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(st, &cap_st);
+    if (cap_err != cudaSuccess) (void) cudaGetLastError();
+    const bool capturing = (cap_err == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) ||
+                           (cap_err == cudaErrorStreamCaptureImplicit);
+
     PartScratch& ps = g_part_scratch[dev];
-    std::lock_guard<std::mutex> lk(ps.mu);
+    std::unique_lock<std::mutex> lk(ps.mu);
+    if (capturing) {
+        return PartScratchLease{std::move(lk), &ps, nullptr, 0, true};
+    }
+
+    if (!ps.done_ev) {
+        if (cudaEventCreateWithFlags(&ps.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ps.done_ev = nullptr;
+        }
+    }
+
+    size_t cap = kBaseCap;
+    if (allow_high_cap && want_bytes > kBaseCap && ps.bytes < std::min(want_bytes, kHighCap)) {
+        // Cache total_b once per device so <= 24 GiB cards never call cudaMemGetInfo again.
+        if (ps.total_b_cached == 0 || ps.total_b_cached >= kHighTotalMin) {
+            const auto now = std::chrono::steady_clock::now();
+            if (ps.next_high_probe_at == std::chrono::steady_clock::time_point{} || now >= ps.next_high_probe_at) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    if (ps.total_b_cached == 0) ps.total_b_cached = total_b;
+                    if (ps.total_b_cached >= kHighTotalMin && free_b >= kHighFreeMin) {
+                        cap = kHighCap;
+                    } else if (ps.total_b_cached >= kHighTotalMin) {
+                        ps.next_high_probe_at = now + kHighProbeCooldown;
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    ps.next_high_probe_at = now + kHighProbeCooldown;
+                }
+            }
+        }
+    }
+
+    auto replace_ptr = [&](void* next, size_t next_bytes) {
+        if (ps.ptr) {
+            if (ps.has_work) {
+                bool synced = false;
+                if (ps.done_ev && ps.ev_recorded) {
+                    if (cudaEventSynchronize(ps.done_ev) == cudaSuccess) {
+                        synced = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (!synced) {
+                    if (cudaDeviceSynchronize() == cudaSuccess) {
+                        synced = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (!synced) {
+                    if (cudaFree(next) != cudaSuccess) (void) cudaGetLastError();
+                    return;
+                }
+                ps.has_work = false;
+                ps.ev_recorded = false;
+            }
+            if (cudaFree(ps.ptr) != cudaSuccess) (void) cudaGetLastError();
+            ps.last_stream = nullptr;
+        }
+        ps.ptr = static_cast<uint64_t*>(next);
+        ps.bytes = next_bytes;
+    };
+
+    const size_t target = std::min(want_bytes, cap);
     if (ps.bytes < target) {
         void* next = nullptr;
-        if (cudaMalloc(&next, target) != cudaSuccess) {
-            cudaGetLastError();
-            got_bytes = ps.bytes;
-            return ps.ptr;
+        if (cudaMalloc(&next, target) == cudaSuccess) {
+            replace_ptr(next, target);
+        } else {
+            (void) cudaGetLastError();
+            if (target > kBaseCap) {
+                ps.next_high_probe_at = std::chrono::steady_clock::now() + kHighProbeCooldown;
+                const size_t fallback = std::min(want_bytes, kBaseCap);
+                if (ps.bytes < fallback) {
+                    if (cudaMalloc(&next, fallback) == cudaSuccess) {
+                        replace_ptr(next, fallback);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
         }
-        if (ps.ptr) cudaFree(ps.ptr);
-        ps.ptr = static_cast<uint64_t*>(next);
-        ps.bytes = target;
     }
-    got_bytes = ps.bytes;
-    return ps.ptr;
+
+    if (for_launch && ps.ptr && ps.has_work && ps.last_stream != st) {
+        bool waited = false;
+        if (ps.done_ev && ps.ev_recorded) {
+            if (cudaStreamWaitEvent(st, ps.done_ev, 0) == cudaSuccess) {
+                waited = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (!waited) {
+            if (cudaDeviceSynchronize() == cudaSuccess) {
+                ps.has_work = false;
+                ps.ev_recorded = false;
+            } else {
+                (void) cudaGetLastError();
+                return PartScratchLease{std::move(lk), &ps, nullptr, 0, false};
+            }
+        }
+    }
+
+    return PartScratchLease{std::move(lk), &ps, ps.ptr, ps.bytes, false};
 }
 
 bool launch_cluster_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -1510,31 +1689,99 @@ bool launch_cluster_topk(const float* score, int score_stride, int32_t* sel_ids,
     return true;
 }
 
+template <bool TWO_SEG>
+void launch_score_v2_rg(const float* idx_q, const float* idx_pool, const float* pfx_pool, int pfx_blocks,
+                        float* score, int score_stride, int max_blocks, int idx_block, int64_t pos,
+                        const long long* at, int rows, int sms, cudaStream_t st) {
+    const int gx = std::max(1, std::min(2 * sms, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
+    if (rows <= 2) {
+        launch_pdl(block_scores_rg_kernel<2, TWO_SEG>, dim3((unsigned) gx, 1u), dim3(SCORE_WARPS * 32), 0, st,
+                   idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks, idx_block,
+                   (long long) pos, at, rows);
+    } else if (rows <= 4) {
+        launch_pdl(block_scores_rg_kernel<4, TWO_SEG>, dim3((unsigned) gx, 1u), dim3(SCORE_WARPS * 32), 0, st,
+                   idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks, idx_block,
+                   (long long) pos, at, rows);
+    } else {
+        const unsigned y_rows = (unsigned) ((rows + 3) / 4);
+        const unsigned gx_sub = std::max(1u, (unsigned) gx / y_rows);
+        launch_pdl(block_scores_rg_kernel<4, TWO_SEG>, dim3(gx_sub, y_rows), dim3(SCORE_WARPS * 32), 0, st,
+                   idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks, idx_block,
+                   (long long) pos, at, rows);
+    }
+}
+
+template <bool TWO_SEG>
+bool tc_score_ready(int dev) {
+    static std::atomic<int> tc_ok[64];
+    int s = tc_ok[dev].load(std::memory_order_acquire);
+    if (s == 0) {
+        const cudaError_t e = cudaFuncSetAttribute(block_scores_tc_kernel<TWO_SEG>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            if (e == cudaErrorStreamCaptureUnsupported) return false;
+            tc_ok[dev].store(-1, std::memory_order_release);
+            return false;
+        }
+        s = 1;
+        tc_ok[dev].store(s, std::memory_order_release);
+    }
+    return s > 0;
+}
+
 }  // namespace
 
 void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_rows) {
     if (select_v2_mode() <= 0 || dev < 0 || dev >= 64 || max_context <= 0 || idx_block <= 0 || max_rows <= 16) return;
     int cur_dev = 0, major = 0, sms = 0;
     if (!device_sm_info(cur_dev, major, sms) || cur_dev != dev || major < 8) return;
+    if (q4_qsa_select_v2_bf16_mode() && q4_qsa_score_f16acc_ada_enabled()) {
+        q4_qsa_score_f16acc_ada_preload();
+    }
     const int64_t nv_max = (int64_t) max_context / (int64_t) idx_block;
     const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
     if (parts <= 1) return;
     const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
-    size_t got = 0;
-    (void) ensure_part_scratch(dev, (size_t) max_rows * per_q, got);
+    (void) acquire_part_scratch(dev, (size_t) max_rows * per_q, /*st=*/nullptr,
+                                /*allow_high_cap=*/false, /*for_launch=*/false);
 }
 
 bool q4_qsa_select_v2_enabled() { return select_v2_mode() > 0; }
+
+bool q4_qsa_select_v2_bf16_mode() noexcept {
+    const int m = select_v2_mode();
+    return m > 0 && m != 2;
+}
 
 void q4_qsa_select_v2_override(int mode) { g_qsa_select_v2_override.store(mode, std::memory_order_relaxed); }
 
 bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                     int64_t pos, int rows, void* stream, const long long* at) {
+                     int64_t pos, int rows, void* stream, const long long* at
+#if defined(STRATA_POLY_HAS_KV_COW)
+                     , const QsaKv2Seg* pfx
+#endif
+                     ) {
     const int mode = select_v2_mode();
     if (mode <= 0 || rows <= 0 || max_blocks <= 0) return false;
-    if (idx_dim != IDX_DIM || idx_heads != IDX_HEADS || idx_block <= 0) return false;
-    if (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool)) & 15u) != 0) return false;
+    if (idx_dim != IDX_DIM || idx_heads != IDX_HEADS || idx_block <= 0 || score_stride < max_blocks) return false;
+    if (!idx_q || !score) return false;
+
+    const float* pfx_pool = nullptr;
+    int pfx_blocks = 0;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    if (pfx && pfx->pfx_blocks > 0) {
+        if (!pfx->idx_pool) return false;
+        pfx_pool = static_cast<const float*>(pfx->idx_pool);
+        if ((reinterpret_cast<uintptr_t>(pfx_pool) & 15u) != 0u) return false;
+        pfx_blocks = pfx->pfx_blocks;
+    }
+#endif
+    const bool two_seg = (pfx_pool != nullptr);
+    if (!idx_pool && (!two_seg || max_blocks > pfx_blocks)) return false;
+    if ((reinterpret_cast<uintptr_t>(idx_q) & 15u) != 0u) return false;
+    if (idx_pool && (reinterpret_cast<uintptr_t>(idx_pool) & 15u) != 0u) return false;
 
     int dev = 0, major = 0, sms = 0;
     if (!device_sm_info(dev, major, sms)) return false;
@@ -1543,18 +1790,12 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     // Decode & small batches (rows <= 16, covering single-token AR, B<=8 DFlash2, and M<=15 RO burst verify):
     // register-resident FP32 scorer, bit-exact with stock q4_qsa_score_kernel, 0 dynamic SMEM, CUDA Graph capturable.
     if (rows <= 16) {
-        const int gx = std::max(1, std::min(2 * sms, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
-        if (rows <= 2) {
-            launch_pdl(block_scores_rg_kernel<2>, dim3((unsigned) gx, 1u), dim3(SCORE_WARPS * 32), 0, st,
-                       idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
-        } else if (rows <= 4) {
-            launch_pdl(block_scores_rg_kernel<4>, dim3((unsigned) gx, 1u), dim3(SCORE_WARPS * 32), 0, st,
-                       idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+        if (two_seg) {
+            launch_score_v2_rg<true>(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks,
+                                     idx_block, pos, at, rows, sms, st);
         } else {
-            const unsigned y_rows = (unsigned) ((rows + 3) / 4);
-            const unsigned gx_sub = std::max(1u, (unsigned) gx / y_rows);
-            launch_pdl(block_scores_rg_kernel<4>, dim3(gx_sub, y_rows), dim3(SCORE_WARPS * 32), 0, st,
-                       idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+            launch_score_v2_rg<false>(idx_q, idx_pool, nullptr, 0, score, score_stride, max_blocks,
+                                      idx_block, pos, at, rows, sms, st);
         }
         checked_launch("q4_qsa_score_v2_rg");
         return true;
@@ -1563,33 +1804,51 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     if (major < 8) return false;
 
     if (mode == 2) {
-        // 3xTF32 Tensor Core prompt scorer (near-FP32 exactness).
-        static std::atomic<int> tc_ok[64];
-        int s = tc_ok[dev].load(std::memory_order_acquire);
-        if (s == 0) {
-            const bool good = cudaFuncSetAttribute(block_scores_tc_kernel,
-                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM) == cudaSuccess;
-            cudaGetLastError();
-            s = good ? 1 : -1;
-            tc_ok[dev].store(s, std::memory_order_release);
-        }
-        if (s < 0) return false;
+        // 3xTF32 Tensor Core prompt scorer (near-FP32 exactness, tile-first L2 grid).
         const int per = TC_NB * TC_ITER;
-        const dim3 grid((unsigned) ((max_blocks + per - 1) / per), (unsigned) ((rows + TC_QT - 1) / TC_QT));
-        block_scores_tc_kernel<<<grid, 128, TC_SMEM, st>>>(idx_q, idx_pool, score, score_stride, max_blocks,
-                                                           idx_block, (long long) pos, at, rows);
+        const dim3 grid((unsigned) ((rows + TC_QT - 1) / TC_QT), (unsigned) ((max_blocks + per - 1) / per));
+        if (two_seg) {
+            if (!tc_score_ready<true>(dev)) return false;
+            block_scores_tc_kernel<true><<<grid, 128, TC_SMEM, st>>>(
+                idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks,
+                idx_block, (long long) pos, at, rows);
+        } else {
+            if (!tc_score_ready<false>(dev)) return false;
+            block_scores_tc_kernel<false><<<grid, 128, TC_SMEM, st>>>(
+                idx_q, idx_pool, nullptr, 0, score, score_stride, max_blocks,
+                idx_block, (long long) pos, at, rows);
+        }
         checked_launch("q4_qsa_score_v2_tc");
         return true;
     }
 
-    // Mode 1 / 3: BF16 Tensor Core prompt scorer (NInfer-style).
+    // Mode 1 / 3: prefer Ada FP16-acc QSA prompt scorer when tier-enabled (0 B scratch, CUDA Graph safe),
+    // else SM80+ V3-LDM over reusable BF16 idx_pool scratch, else stock BF16 TC kernel.
+    if (at == nullptr &&
+        q4_qsa_score_f16acc_ada_try(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride,
+                                    max_blocks, idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return true;
+    }
+    if (at == nullptr &&
+        q4_qsa_score_v3_ldm_try(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride,
+                                max_blocks, idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return true;
+    }
+
     const int tiles = (rows + BF_QT - 1) / BF_QT;
     const int stages = (max_blocks + BF_NB - 1) / BF_NB;
     int stripes = (4 * sms + tiles - 1) / tiles;
     if (stripes > std::max(1, stages / 8)) stripes = std::max(1, stages / 8);
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
-        idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+    if (two_seg) {
+        block_scores_bf16_kernel<true><<<dim3((unsigned) tiles, (unsigned) stripes), 256, BF_SMEM, st>>>(
+            idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride, max_blocks,
+            idx_block, (long long) pos, at, rows);
+    } else {
+        block_scores_bf16_kernel<false><<<dim3((unsigned) tiles, (unsigned) stripes), 256, BF_SMEM, st>>>(
+            idx_q, idx_pool, nullptr, 0, score, score_stride, max_blocks,
+            idx_block, (long long) pos, at, rows);
+    }
     checked_launch("q4_qsa_score_v2_bf16");
     return true;
 }
@@ -1607,14 +1866,16 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     if (rows > 16 && at == nullptr && major >= 8 && top_blocks <= KMAX) {
         const int64_t nv_max = (pos + rows) / idx_block;
         const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
+        PartScratchLease scratch;
         uint64_t* cand = nullptr;
         int sub = rows;
         if (parts > 1) {
             const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
-            size_t got = 0;
-            cand = ensure_part_scratch(dev, (size_t) rows * per_q, got);
-            if (!cand || got < per_q) return false;
-            sub = (int) std::min<size_t>((size_t) rows, got / per_q);
+            scratch = acquire_part_scratch(dev, (size_t) rows * per_q, st,
+                                           /*allow_high_cap=*/true, /*for_launch=*/true);
+            cand = scratch.ptr;
+            if (!cand || scratch.bytes < per_q) return false;
+            sub = (int) std::min<size_t>((size_t) rows, scratch.bytes / per_q);
             sub = std::max(1, std::min(sub, 0x7fffffff / parts));
         }
         for (int q0 = 0; q0 < rows; q0 += sub) {
@@ -1643,7 +1904,25 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
                     parts, stride, 1, cand);
             }
         }
-        checked_launch("q4_qsa_topk_v2_part");
+        const cudaError_t launch_err = cudaGetLastError();
+        if (parts > 1 && scratch.ps && !scratch.capturing) {
+            scratch.ps->last_stream = st;
+            scratch.ps->has_work = true;
+            if (scratch.ps->done_ev && cudaEventRecord(scratch.ps->done_ev, st) == cudaSuccess) {
+                scratch.ps->ev_recorded = true;
+            } else {
+                if (scratch.ps->done_ev) (void) cudaGetLastError();
+                scratch.ps->ev_recorded = false;
+                if (cudaStreamSynchronize(st) == cudaSuccess) {
+                    scratch.ps->has_work = false;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (launch_err != cudaSuccess) {
+            throw std::runtime_error(std::string("q4_qsa_topk_v2_part: ") + cudaGetErrorString(launch_err));
+        }
         return true;
     }
 
@@ -1666,5 +1945,13 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     checked_launch("q4_qsa_topk_v2_dec");
     return true;
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_select_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(block_scores_bf16_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_topk_part_kernel));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly

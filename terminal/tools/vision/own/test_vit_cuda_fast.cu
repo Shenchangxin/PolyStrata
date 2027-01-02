@@ -147,6 +147,36 @@ void test_cuda_fast_tier_whitelist() {
         CHECK(vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, ram_32g, on, nullptr));
         CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, on, "0"));
     }
+
+    // Opt-in STRATA_CUDA_WIN8G_LOW_RAM for 12..28 GiB host RAM on Windows 8 GiB sm_120 WDDM.
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, nullptr));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, ""));
+    for (const char* off : {"0", "off", "false", "no", "auto", "2"}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, off));
+    }
+    for (const char* on : {"1", "true", "TRUE", "on", "ON", "yes", " Yes "}) {
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, on));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 12ULL * kGiB, nullptr, nullptr, on));
+        CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 28ULL * kGiB - 1, nullptr, nullptr, on));
+    }
+    // Global STRATA_CUDA_AUTOTUNE=0 and explicit STRATA_VIT_CUDA_FAST=0 still override STRATA_CUDA_WIN8G_LOW_RAM=1.
+    for (const char* off : {"0", "off", "false", "no"}) {
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, off, "1"));
+        CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 16ULL * kGiB, off, nullptr, "1"));
+    }
+    // < 12 GiB host RAM stays OFF even with STRATA_CUDA_WIN8G_LOW_RAM=1 (unless explicit STRATA_VIT_CUDA_FAST=1).
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 11ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 12ULL * kGiB - 1, nullptr, nullptr, "1"));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, 11ULL * kGiB, "1", nullptr, "1"));
+    // Non-matching GPU/OS/TCC/multi-GPU stay OFF even with STRATA_CUDA_WIN8G_LOW_RAM=1.
+    CHECK(!vit_gpu_cuda_fast_enabled(false, false, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, false, true, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, false, 12, 0, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 8, 9, vram_8g, 16ULL * kGiB, nullptr, nullptr, "1"));
+    CHECK(!vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, 12ULL * kGiB, 16ULL * kGiB, nullptr, nullptr, "1"));
+    // >= 28 GiB host RAM remains default ON regardless of STRATA_CUDA_WIN8G_LOW_RAM.
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr, "0"));
+    CHECK(vit_gpu_cuda_fast_enabled(true, true, true, 12, 0, vram_8g, ram_32g, nullptr, nullptr, "1"));
     std::printf("cuda_fast tier whitelist: ok\n");
 }
 
@@ -438,9 +468,32 @@ void test_mmproj_end_to_end(const std::string& mmproj_path) {
     const int hdp = (geo.head_dim + 15) / 16 * 16;
     const double mb0 = (double) bytes0_16k / (1024.0 * 1024.0);
     const double mb1 = (double) bytes1_16k / (1024.0 * 1024.0);
-    std::printf("16K-token VRAM (3840x2160): FAST=0 %.1f MiB, FAST=1 %.1f MiB (saved %.1f MiB)\n", mb0, mb1, mb0 - mb1);
     if (major >= 7 && geo.head_dim % 8 == 0 && hdp >= 64 && hdp <= 128) {
-        CHECK(bytes0_16k >= bytes1_16k + 900ULL * 1024ULL * 1024ULL);
+        size_t bytes_nofa_16k = 0;
+        {
+            set_env_var("STRATA_VIT_CUDA_FAST", "0");
+            set_env_var("STRATA_VIT_FA_WMMA", "0");
+            VitGpu gpu_nofa;
+            if (gpu_nofa.load(gg, geo, 0, 4096 * 4, err)) {
+                PreparedImage prep16k;
+                std::vector<float> rows16k;
+                int nx16 = 0, ny16 = 0;
+                CHECK(prepare_image(imgs[4], geo, 0, 16384, prep16k, err));
+                CHECK(gpu_nofa.encode(prep16k, rows16k, nx16, ny16, err));
+                bytes_nofa_16k = gpu_nofa.device_bytes();
+            } else {
+                std::printf("FAIL gpu_nofa.load: %s\n", err.c_str());
+                ++g_fail;
+            }
+            set_env_var("STRATA_VIT_FA_WMMA", nullptr);
+        }
+        const double mb_nofa = (double) bytes_nofa_16k / (1024.0 * 1024.0);
+        std::printf("16K-token VRAM (3840x2160): NOFA %.1f MiB, FAST=0 %.1f MiB, FAST=1 %.1f MiB (saved %.1f MiB)\n",
+                    mb_nofa, mb0, mb1, mb_nofa - mb1);
+        CHECK(bytes_nofa_16k >= bytes0_16k + 900ULL * 1024ULL * 1024ULL);
+        CHECK(bytes_nofa_16k >= bytes1_16k + 900ULL * 1024ULL * 1024ULL);
+    } else {
+        std::printf("16K-token VRAM (3840x2160): FAST=0 %.1f MiB, FAST=1 %.1f MiB\n", mb0, mb1);
     }
 }
 

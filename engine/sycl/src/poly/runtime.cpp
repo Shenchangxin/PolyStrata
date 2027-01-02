@@ -11,6 +11,7 @@
 //   - capture records the stream's commands into a sycl_ext_oneapi_graph command graph.
 // One GPU: device 0 of what the SYCL runtime sees (ONEAPI_DEVICE_SELECTOR picks it).
 #include "strata/gpu/runtime.hpp"
+#include "../../../src/poly/poly_env.hpp"
 
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -149,8 +150,7 @@ void wait_all() {
 
 bool integrated() {
     static const bool v = [] {
-        const char* o = std::getenv("STRATA_UMA");
-        if (o && o[0]) return o[0] != '0';
+        if (const char* o = strata::poly::env::env_nonempty_str("STRATA_UMA")) return o[0] != '0';
         return default_queue().get_device().get_info<sycl::info::device::host_unified_memory>();
     }();
     return v;
@@ -170,7 +170,7 @@ size_t uma_free_bytes(size_t total_b) {
         std::fclose(f);
     }
     double head_gib = 6.0;
-    if (const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB"); h && h[0]) head_gib = std::atof(h);
+    if (const char* h = strata::poly::env::env_nonempty_str("STRATA_UMA_HEADROOM_GIB")) head_gib = std::atof(h);
     const unsigned long long room = (avail_kb + reclaim_kb) * 1024ull;
     const unsigned long long head = (unsigned long long) (head_gib * 1073741824.0);
     const unsigned long long free_b = room > head ? room - head : 0;
@@ -189,7 +189,7 @@ size_t uma_free_bytes(size_t total_b) {
 // signal used to. STRATA_SYCL_EXIT_DRAIN=0 leaves the signals alone.
 struct ExitDrain {
     ExitDrain() {
-        if (const char* v = std::getenv("STRATA_SYCL_EXIT_DRAIN"); v && v[0] == '0') return;
+        if (!strata::poly::env::env_flag_default("STRATA_SYCL_EXIT_DRAIN", true)) return;
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, SIGTERM), sigaddset(&set, SIGINT), sigaddset(&set, SIGHUP);
@@ -197,8 +197,7 @@ struct ExitDrain {
         std::thread([set] {
             int sig = 0;
             if (sigwait(&set, &sig) != 0) sig = SIGTERM;
-            int wait_s = 10;
-            if (const char* w = std::getenv("STRATA_SYCL_EXIT_WAIT_S"); w && w[0]) wait_s = std::max(1, std::atoi(w));
+            const int wait_s = strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_EXIT_WAIT_S", 10, 1, INT_MAX);
             alarm((unsigned) wait_s);
             std::fprintf(stderr, "strata-poly sycl: signal %d: ending after the card's queued work\n", sig);
             g_ending.store(true, std::memory_order_release);
@@ -216,8 +215,7 @@ struct ExitDrain {
                 }
                 if (empty) break;
             }
-            int settle_ms = 1000;
-            if (const char* m = std::getenv("STRATA_SYCL_EXIT_SETTLE_MS"); m && m[0]) settle_ms = std::max(0, std::atoi(m));
+            const int settle_ms = strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_EXIT_SETTLE_MS", 1000, 0, INT_MAX);
             std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
             std::fflush(stderr);
             _exit(128 + sig);
@@ -297,16 +295,94 @@ Error device_can_access_peer(int* v, int, int) { *v = 0; return kSuccess; }
 Error device_enable_peer_access(int, unsigned) { return fail(kErrorUnsupported); }
 
 // ---- memory
+namespace {
+struct VMemAlloc {
+    size_t mapped = 0;
+    std::vector<sx::physical_mem> phys;
+};
+std::atomic<size_t> g_vmem_count{0};
+std::mutex& vmem_mu() { static std::mutex m; return m; }
+std::unordered_map<uintptr_t, VMemAlloc>& vmem_allocs() { static std::unordered_map<uintptr_t, VMemAlloc> m; return m; }
+bool is_vmem_ptr(const void* p) {
+    if (!p || g_vmem_count.load(std::memory_order_acquire) == 0) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> lk(vmem_mu());
+    for (const auto& [va, rec] : vmem_allocs()) {
+        if (a >= va && a - va < rec.mapped) return true;
+    }
+    return false;
+}
+}  // namespace
+
 Error malloc_device_raw(void** p, size_t bytes) {
     *p = nullptr;
     if (bytes == 0) return kSuccess;
-    Error e = guarded([&] { *p = sycl::malloc_device(bytes, default_queue()); });
+    Error e = guarded([&] {
+        sycl::queue& q = default_queue();
+        const sycl::device d = q.get_device();
+        const size_t max_single = d.get_info<sycl::info::device::max_mem_alloc_size>();
+        if (bytes <= max_single || !d.has(sycl::aspect::ext_oneapi_virtual_mem)) {
+            *p = sycl::malloc_device(bytes, q);
+            return;
+        }
+        // Level Zero caps a single USM device allocation at max_mem_alloc_size (4095.99 MiB on Arc A750).
+        // Map <= 512 MiB physical chunks into one contiguous virtual address range so expert caches > 4 GiB
+        // remain 100% resident in VRAM (each expert slot is addressed by its own direct 64-bit pointer).
+        const sycl::context ctx = q.get_context();
+        const size_t gran = std::max<size_t>(sx::get_mem_granularity(d, ctx, sx::granularity_mode::recommended),
+                                             size_t(2) << 20);
+        const size_t total = (bytes + gran - 1) / gran * gran;
+        const size_t chunk = std::min<size_t>(size_t(512) << 20, max_single / gran * gran);
+        if (chunk == 0) return;
+        const uintptr_t va = sx::reserve_virtual_mem(0, total, ctx);
+        VMemAlloc va_rec;
+        va_rec.mapped = 0;
+        va_rec.phys.reserve((total + chunk - 1) / chunk);
+        try {
+            while (va_rec.mapped < total) {
+                size_t sz = std::min(chunk, total - va_rec.mapped);
+                sz = (sz + gran - 1) / gran * gran;
+                va_rec.phys.emplace_back(d, ctx, sz);
+                va_rec.phys.back().map(va + va_rec.mapped, sz, sx::address_access_mode::read_write);
+                va_rec.mapped += sz;
+            }
+        } catch (...) {
+            if (va_rec.mapped > 0) sx::unmap(reinterpret_cast<void*>(va), va_rec.mapped, ctx);
+            sx::free_virtual_mem(va, total, ctx);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(vmem_mu());
+        vmem_allocs().emplace(va, std::move(va_rec));
+        g_vmem_count.fetch_add(1, std::memory_order_release);
+        *p = reinterpret_cast<void*>(va);
+    });
     if (e != kSuccess) return e;
     return *p ? kSuccess : fail(kErrorMemoryAllocation);
 }
 Error free_device(void* p) {
     if (!p) return kSuccess;
-    return guarded([&] { sycl::free(p, default_queue()); });
+    return guarded([&] {
+        const uintptr_t va = reinterpret_cast<uintptr_t>(p);
+        VMemAlloc va_rec;
+        bool is_vmem = false;
+        {
+            std::lock_guard<std::mutex> lk(vmem_mu());
+            auto it = vmem_allocs().find(va);
+            if (it != vmem_allocs().end()) {
+                va_rec = std::move(it->second);
+                vmem_allocs().erase(it);
+                g_vmem_count.fetch_sub(1, std::memory_order_release);
+                is_vmem = true;
+            }
+        }
+        if (is_vmem) {
+            const sycl::context ctx = default_queue().get_context();
+            sx::unmap(p, va_rec.mapped, ctx);
+            sx::free_virtual_mem(va, va_rec.mapped, ctx);
+            return;
+        }
+        sycl::free(p, default_queue());
+    });
 }
 Error host_alloc_raw(void** p, size_t bytes, unsigned) {
     *p = nullptr;
@@ -364,6 +440,44 @@ void copy_done(sycl::event e, sycl::queue& q, const void* dst, const void* src) 
     }
     if (pageable(src, q) || pageable(dst, q)) e.wait_and_throw();
 }
+// Level Zero 1.18.40734 drops H2D throughput ~3.7x (~4.0 s vs ~1.1 s for 4 GiB) when copying small chunks from a
+// file-backed mmap source directly into an ext_oneapi_virtual_mem destination. Stage pageable->vmem copies through a
+// small pinned USM host double-buffer ring (kept alive for process lifetime like other static pools here).
+bool copy_pageable_to_vmem(sycl::queue& q, void* dst, const void* src, size_t bytes, bool sync_after) {
+    {
+        std::lock_guard<std::mutex> lk(capture_mu());
+        if (captures().count(&q)) return false;
+    }
+    if (!is_vmem_ptr(dst) || !pageable(src, q)) return false;
+    constexpr size_t kBounceBytes = size_t(4) << 20;
+    static std::mutex mu;
+    static uint8_t* buf[2] = {nullptr, nullptr};
+    static sycl::event ev[2];
+    static bool used[2] = {false, false};
+    static int cur = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!buf[0]) {
+        sycl::queue& dq = default_queue();
+        buf[0] = sycl::malloc_host<uint8_t>(kBounceBytes, dq);
+        buf[1] = buf[0] ? sycl::malloc_host<uint8_t>(kBounceBytes, dq) : nullptr;
+        if (!buf[0] || !buf[1]) return false;
+    }
+    sycl::event last;
+    const uint8_t* sp = static_cast<const uint8_t*>(src);
+    uint8_t* dp = static_cast<uint8_t*>(dst);
+    for (size_t off = 0; off < bytes;) {
+        const size_t sz = std::min(kBounceBytes, bytes - off);
+        if (used[cur]) ev[cur].wait_and_throw();
+        std::memcpy(buf[cur], sp + off, sz);
+        ev[cur] = q.memcpy(dp + off, buf[cur], sz);
+        used[cur] = true;
+        last = ev[cur];
+        cur ^= 1;
+        off += sz;
+    }
+    if (sync_after) last.wait_and_throw();
+    return true;
+}
 }  // namespace
 Error memset_device(void* p, int value, size_t bytes) {
     return guarded([&] { wait_all(); default_queue().memset(p, value, bytes).wait_and_throw(); });
@@ -374,14 +488,20 @@ Error memset_async(void* p, int value, size_t bytes, Stream s) {
     });
 }
 
-Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
+Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind kind) {
     if (bytes == 0) return kSuccess;
-    return guarded([&] { wait_all(); default_queue().memcpy(dst, src, bytes).wait_and_throw(); });
+    return guarded([&] {
+        wait_all();
+        sycl::queue& q = default_queue();
+        if ((kind == kHostToDevice || kind == kCopyDefault) && copy_pageable_to_vmem(q, dst, src, bytes, true)) return;
+        q.memcpy(dst, src, bytes).wait_and_throw();
+    });
 }
-Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream s) {
+Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s) {
     if (bytes == 0) return kSuccess;
     return guarded([&] {
         sycl::queue& q = q_of(s);
+        if ((kind == kHostToDevice || kind == kCopyDefault) && copy_pageable_to_vmem(q, dst, src, bytes, false)) return;
         sycl::event e = q.memcpy(dst, src, bytes);
         copy_done(e, q, dst, src);
     });
@@ -531,11 +651,8 @@ Error event_elapsed_ms(float* ms, Event a, Event b) {
 // ---- graphs: the stream's commands recorded into a SYCL command graph
 namespace {
 size_t graph_floor_bytes() {
-    static const size_t b = [] {
-        if (const char* v = std::getenv("STRATA_SYCL_GRAPH_FLOOR_MIB"); v && v[0])
-            return size_t(std::max(0, std::atoi(v))) << 20;
-        return size_t(384) << 20;
-    }();
+    static const size_t b =
+        size_t(strata::poly::env::env_int_atoi_clamped("STRATA_SYCL_GRAPH_FLOOR_MIB", 384, 0, INT_MAX)) << 20;
     return b;
 }
 }  // namespace
@@ -543,7 +660,7 @@ size_t graph_floor_bytes() {
 Error begin_capture(Stream s) {
     sycl::queue& q = q_of(s);
     if (!s) return fail(kErrorUnsupported);   // CUDA refuses to capture the legacy default stream too
-    if (const char* v = std::getenv("STRATA_SYCL_GRAPHS"); v && v[0] == '0') return fail(kErrorUnsupported);
+    if (!strata::poly::env::env_flag_default("STRATA_SYCL_GRAPHS", true)) return fail(kErrorUnsupported);
     return guarded([&] {
         auto* g = new GraphImpl{sx::command_graph<sx::graph_state::modifiable>(q.get_context(), q.get_device())};
         g->home = &q;

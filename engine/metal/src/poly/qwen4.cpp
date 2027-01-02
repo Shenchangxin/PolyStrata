@@ -2,10 +2,15 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qsa_a10.hpp"
+#include "qsa_a10_dense_nvfp4.hpp"
+#include "qsa_attend_a10_nvfp4.hpp"
+#include "qsa_attend_a10_q8_f16.hpp"
+#include "qsa_cow_score_a10.hpp"
 #include "gdn_a10.hpp"
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -195,7 +200,7 @@ inline void validate_path8_bytes(uint64_t path_packed, int n_keep, bool require_
     int prev = -1;
     for (int step = 0; step < n_keep; ++step) {
         const int v = int((path_packed >> (step * 8)) & 0xFFu);
-        if (v >= 8) throw std::invalid_argument(std::string(fn) + ": path byte out of range 0..7");
+        if (v >= 16) throw std::invalid_argument(std::string(fn) + ": path byte out of range 0..15");
         if (require_strict_inc && (v < step || v <= prev))
             throw std::invalid_argument(std::string(fn) + ": path must be strictly increasing with path[j] >= j");
         prev = v;
@@ -706,8 +711,8 @@ bool qsa_decode_u16_ready() noexcept {
 }
 
 bool qsa_mpp_enabled() {
-    const char* v = std::getenv("STRATA_METAL_QSA_MPP");
-    if (v && *v) return std::string_view(v) != "0";
+    const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_QSA_MPP");
+    if (v) return std::string_view(v) != "0";
     return metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo());
 }
 
@@ -718,6 +723,7 @@ std::atomic<int> g_qsa_v3_cow_override{-1};
 std::atomic<int> g_pack_head_cow_par_override{-1};
 std::atomic<int> g_qsa_score_v3_override{-1};
 std::atomic<int> g_qsa_score_v4_override{-1};
+std::atomic<int> g_qsa_score_m3_u16_override{-1};
 
 bool qsa_topk_part_release_enabled_impl() noexcept {
     const int ov = g_qsa_topk_part_release_override.load(std::memory_order_acquire);
@@ -777,6 +783,14 @@ bool qsa_score_v4_enabled_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_V4");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().qsa_score_v4;
+}
+
+bool qsa_score_m3_u16_enabled_impl() noexcept {
+    const int ov = g_qsa_score_m3_u16_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_M3_U16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().qsa_score_m3_u16;
 }
 
 bool qsa_mpp_v3_ready() {
@@ -1021,11 +1035,33 @@ bool qsa_topk_v3_u16_ready() {
     return ok;
 }
 
+bool qsa_score_m3_u16_pso_ready_for(bool f16_idx) {
+    struct ReadySlot {
+        std::atomic<int> v{-1};
+    };
+    static ReadySlot cache[2];
+    const int idx = f16_idx ? 1 : 0;
+    const int cached = cache[idx].v.load(std::memory_order_acquire);
+    if (__builtin_expect(cached >= 0, 1)) return cached != 0;
+    bool ok = false;
+    try {
+        std::string err;
+        const char* kname = f16_idx ? "q4_qsa_score_m3_32x32_f16_u16" : "q4_qsa_score_m3_32x32_u16";
+        auto* p = strata::poly::metal_detail::pipeline("poly_qwen4", qwen4_source().c_str(), kname, err);
+        ok = (p != nullptr && gpu::metal::max_threads(p) >= 128u);
+    } catch (...) {
+        ok = false;
+    }
+    cache[idx].v.store(ok ? 1 : 0, std::memory_order_release);
+    return ok;
+}
+
 std::atomic<bool> g_qsa_nvfp4_tc{true};
 
 void prewarm_qsa_mpp_impl() {
     if (!metal_detail::metal_force_m3_enabled() && gpu::metal::optimize() && qsa_mpp_enabled()) (void) qsa_mpp_ready();
     q4_qsa_a10_warm_pipelines();
+    q4_qsa_a10_dense_nvfp4_warm_pipelines();
     if (!metal_detail::metal_force_m3_enabled() && q4_metal_qsa_decode_u16_enabled()) (void) qsa_decode_u16_ready();
     if (gpu::metal::optimize() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         qsa_prefill_v3_enabled()) {
@@ -1034,14 +1070,22 @@ void prewarm_qsa_mpp_impl() {
         if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_ready();
         if (qsa_prefill_v3_fast_enabled()) {
             (void) qsa_mpp_v3_fast_ready();
-            if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_fast_ready();
+            metal_detail::warmup_qsa_attend_a10_q8_f16_pipelines(/*has_cow=*/false);
+            if (want_nvfp4) {
+                (void) qsa_mpp_v3_nvfp4_fast_ready();
+                metal_detail::warmup_qsa_attend_a10_nvfp4_pipelines(/*has_cow=*/false);
+            }
         }
         if (qsa_v3_cow_enabled()) {
             (void) qsa_mpp_v3_cow_ready();
             if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_cow_ready();
             if (qsa_prefill_v3_fast_enabled()) {
                 (void) qsa_mpp_v3_cow_fast_ready();
-                if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_cow_fast_ready();
+                metal_detail::warmup_qsa_attend_a10_q8_f16_pipelines(/*has_cow=*/true);
+                if (want_nvfp4) {
+                    (void) qsa_mpp_v3_nvfp4_cow_fast_ready();
+                    metal_detail::warmup_qsa_attend_a10_nvfp4_pipelines(/*has_cow=*/true);
+                }
             }
         }
     }
@@ -1053,6 +1097,7 @@ void prewarm_qsa_mpp_impl() {
             (void) qsa_score_v3_slot_ready(kScoreV4_64x64_DevK);
         }
         (void) qsa_topk_v3_u16_ready();
+        if (metal_detail::hw_topo().is_apple10) (void) q4_qsa_score_v3_u16_cow_ready();
     }
 }
 
@@ -1249,6 +1294,7 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[3] = w_norm;
@@ -1308,6 +1354,7 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = block_out;
@@ -1355,6 +1402,7 @@ void q4_gr_norm_half(const float* r, const float* w_norm, float* xn, void* mq, i
         metal_detail::dense_i8_clear_prequant_for_x(mq);
     }
     const bool no_xn = (inv != nullptr);
+    if (!no_xn && xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[3] = w_norm;
@@ -1394,6 +1442,7 @@ void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_i
         metal_detail::dense_i8_clear_prequant_for_x(mq);
     }
     const bool no_xn = (inv != nullptr);
+    if (!no_xn && xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = block_out;
@@ -1473,6 +1522,7 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
     if (rows <= 0 || n_embd <= 0) return;
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_quant: quantized path requires n_embd % 32 == 0");
+    if (mixed) metal_detail::dense_i8_clear_prequant_for_x(mixed);
     Q4Args a;
     a.p[0] = xn;
     a.p[1] = gate;
@@ -1515,6 +1565,7 @@ void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, co
         throw std::invalid_argument("q4_gr_gate_mean_r: requires hc == 4 and n_embd % 4 == 0");
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_r: quantized path requires n_embd % 32 == 0");
+    if (mixed) metal_detail::dense_i8_clear_prequant_for_x(mixed);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = inv;
@@ -1636,6 +1687,7 @@ bool q4_gr_up_mean_mpp_try(int w_type, const void* w_up, const float* gr_lo,
                    {uint32_t(n_embd / 64), uint32_t((rows + 63) / 64), 1u}, 256u,
                    {a.p, 6u, true, nullptr, modes, sizes});
     }
+    metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
     return true;
 }
 
@@ -2832,6 +2884,12 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
         return;
     }
+    if (has_cow && rows <= 16 && metal_qsa_a10_solo_cow_enabled() &&
+        q4_qsa_a10_attend_solo_nvfp4_cow_try(q, k_nvfp4, v_nvfp4, pfx, sel_ids, sel_cap, sel_count,
+                                             nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                                             dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return;
+    }
     if (has_cow && rows <= 16 && metal_qsa_a9_cow_fast_enabled() &&
         q4_qsa_a10_attend_nvfp4_cow_try(q, k_nvfp4, v_nvfp4, pfx, sel_ids, sel_cap, sel_count,
                                         nullptr, nullptr, out, nullptr, part_buf, part_floats,
@@ -3127,6 +3185,14 @@ void q4_qsa_attend_nvfp4_v3_run_packed(const void* qh, const uint8_t* k_nvfp4, c
             kv3 = "q4_qsa_attend_batch_v3_mpp_nvfp4_8_nopfx";
         }
     }
+    if (ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_nvfp4_can_use(qh, k_nvfp4, v_nvfp4, out, dim, n_head, n_kv, ring,
+                                                   has_cow ? pfx : nullptr)) {
+        metal_detail::qsa_attend_a10_nvfp4_dispatch(qh, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                                                    out, dim, n_head, n_kv, rows, scale, stream,
+                                                    has_cow ? pfx : nullptr);
+        return;
+    }
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
     const size_t qh_b = q4_qsa_attend_nvfp4_v3_qh_floats(n_kv, rows) * sizeof(float);
     const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
@@ -3204,6 +3270,12 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
         q4_qsa_a10_attend_nvfp4_try(q, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
                                     qg, nullptr, out, q8, part_buf, part_floats,
                                     dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return true;
+    }
+    if (has_cow && metal_qsa_a10_solo_cow_enabled() &&
+        q4_qsa_a10_attend_solo_nvfp4_cow_try(q, k_nvfp4, v_nvfp4, pfx, sel_ids, sel_cap, sel_count,
+                                             qg, nullptr, out, q8, part_buf, part_floats,
+                                             dim, n_head, n_kv, rows, scale, ring, stream)) {
         return true;
     }
     if (has_cow && metal_qsa_a9_cow_fast_enabled() &&
@@ -3405,6 +3477,12 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
     }
     if (at && room < 1)
         throw std::invalid_argument("q4_attend_nvfp4: device position `at` requires room >= 1");
+
+    if (!whole && ml_out == nullptr && dim == 256 && G <= 8 && rows <= 16 && part_buf != nullptr &&
+        q4_qsa_a10_dense_nvfp4_try(q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
+                                   dim, n_head, n_kv, scale, stream, whole, at, room, ring, ml_out, pfx)) {
+        return;
+    }
 
     const int64_t max_keys = at ? int64_t(room) : (pos + int64_t(rows));
     int keys_per_chunk = kQsaChunk;
@@ -4145,6 +4223,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
     const size_t sizes[5] = {w_b, lo_b, xn_b, out_b, xq_b};
     run(kname.c_str(), a, stream, {uint32_t(n_embd / 32), 1, 1}, 256,
         {a.p, out_xq ? 5u : 4u, true, nullptr, modes, sizes});
+    metal_detail::dense_i8_clear_prequant_for_x(out);
     return true;
 }
 
@@ -4531,6 +4610,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (tg_max_rows < 1)
         return false;
     const int max_chunk = std::min({rows, 4, tg_max_rows});
+    if (out_mixed) metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
 
     const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
     const size_t wn_b = 4ULL * size_t(hc) * size_t(n_embd);
@@ -5070,8 +5150,10 @@ struct Q4KvSeqsArgs {
     int n_rows = 0, kv_elems = 0, n_head = 0, n_kv = 0, splits = 1, is_q8 = 0, sel_cap = 0, is_nvfp4 = 0;
     float scale = 0.0f;
     int head_dim = 0;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(Q4KvSeqsArgs) == 2280);
+static_assert(sizeof(Q4KvSeqsArgs) == 2288);
+static_assert(offsetof(Q4KvSeqsArgs, d_segs) == 2280);
 
 void* q4_attend_seqs_scratch(size_t& out_floats) {
     static void* scratch = nullptr;
@@ -5089,17 +5171,29 @@ void* q4_attend_seqs_scratch(size_t& out_floats) {
 
 bool q4_metal_batch_nvfp4_enabled() noexcept {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_BATCH_NVFP4");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_BATCH_NVFP4");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
     return on;
 }
 
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream, int head_dim) {
+                            int kv_elems, void* stream, int head_dim,
+                            const MetalStepTree16SegMeta* d_segs, int n_segs) {
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || kv_elems <= 0) return;
     if (seqs.is_q8 && seqs.is_nvfp4)
         throw std::invalid_argument("q4_kv_store_seqs_metal: is_q8 and is_nvfp4 are mutually exclusive");
+    if (d_segs != nullptr && (n_segs <= 0 || n_segs > Q4MetalKvSeqs::kMax))
+        throw std::invalid_argument("q4_kv_store_seqs_metal: invalid n_segs for d_segs");
+    const int n_entries = d_segs ? n_segs : seqs.n_rows;
+    const MetalStepTree16SegMeta* dp_segs = nullptr;
+    if (d_segs != nullptr) {
+        if (void* mp = gpu::metal_host_ptr(const_cast<MetalStepTree16SegMeta*>(d_segs), 1)) {
+            dp_segs = static_cast<const MetalStepTree16SegMeta*>(mp);
+        } else {
+            dp_segs = d_segs;
+        }
+    }
     if (seqs.is_nvfp4) {
         if (head_dim <= 0 || head_dim > 1024 || (head_dim % kKvNvfp4Group) != 0 || (kv_elems % head_dim) != 0)
             throw std::invalid_argument("q4_kv_store_seqs_metal: invalid NVFP4 head_dim or kv_elems");
@@ -5113,16 +5207,20 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
         a.n_kv = n_kv;
         a.is_nvfp4 = 1;
         a.head_dim = head_dim;
+        a.d_segs = dp_segs;
 
-        const void* refs[70]{};
-        gpu::metal::Access modes[70]{};
-        size_t sizes[70]{};
+        const void* refs[72]{};
+        gpu::metal::Access modes[72]{};
+        size_t sizes[72]{};
         size_t nr = 0;
         const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
         append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
         append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
         append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
-        for (int r = 0; r < seqs.n_rows; ++r) {
+        if (d_segs != nullptr) {
+            append_unique_ref(refs, modes, sizes, nr, d_segs, gpu::metal::Access::R, sizeof(MetalStepTree16SegMeta));
+        }
+        for (int r = 0; r < n_entries; ++r) {
             if (seqs.pfx_len[r] < 0)
                 throw std::invalid_argument("q4_kv_store_seqs_metal: negative pfx_len");
             if (!seqs.k_data[r] || !seqs.v_data[r]) {
@@ -5153,16 +5251,20 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
     a.n_rows = seqs.n_rows;
     a.kv_elems = kv_elems;
     a.is_q8 = seqs.is_q8;
+    a.d_segs = dp_segs;
 
-    const void* refs[136]{};
-    gpu::metal::Access modes[136]{};
-    size_t sizes[136]{};
+    const void* refs[138]{};
+    gpu::metal::Access modes[138]{};
+    size_t sizes[138]{};
     size_t nr = 0;
     const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
     append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
     append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
     append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
-    for (int r = 0; r < seqs.n_rows; ++r) {
+    if (d_segs != nullptr) {
+        append_unique_ref(refs, modes, sizes, nr, d_segs, gpu::metal::Access::R, sizeof(MetalStepTree16SegMeta));
+    }
+    for (int r = 0; r < n_entries; ++r) {
         a.k_data[r] = seqs.k_data[r];
         a.k_scales[r] = seqs.k_scales[r];
         a.v_data[r] = seqs.v_data[r];
@@ -6658,12 +6760,22 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream, bool state_bf16) {
+                                 float eps, void* stream, bool state_bf16,
+                                 const Q4GdnLazyPrev* lazy_prev) {
     if (total_rows <= 0 || segs.n <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: requires s_dim == 128");
     if (segs.n > Q4GdnRoSeqs::kMaxSeqs)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: segs.n exceeds kMaxSeqs");
+    const bool use_lazy = (lazy_prev != nullptr && lazy_prev->any_prev);
+    if (use_lazy) {
+        if (state_bf16)
+            throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: lazy_prev does not support state_bf16");
+        if (lazy_prev->qkv == ro_qkv || lazy_prev->qkv == ro_raw_qkv ||
+            lazy_prev->alpha == ro_alpha || lazy_prev->beta == ro_beta) {
+            throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: lazy_prev aliases current RO stash");
+        }
+    }
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
     const int d_inner = v_heads * s_dim;
@@ -6741,11 +6853,29 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
 
     for (int si = 0; si < segs.n; ++si) a.state[si] = segs.state[si];
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan,
-                                    st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + out_b,
-                                    6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+        int lazy_seqs = 0;
+        int total_prev_keep = 0;
+        if (use_lazy) {
+            for (int si = 0; si < segs.n; ++si) {
+                if (lazy_prev->keep[si] > 0) {
+                    ++lazy_seqs;
+                    total_prev_keep += lazy_prev->keep[si];
+                }
+            }
+        }
+        strata::poly::metal_prof_hint(
+            gpu::metal::ProfCat::GdnScan,
+            st_b * (uint64_t(segs.n) + uint64_t(lazy_seqs)) + qkv_b + 2ULL * ab_b + out_b,
+            (6ULL * uint64_t(total_rows) + 4ULL * uint64_t(total_prev_keep)) *
+                uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
     }
-    {
+    if (use_lazy) {
+        if (!metal_detail::gdn_ro_seqs_p8_lazy_dispatch(
+                ro_qkv, ro_alpha, ro_beta, *lazy_prev, segs.state, a.first, a.rows, out,
+                s_dim, v_heads, k_heads, segs.n, total_rows, stream)) {
+            throw std::logic_error("q4_gdn_decode_fused_ro_seqs: lazy_prev dispatch failed");
+        }
+    } else {
         const void* r2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         gpu::metal::Access m2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         size_t s2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
@@ -6929,8 +7059,8 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
 
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
                                    int s_dim, int v_heads, int k_heads, void* stream,
-                                   bool state_bf16) {
-    if (!items || n_items <= 0) return;
+                                   bool state_bf16, bool do_state, bool do_conv) {
+    if (!items || n_items <= 0 || (!do_state && !do_conv)) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_commit_all_layers_seqs: requires s_dim == 128");
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
@@ -6940,7 +7070,8 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
     static CommitTableRing<Q4GdnRoCommitItem> ring;
     std::lock_guard<std::mutex> lk(ring.mu);
     void* dev_tbl = nullptr;
-    auto* dst = ring.acquire(n_items, 128u, size_t(n_items) * 6u + 1u, stream,
+    const size_t refs_per_item = (do_state ? 4u : 0u) + (do_conv ? 2u : 0u);
+    auto* dst = ring.acquire(n_items, 128u, size_t(n_items) * refs_per_item + 1u, stream,
                              "q4_gdn_commit_all_layers_seqs", dev_tbl);
     int active = 0;
     int total_keep = 0;
@@ -6955,23 +7086,36 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
         }
         ++active;
         total_keep += it.n_keep;
-        dst[i].past    = static_cast<float*>(map_metal_dev_ptr(it.past));
-        dst[i].state   = static_cast<float*>(map_metal_dev_ptr(it.state));
-        dst[i].raw_qkv = static_cast<const float*>(map_metal_dev_ptr(it.raw_qkv));
-        dst[i].qkv     = static_cast<const float*>(map_metal_dev_ptr(it.qkv));
-        dst[i].alpha   = static_cast<const float*>(map_metal_dev_ptr(it.alpha));
-        dst[i].beta    = static_cast<const float*>(map_metal_dev_ptr(it.beta));
-        ring.add_ref(it.past,    gpu::metal::Access::RW);
-        ring.add_ref(it.state,   gpu::metal::Access::RW);
-        ring.add_ref(it.raw_qkv, gpu::metal::Access::R);
-        ring.add_ref(it.qkv,     gpu::metal::Access::R);
-        ring.add_ref(it.alpha,   gpu::metal::Access::R);
-        ring.add_ref(it.beta,    gpu::metal::Access::R);
+        if (do_conv) {
+            dst[i].past    = static_cast<float*>(map_metal_dev_ptr(it.past));
+            dst[i].raw_qkv = static_cast<const float*>(map_metal_dev_ptr(it.raw_qkv));
+            ring.add_ref(it.past,    gpu::metal::Access::RW);
+            ring.add_ref(it.raw_qkv, gpu::metal::Access::R);
+        } else {
+            dst[i].past = nullptr;
+            dst[i].raw_qkv = nullptr;
+        }
+        if (do_state) {
+            dst[i].state = static_cast<float*>(map_metal_dev_ptr(it.state));
+            dst[i].qkv   = static_cast<const float*>(map_metal_dev_ptr(it.qkv));
+            dst[i].alpha = static_cast<const float*>(map_metal_dev_ptr(it.alpha));
+            dst[i].beta  = static_cast<const float*>(map_metal_dev_ptr(it.beta));
+            ring.add_ref(it.state, gpu::metal::Access::RW);
+            ring.add_ref(it.qkv,   gpu::metal::Access::R);
+            ring.add_ref(it.alpha, gpu::metal::Access::R);
+            ring.add_ref(it.beta,  gpu::metal::Access::R);
+        } else {
+            dst[i].state = nullptr;
+            dst[i].qkv = nullptr;
+            dst[i].alpha = nullptr;
+            dst[i].beta = nullptr;
+        }
     }
     if (active == 0) return;
 
-    const int state_blocks = v_heads * (s_dim / 4);
+    const int state_blocks = do_state ? (v_heads * (s_dim / 4)) : 0;
     const int conv_heads = 2 * k_heads + v_heads;
+    const int grid_x = state_blocks + (do_conv ? conv_heads : 0);
     Q4Args a;
     a.p[0] = dev_tbl;
     a.n[0] = s_dim;
@@ -6979,18 +7123,27 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
     a.n[2] = k_heads;
     a.n[4] = state_blocks;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t st_b =
-            (state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
-                                    4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+        const uint64_t conv_dim_u = uint64_t(conv_heads) * uint64_t(s_dim);
+        const uint64_t st_b = do_state
+            ? ((state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim))
+            : 0ULL;
+        const uint64_t conv_b = do_conv
+            ? (4ULL * uint64_t(active) * conv_dim_u * 6ULL + 4ULL * uint64_t(total_keep) * conv_dim_u)
+            : 0ULL;
+        const uint64_t flops = do_state
+            ? (4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim))
+            : 0ULL;
+        strata::poly::metal_prof_hint(
+            do_state ? gpu::metal::ProfCat::GdnScan : gpu::metal::ProfCat::GdnOther,
+            2ULL * st_b + conv_b, flops);
     }
     if (state_bf16) {
         run_bf16("q4_gdn_commit_all_layers_seqs_kernel_bf16", a, stream,
-                 {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+                 {uint32_t(grid_x), uint32_t(n_items), 1u}, 128u,
                  {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
     } else {
         run("q4_gdn_commit_all_layers_seqs_kernel", a, stream,
-            {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+            {uint32_t(grid_x), uint32_t(n_items), 1u}, 128u,
             {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
     }
 }
@@ -7562,6 +7715,10 @@ bool q4_metal_qsa_score_v3_enabled() noexcept {
     return qsa_score_v3_enabled_impl();
 }
 
+bool q4_metal_qsa_score_v3_stream_enabled() noexcept {
+    return qsa_score_v3_enabled_impl() && metal_detail::metal_tier_defaults_now().qsa_score_v3_stream;
+}
+
 void set_qsa_score_v3_for_test(int mode) noexcept {
     g_qsa_score_v3_override.store(mode, std::memory_order_release);
 }
@@ -7572,10 +7729,95 @@ bool q4_qsa_score_v3_u16_ready(bool f16_idx) {
            qsa_score_v3_u16_ready_for(f16_idx) &&
            qsa_topk_v3_u16_ready();
 }
+
+bool q4_metal_qsa_score_m3_u16_enabled() noexcept {
+    return qsa_score_m3_u16_enabled_impl();
+}
+
+void set_qsa_score_m3_u16_for_test(int mode) noexcept {
+    g_qsa_score_m3_u16_override.store(mode, std::memory_order_release);
+}
+
+bool q4_qsa_score_m3_u16_ready(bool f16_idx) {
+    return gpu::metal::optimize() &&
+           qsa_score_m3_u16_pso_ready_for(f16_idx) &&
+           qsa_topk_v3_u16_ready();
+}
 namespace metal_detail {
+
+const std::string& qwen4_source() {
+    return ::strata::poly::qwen4_source();
+}
 
 const std::string& qsa_mpp_source() {
     return ::strata::poly::qsa_mpp_source();
+}
+
+bool q4_qsa_pack_idx_q_ready() noexcept {
+    return qsa_pack_idx_q_ready();
+}
+
+bool q4_qsa_topk_v3_u16_ready_metal() noexcept {
+    try {
+        return qsa_topk_v3_u16_ready();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool q4_qsa_for_each_packed_idx_q_chunk(const float* idx_q, int idx_heads, int rows, void* stream,
+                                        void* idx_qh_scratch, size_t idx_qh_scratch_bytes,
+                                        QsaPackedQChunkFn fn, void* ctx) {
+    if (rows <= 0) return true;
+    if (!idx_q || !fn || idx_heads < 1 || idx_heads > 16) return false;
+    if (!qsa_pack_idx_q_ready()) return false;
+
+    const size_t row_qh_bytes = size_t(idx_heads) * 128ULL * 2ULL;
+    const size_t rows_pad64 = size_t((rows + 63) & ~63);
+    const size_t need_qh_bytes = rows_pad64 * row_qh_bytes;
+    void* qh = nullptr;
+    QsaMppStore::Lease qh_lease;
+    int chunk_cap = 0;
+    if (idx_qh_scratch != nullptr && ((uintptr_t(idx_qh_scratch) & 15u) == 0u) &&
+        idx_qh_scratch_bytes >= need_qh_bytes) {
+        qh = idx_qh_scratch;
+        chunk_cap = rows;
+    } else if (idx_qh_scratch != nullptr && ((uintptr_t(idx_qh_scratch) & 15u) == 0u) &&
+               idx_qh_scratch_bytes >= 64ULL * row_qh_bytes) {
+        qh = idx_qh_scratch;
+        chunk_cap = int((idx_qh_scratch_bytes / row_qh_bytes) & ~size_t(63u));
+    } else {
+        constexpr size_t kMaxStoreBytes = 4ULL * 1024ULL * 1024ULL;
+        const size_t max_rows_store = std::max<size_t>(64ULL, (kMaxStoreBytes / row_qh_bytes) & ~size_t(63u));
+        chunk_cap = int(std::min<size_t>(rows_pad64, max_rows_store));
+        qh_lease = qsa_mpp_store().ensure_leased(size_t(chunk_cap) * row_qh_bytes, stream);
+        qh = qh_lease.ptr;
+        if (!qh) return false;
+    }
+
+    for (int row_off = 0; row_off < rows; row_off += chunk_cap) {
+        const int m = std::min(chunk_cap, rows - row_off);
+        const size_t m_pad64 = size_t((m + 63) & ~63);
+        const size_t q_sub_b = 4ULL * size_t(m) * size_t(idx_heads) * 128ULL;
+        const size_t qh_b = m_pad64 * row_qh_bytes;
+        const float* q_sub = idx_q + size_t(row_off) * size_t(idx_heads) * 128ULL;
+
+        Q4Args ap;
+        ap.p[0] = q_sub;
+        ap.p[4] = qh;
+        ap.n[2] = idx_heads;
+        ap.n[5] = m;
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_sub_b + qh_b, 0ULL);
+        }
+        const void* rp[2] = {q_sub, qh};
+        const gpu::metal::Access mp[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sp[2] = {q_sub_b, qh_b};
+        run_qsa_mpp("q4_qsa_pack_idx_q", ap, stream, {grid_div(m_pad64, 8), uint32_t(idx_heads), 1u}, 256u,
+                    {rp, 2, true, nullptr, mp, sp});
+        fn(ctx, row_off, m, qh, qh_b);
+    }
+    return true;
 }
 
 // force_path:
@@ -7677,87 +7919,66 @@ bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16
         return true;
     }
 
-    if (!qsa_pack_idx_q_ready()) return false;
+    struct ScoreV3ChunkCtx {
+        const void* idx_pool;
+        void* score_out;
+        const long long* at;
+        const char* kname;
+        void* stream;
+        uint64_t k_elem_b;
+        uint64_t out_elem_b;
+        int64_t pos;
+        int score_stride;
+        int max_blocks;
+        int idx_heads;
+        int idx_dim;
+        int idx_block;
+        bool uniform_committed;
+    } ctx{
+        idx_pool, score_out, at, kname, stream, k_elem_b, out_elem_b,
+        pos, score_stride, max_blocks, idx_heads, idx_dim, idx_block, uniform_committed
+    };
 
-    const size_t row_qh_bytes = size_t(idx_heads) * 128ULL * 2ULL;
-    const size_t rows_pad64 = size_t((rows + 63) & ~63);
-    const size_t need_qh_bytes = rows_pad64 * row_qh_bytes;
-    void* qh = nullptr;
-    QsaMppStore::Lease qh_lease;
-    int chunk_cap = 0;
-    if (idx_qh_scratch != nullptr && ((uintptr_t(idx_qh_scratch) & 15u) == 0u) &&
-        idx_qh_scratch_bytes >= need_qh_bytes) {
-        qh = idx_qh_scratch;
-        chunk_cap = rows;
-    } else if (idx_qh_scratch != nullptr && ((uintptr_t(idx_qh_scratch) & 15u) == 0u) &&
-               idx_qh_scratch_bytes >= 64ULL * row_qh_bytes) {
-        qh = idx_qh_scratch;
-        chunk_cap = int((idx_qh_scratch_bytes / row_qh_bytes) & ~size_t(63u));
-    } else {
-        constexpr size_t kMaxStoreBytes = 4ULL * 1024ULL * 1024ULL;
-        const size_t max_rows_store = std::max<size_t>(64ULL, (kMaxStoreBytes / row_qh_bytes) & ~size_t(63u));
-        chunk_cap = int(std::min<size_t>(rows_pad64, max_rows_store));
-        qh_lease = qsa_mpp_store().ensure_leased(size_t(chunk_cap) * row_qh_bytes, stream);
-        qh = qh_lease.ptr;
-        if (!qh) return false;
-    }
-
-    for (int row_off = 0; row_off < rows; row_off += chunk_cap) {
-        const int m = std::min(chunk_cap, rows - row_off);
-        const size_t m_pad64 = size_t((m + 63) & ~63);
-        const size_t q_sub_b = 4ULL * size_t(m) * size_t(idx_heads) * 128ULL;
-        const size_t qh_b = m_pad64 * row_qh_bytes;
-        const size_t sc_sub_b = out_elem_b * size_t(m) * size_t(score_stride);
-        const float* q_sub = idx_q + size_t(row_off) * size_t(idx_heads) * 128ULL;
-        void* score_sub = static_cast<uint8_t*>(score_out) + size_t(row_off) * size_t(score_stride) * out_elem_b;
-
-        Q4Args ap;
-        ap.p[0] = q_sub;
-        ap.p[4] = qh;
-        ap.n[2] = idx_heads;
-        ap.n[5] = m;
-        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_sub_b + qh_b, 0ULL);
-        }
-        const void* rp[2] = {q_sub, qh};
-        const gpu::metal::Access mp[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
-        const size_t sp[2] = {q_sub_b, qh_b};
-        run_qsa_mpp("q4_qsa_pack_idx_q", ap, stream, {grid_div(m_pad64, 8), uint32_t(idx_heads), 1u}, 256u,
-                    {rp, 2, true, nullptr, mp, sp});
+    auto launch_chunk = [](void* vctx, int row_off, int m, void* qh, size_t qh_b) {
+        auto& c = *static_cast<ScoreV3ChunkCtx*>(vctx);
+        const size_t sc_sub_b = c.out_elem_b * size_t(m) * size_t(c.score_stride);
+        void* score_sub = static_cast<uint8_t*>(c.score_out) + size_t(row_off) * size_t(c.score_stride) * c.out_elem_b;
 
         Q4Args as;
-        as.p[1] = idx_pool;
+        as.p[1] = c.idx_pool;
         as.p[2] = score_sub;
-        as.p[3] = at;
+        as.p[3] = c.at;
         as.p[4] = qh;
-        as.pos = (at || uniform_committed) ? pos : (pos + int64_t(row_off));
-        as.n[0] = score_stride;
-        as.n[1] = max_blocks;
-        as.n[2] = idx_heads;
-        as.n[3] = idx_dim;
-        as.n[4] = idx_block;
+        as.pos = (c.at || c.uniform_committed) ? c.pos : (c.pos + int64_t(row_off));
+        as.n[0] = c.score_stride;
+        as.n[1] = c.max_blocks;
+        as.n[2] = c.idx_heads;
+        as.n[3] = c.idx_dim;
+        as.n[4] = c.idx_block;
         as.n[5] = m;
-        as.n[6] = at ? row_off : 0;
-        as.n[7] = uniform_committed ? 1 : 0;
+        as.n[6] = c.at ? row_off : 0;
+        as.n[7] = c.uniform_committed ? 1 : 0;
 
         const void* rs[4]{};
         gpu::metal::Access ms[4]{};
         size_t ss[4]{};
         size_t nrs = 0;
-        rs[nrs] = qh;        ms[nrs] = gpu::metal::Access::R; ss[nrs++] = qh_b;
-        rs[nrs] = idx_pool;  ms[nrs] = gpu::metal::Access::R; ss[nrs++] = 0ULL;
-        rs[nrs] = score_sub; ms[nrs] = gpu::metal::Access::W; ss[nrs++] = sc_sub_b;
-        if (at) { rs[nrs] = at; ms[nrs] = gpu::metal::Access::R; ss[nrs++] = 8ULL; }
+        rs[nrs] = qh;         ms[nrs] = gpu::metal::Access::R; ss[nrs++] = qh_b;
+        rs[nrs] = c.idx_pool; ms[nrs] = gpu::metal::Access::R; ss[nrs++] = 0ULL;
+        rs[nrs] = score_sub;  ms[nrs] = gpu::metal::Access::W; ss[nrs++] = sc_sub_b;
+        if (c.at) { rs[nrs] = c.at; ms[nrs] = gpu::metal::Access::R; ss[nrs++] = 8ULL; }
 
         if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-            const uint64_t k_b = k_elem_b * uint64_t(max_blocks) * 128ULL;
-            const uint64_t fl = 2ULL * uint64_t(m) * uint64_t(max_blocks) * uint64_t(idx_heads) * 128ULL;
+            const uint64_t k_b = c.k_elem_b * uint64_t(c.max_blocks) * 128ULL;
+            const uint64_t fl = 2ULL * uint64_t(m) * uint64_t(c.max_blocks) * uint64_t(c.idx_heads) * 128ULL;
             strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, qh_b + k_b + sc_sub_b, fl);
         }
-        run_qsa_mpp(kname, as, stream, {grid_div(size_t(max_blocks), 64), grid_div(size_t(m), 64), 1u}, 128u,
+        run_qsa_mpp(c.kname, as, c.stream, {grid_div(size_t(c.max_blocks), 64), grid_div(size_t(m), 64), 1u}, 128u,
                     {rs, nrs, true, nullptr, ms, ss});
-    }
-    return true;
+    };
+
+    return q4_qsa_for_each_packed_idx_q_chunk(
+        idx_q, idx_heads, rows, stream, idx_qh_scratch, idx_qh_scratch_bytes, launch_chunk, &ctx);
 }
 
 namespace {
@@ -7901,6 +8122,18 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         : 0ULL;
     const int32_t* eff_merge_keys =
         (!has_cow && merge_keys != nullptr && sel_cap > 0 && ((uintptr_t(merge_keys) & 3u) == 0u)) ? merge_keys : nullptr;
+    const bool use_a10_nvfp4_v4 =
+        (fmt == QsaV3KvFmt::Nvfp4) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_nvfp4_can_use(qh, k_nvfp4, v_nvfp4, out, dim, n_head, n_kv, ring,
+                                                   has_cow ? pfx : nullptr);
+    const bool use_a10_q8_v4 =
+        (fmt == QsaV3KvFmt::Q8) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_q8_f16_can_use_q8(qh, kq8, vq8, out, dim, n_head, n_kv, ring,
+                                                       has_cow ? pfx : nullptr);
+    const bool use_a10_f16_v4 =
+        (fmt == QsaV3KvFmt::F16) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_q8_f16_can_use_f16(qh, keys, vals, out, dim, n_head, n_kv, ring,
+                                                        has_cow ? pfx : nullptr);
 
     for (int row_off = 0; row_off < rows; row_off += chunk_cap) {
         const int m_chunk = std::min(chunk_cap, rows - row_off);
@@ -7935,6 +8168,25 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         const size_t sp[2] = {q_sub_b, qh_b};
         run_qsa_mpp("q4_qsa_pack_q", ac, stream, {uint32_t(n_kv), grid_div(size_t(m_chunk), 8), 1}, 256,
                     {rp, 2, true, nullptr, mp, sp});
+
+        if (use_a10_nvfp4_v4) {
+            metal_detail::qsa_attend_a10_nvfp4_dispatch(qh, k_nvfp4, v_nvfp4, ids_sub, sel_cap, cnt_sub,
+                                                        out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
+                                                        has_cow ? pfx : nullptr, mkeys_sub);
+            continue;
+        }
+        if (use_a10_q8_v4) {
+            metal_detail::qsa_attend_a10_q8_dispatch(qh, kq8, vq8, ids_sub, sel_cap, cnt_sub,
+                                                     out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
+                                                     has_cow ? pfx : nullptr, mkeys_sub);
+            continue;
+        }
+        if (use_a10_f16_v4) {
+            metal_detail::qsa_attend_a10_f16_dispatch(qh, keys, vals, ids_sub, sel_cap, cnt_sub,
+                                                      out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
+                                                      mkeys_sub);
+            continue;
+        }
 
         ac.p[0] = nullptr;
         if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -8384,6 +8636,57 @@ bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16
     return metal_detail::q4_qsa_score_v3_raw(
         idx_q, idx_pool, pool_f16, score_u16, score_stride, max_blocks, idx_heads, idx_dim, idx_block, pos, rows,
         stream, at, uniform_committed, idx_qh_scratch, idx_qh_scratch_bytes, /*force_path=*/0);
+}
+
+bool q4_qsa_score_m3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at,
+                         bool uniform_committed) {
+    if (rows <= 0 || max_blocks <= 0) return true;
+    if (!idx_q || !idx_pool || !score_u16 || idx_dim != 128 || idx_heads < 1 || idx_heads > 16 ||
+        idx_block <= 0 || score_stride < max_blocks) {
+        return false;
+    }
+    if (((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) != 0u) return false;
+    if (!qsa_score_m3_u16_pso_ready_for(pool_f16)) return false;
+
+    const uint64_t k_elem_b = pool_f16 ? 2ULL : 4ULL;
+    const size_t q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
+    const size_t sc_b = 2ULL * size_t(rows) * size_t(score_stride);
+
+    Q4Args a;
+    a.p[0] = idx_q;
+    a.p[1] = idx_pool;
+    a.p[2] = score_u16;
+    a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = max_blocks;
+    a.n[2] = idx_heads;
+    a.n[3] = idx_dim;
+    a.n[4] = idx_block;
+    a.n[5] = rows;
+    a.n[6] = (((uintptr_t(score_u16) & 7u) == 0u) && ((score_stride & 3) == 0)) ? 1 : 0;
+    a.n[7] = uniform_committed ? 1 : 0;
+
+    const void* refs[4]{};
+    gpu::metal::Access modes[4]{};
+    size_t sizes[4]{};
+    size_t nr = 0;
+    refs[nr] = idx_q;     modes[nr] = gpu::metal::Access::R; sizes[nr++] = q_b;
+    refs[nr] = idx_pool;  modes[nr] = gpu::metal::Access::R; sizes[nr++] = 0ULL;
+    refs[nr] = score_u16; modes[nr] = gpu::metal::Access::W; sizes[nr++] = sc_b;
+    if (at) { refs[nr] = at; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 8ULL; }
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t k_b = k_elem_b * uint64_t(max_blocks) * 128ULL;
+        const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * 128ULL;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + k_b + sc_b, fl);
+    }
+    run(pool_f16 ? "q4_qsa_score_m3_32x32_f16_u16" : "q4_qsa_score_m3_32x32_u16", a, stream,
+        {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 32), 1u}, 128u,
+        {refs, nr, true, nullptr, modes, sizes});
+    return true;
 }
 
 bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,

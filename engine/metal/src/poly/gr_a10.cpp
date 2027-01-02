@@ -4,7 +4,10 @@
 #include "dense_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_mpp.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
+#include "quantized.hpp"
 #include "repack.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
@@ -22,8 +25,8 @@ namespace {
 
 constexpr const char* kLibName = "poly_gr_a10";
 constexpr const char* kSimtLibName = "poly_gr_a10_simt";
+constexpr const char* kSk24sgLibName = "poly_gr_a10_sk2_4sg";
 constexpr int kMaxRows = 32;
-constexpr int kMaxV1Rows = 16;
 constexpr int kMaxEmbd = 4096;
 constexpr int kMaxHcLr = 256;
 constexpr int kMaxDownNTiles = 32;
@@ -34,23 +37,24 @@ constexpr uint32_t kDownArriveStridePad = 32u;                                  
 
 constexpr size_t kXnHBytes           = size_t(kMaxRows) * 4ULL * size_t(kMaxEmbd) * 2ULL;        // 1024 KiB
 constexpr size_t kLoHBytes           = size_t(kMaxRows) * size_t(kMaxHcLr) * 2ULL;               // 16 KiB
-constexpr size_t kDownPartBytes      = size_t(kMaxDownNTiles) * size_t(kMaxDownSK) * 512ULL * 4ULL;// 512 KiB (same as v1; covers m16 & m32)
+constexpr size_t kDownPartBytes      = size_t(kMaxDownNTiles) * size_t(kMaxDownSK) * 512ULL * 4ULL;// 512 KiB (covers m16 & m32)
 constexpr size_t kDownArriveBytes    = size_t(kMaxDownNTiles) * sizeof(uint32_t);                // 128 B (default OFF)
 constexpr size_t kDownArriveBytesPad = size_t(kMaxV5DownTiles) * size_t(kDownArriveStridePad) * sizeof(uint32_t); // 2 KiB (PAD_ARRIVE=1)
 constexpr size_t kPartSsBytes        = size_t(kMaxRows) * 4ULL * size_t(kMaxEmbd / 128) * 4ULL;  // 16 KiB
 constexpr size_t kOutXhBytes         = size_t(kMaxRows) * size_t(kMaxEmbd) * 2ULL;               // 256 KiB
 
 std::atomic<int> g_override_gr_a10{-1};
-std::atomic<int> g_override_gr_a10_v3{-1};
-std::atomic<int> g_override_gr_a10_v3_norm{-1};
 std::atomic<int> g_override_gr_a10_v5{-1};
 std::atomic<int> g_override_gr_a10_pad_arrive{-1};
 std::atomic<int> g_override_gr_a10_v5_gz2{-1};
 std::atomic<int> g_override_gr_a10_down_inj_simt_k8{-1};
 std::atomic<int> g_override_gr_a10_widem{-1};
 std::atomic<int> g_override_gr_a10_sk_fuse{-1};
+std::atomic<int> g_override_gr_a10_sk2_4sg{-1};
 std::atomic<int> g_override_allow_xq{-1};
 std::atomic<bool> g_sk_fuse_ready_probed{false};
+std::atomic<bool> g_sk2_4sg_ready_probed{false};
+std::atomic<uint64_t> g_sk2_4sg_dispatch_count{0};
 std::atomic<int> g_override_gr_a10_bf16_up{-1};
 std::atomic<bool> g_bf16_up_ready_probed{false};
 
@@ -59,26 +63,6 @@ bool gr_a10_flag_on() noexcept {
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         const int v = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10");
-        return v < 0 ? true : (v != 0);
-    }();
-    return env_on;
-}
-
-bool gr_a10_v3_flag_on() noexcept {
-    const int ov = g_override_gr_a10_v3.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const int v = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V3");
-        return v < 0 ? true : (v != 0);
-    }();
-    return env_on;
-}
-
-bool gr_a10_v3_norm_flag_on() noexcept {
-    const int ov = g_override_gr_a10_v3_norm.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const int v = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_V3_NORM");
         return v < 0 ? true : (v != 0);
     }();
     return env_on;
@@ -150,6 +134,15 @@ bool gr_a10_sk_fuse_flag_on_impl() noexcept {
     return metal_detail::metal_tier_defaults_now().gr_a10_sk_fuse;
 }
 
+bool gr_a10_sk2_4sg_flag_on_impl() noexcept {
+    const int ov = g_override_gr_a10_sk2_4sg.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK2_4SG");
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::metal_tier_defaults_now().gr_a10_sk2_4sg;
+}
+
 bool gr_a10_bf16_up_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_bf16_up.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -161,11 +154,10 @@ bool gr_a10_bf16_up_flag_on_impl() noexcept {
 
 bool gr_a10_allow_xq_flag_on_impl() noexcept {
     const int ov = g_override_allow_xq.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov > 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_ALLOW_XQ") == 1;
-    }();
-    return env_on;
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_ALLOW_XQ");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gr_a10_allow_xq;
 }
 
 struct GrA10NormArgs {
@@ -518,19 +510,6 @@ bool gr_a10_ready() noexcept {
         try {
             std::string err;
             const auto& src = metal_detail::gr_a10_source();
-            return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_q8_0", err, false) != nullptr;
-        } catch (...) {
-            return false;
-        }
-    }();
-    return ok;
-}
-
-bool gr_a10_v3_ready() noexcept {
-    static const bool ok = [] {
-        try {
-            std::string err;
-            const auto& src = metal_detail::gr_a10_source();
             return strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_down_v3_fast_q8_0_m16", err, true) != nullptr;
         } catch (...) {
             return false;
@@ -719,6 +698,57 @@ bool gr_a10_sk_fuse_ready() noexcept {
     return ok;
 }
 
+bool gr_a10_sk2_4sg_ready() noexcept {
+    static const bool ok = [] {
+        g_sk2_4sg_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_a10_sk2_4sg_source();
+            auto* p_down = strata::poly::metal_detail::pipeline(
+                kSk24sgLibName, src.c_str(), "poly_a10_gr_down_inj_sk2_ksg8_k8", err, true);
+            auto* p_up = strata::poly::metal_detail::pipeline(
+                kSk24sgLibName, src.c_str(), "poly_a10_gr_up_v5_reduce_sk2_4sg_k8", err, true);
+            return p_down != nullptr && p_up != nullptr &&
+                   gpu::metal::max_threads(p_down) >= 256u &&
+                   gpu::metal::max_threads(p_up) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+constexpr const char* kSimtQ6kUpKernels[] = {
+    "poly_a10_gr_up_simt_q6_K_r1",
+    "poly_a10_gr_up_simt_q6_K_r2",
+    "poly_a10_gr_up_simt_q6_K_r3",
+    "poly_a10_gr_up_simt_q6_K_r4",
+    "poly_a10_gr_up_simt_q6_K_r5",
+    "poly_a10_gr_up_simt_q6_K_r6",
+    "poly_a10_gr_up_simt_q6_K_r7",
+    "poly_a10_gr_up_simt_q6_K_r8",
+    "poly_a10_gr_up_simt_q6_K_m8",
+};
+
+bool gr_a10_up_q6_k_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_a10_simt_source();
+            for (const char* k : kSimtQ6kUpKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(kSimtLibName, src.c_str(), k, err, true);
+                if (p == nullptr || gpu::metal::max_threads(p) < 256u) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool gr_a10_bf16_up_ready() noexcept {
     static const bool ok = [] {
         g_bf16_up_ready_probed.store(true, std::memory_order_release);
@@ -755,7 +785,13 @@ bool gr_a10_base_shape_fits(int w_down_type, int w_inj_type, const void* w_inj, 
     if (n_embd < 32 || n_embd > kMaxEmbd || (n_embd % 32) != 0) return false;
     if (w_down_type != 8) return false;
     if (w_up_type != 8) {
-        if (w_up_type != 30 || !metal_gr_a10_bf16_up_enabled()) return false;
+        if (w_up_type == 30) {
+            if (!metal_gr_a10_bf16_up_enabled()) return false;
+        } else if (w_up_type == 14) {
+            if ((hc_lr % 256) != 0) return false;
+        } else {
+            return false;
+        }
     }
     if (has_inject && w_inj != nullptr && w_inj_type != 8) return false;
     const int n_out = hc_lr + (has_inject ? hc : 0);
@@ -774,6 +810,11 @@ const std::string& gr_a10_simt_source() {
 
 const std::string& gr_a10_source() {
     static const std::string src = std::string("#define POLY_GR_A10_MPP 1\n") + gr_a10_simt_source();
+    return src;
+}
+
+const std::string& gr_a10_sk2_4sg_source() {
+    static const std::string src = read_source(STRATA_POLY_GR_A10_SK2_4SG_SOURCE);
     return src;
 }
 
@@ -842,6 +883,18 @@ bool gr_a10_allow_xq_flag_on() noexcept {
 
 bool gr_a10_sk_fuse_ready_probed() noexcept {
     return g_sk_fuse_ready_probed.load(std::memory_order_acquire);
+}
+
+bool gr_a10_sk2_4sg_flag_on() noexcept {
+    return gr_a10_sk2_4sg_flag_on_impl();
+}
+
+bool gr_a10_sk2_4sg_ready_probed() noexcept {
+    return g_sk2_4sg_ready_probed.load(std::memory_order_acquire);
+}
+
+uint64_t gr_a10_sk2_4sg_dispatch_count_for_test() noexcept {
+    return g_sk2_4sg_dispatch_count.load(std::memory_order_relaxed);
 }
 
 bool gr_a10_bf16_up_flag_on() noexcept {
@@ -1330,6 +1383,182 @@ void gr_a10_sk8_fuse_raw(const void* w_down, const void* w_inj, bool has_inject,
     }
 }
 
+void gr_a10_sk2_4sg_raw(const void* w_down, const void* w_inj, bool has_inject,
+                        const void* w_up, const void* xn_h, void* down_part,
+                        float* out_mixed, float* out_inj, void* out_xh,
+                        int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    constexpr int kSk = 2;
+    if (!w_down || !w_up || !xn_h || !down_part || !out_mixed) return;
+    if (hc != 4 || hc_lr != 256 || rows < 1 || rows > 16) return;
+    const int hc_dim = hc * n_embd;
+    if (n_embd < 32 || (n_embd % 32) != 0 || (hc_dim % 2048) != 0) return;
+
+    const bool need_inj = has_inject && (out_inj != nullptr);
+    const void* eff_w_inj = need_inj ? w_inj : nullptr;
+    if ((reinterpret_cast<uintptr_t>(w_down) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(w_up) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(down_part) & 15ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(xn_h) & 7ULL) != 0ULL) return;
+    if (eff_w_inj && (reinterpret_cast<uintptr_t>(eff_w_inj) & 15ULL) != 0ULL) return;
+
+    const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
+    const uint64_t down_rb = quant::row_bytes(8, hc_dim);
+    const uint64_t up_rb = quant::row_bytes(8, hc_lr);
+    const size_t w0_b = size_t(down_rb) * size_t(eff_w_inj ? hc_lr : n_out);
+    const size_t w1_b = eff_w_inj ? (size_t(down_rb) * size_t(hc)) : 0ULL;
+    const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+    const size_t part_b = size_t(kSk) * size_t(rows) * size_t(n_out) * sizeof(float);
+
+    g_sk2_4sg_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+
+    // Kernel 2: Atomic-free Split-K=2 (K_SG=8) Apple10 MPP Down (+Inject) -> L2-hot FP32 down_part
+    {
+        GrA10DownSk8PartArgs ad{};
+        ad.w_down = w_down;
+        ad.w_inj = eff_w_inj;
+        ad.xn_h = const_cast<void*>(xn_h);
+        ad.down_part = down_part;
+        ad.row_bytes = down_rb;
+        ad.hc_dim = hc_dim;
+        ad.hc_lr = hc_lr;
+        ad.hc = hc;
+        ad.rows = rows;
+        ad.has_inj = need_inj ? 1 : 0;
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                                        uint64_t(w0_b + w1_b + xn_b + part_b),
+                                        2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim));
+        }
+
+        const void* ptrs[4]{};
+        gpu::metal::Access modes[4]{};
+        size_t sizes[4]{};
+        size_t nres = 0;
+        ptrs[nres] = w_down; modes[nres] = gpu::metal::Access::R; sizes[nres++] = w0_b;
+        if (eff_w_inj) {
+            ptrs[nres] = eff_w_inj; modes[nres] = gpu::metal::Access::R; sizes[nres++] = w1_b;
+        }
+        ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+        ptrs[nres] = down_part; modes[nres] = gpu::metal::Access::W; sizes[nres++] = part_b;
+
+        const uint32_t n_tiles = uint32_t(hc_lr / 16 + (need_inj ? 1 : 0));
+        dispatch(kSk24sgLibName, gr_a10_sk2_4sg_source(), "poly_a10_gr_down_inj_sk2_ksg8_k8", ad, stream,
+                 {n_tiles, uint32_t(kSk), 1u}, 256u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    }
+
+    // Kernel 3: Prologue-fused Split-K=2 reduction + inline TG-0 out_inj + 4-SG aliased-TGSM MPP Up + gate-mean
+    {
+        const size_t up_b = size_t(up_rb) * size_t(hc_dim);
+        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+        const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+        const size_t inj_b = need_inj ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
+
+        GrA10UpReduceSk8Args au{};
+        au.w_up = w_up;
+        au.down_part = down_part;
+        au.xn_h = xn_h;
+        au.out_mixed = out_mixed;
+        au.out_xh = out_xh;
+        au.out_inj = need_inj ? out_inj : nullptr;
+        au.row_bytes = up_rb;
+        au.n_embd = n_embd;
+        au.hc_lr = hc_lr;
+        au.hc = hc;
+        au.rows = rows;
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                                        uint64_t(up_b + part_b + xn_b + out_b + xh_b + inj_b),
+                                        2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
+        }
+
+        const void* ptrs[6]{};
+        gpu::metal::Access modes[6]{};
+        size_t sizes[6]{};
+        size_t nres = 0;
+        ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
+        ptrs[nres] = down_part; modes[nres] = gpu::metal::Access::R; sizes[nres++] = part_b;
+        ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+        ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
+        if (out_xh) {
+            ptrs[nres] = out_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
+        }
+        if (need_inj) {
+            ptrs[nres] = out_inj; modes[nres] = gpu::metal::Access::W; sizes[nres++] = inj_b;
+        }
+
+        dispatch(kSk24sgLibName, gr_a10_sk2_4sg_source(), "poly_a10_gr_up_v5_reduce_sk2_4sg_k8", au, stream,
+                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 128u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    }
+}
+
+void gr_a10_up_simt_q6_k_raw(const void* w_up, const void* lo_h, const void* xn_h,
+                             float* out_mixed, void* out_xh,
+                             int n_embd, int hc_lr, int rows, void* stream) {
+    if (!w_up || !lo_h || !xn_h || !out_mixed) return;
+    if (n_embd <= 0 || hc_lr < 256 || (hc_lr % 256) != 0 || rows < 1 || rows > kMaxRows) return;
+    if ((reinterpret_cast<uintptr_t>(w_up) & 1ULL) != 0ULL) return;
+    if ((reinterpret_cast<uintptr_t>(lo_h) & 7ULL) != 0ULL) return;
+
+    const uint64_t up_rb = quant::row_bytes(14, hc_lr);
+    const int hc_dim = 4 * n_embd;
+
+    GrA10UpArgs au{};
+    au.w_up = w_up;
+    au.lo_h = const_cast<void*>(lo_h);
+    au.xn_h = xn_h;
+    au.out_mixed = out_mixed;
+    au.out_xh = out_xh;
+    au.row_bytes = up_rb;
+    au.n_embd = n_embd;
+    au.hc_lr = hc_lr;
+    au.rows = rows;
+
+    const size_t up_b = size_t(up_rb) * size_t(hc_dim);
+    const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
+    const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t xh_b = out_xh ? (2ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                                    uint64_t(up_b + lo_b + xn_b + out_b + xh_b),
+                                    2ULL * uint64_t(rows) * uint64_t(hc_dim) * uint64_t(hc_lr));
+    }
+
+    const void* ptrs[5]{};
+    gpu::metal::Access modes[5]{};
+    size_t sizes[5]{};
+    size_t nres = 0;
+    ptrs[nres] = w_up;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = up_b;
+    ptrs[nres] = lo_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = lo_b;
+    ptrs[nres] = xn_h;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = xn_b;
+    ptrs[nres] = out_mixed; modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_b;
+    if (out_xh) {
+        ptrs[nres] = out_xh; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
+    }
+
+    const uint32_t gx = uint32_t((n_embd + 15) / 16);
+    if (rows <= 8) {
+        static constexpr const char* kUpR[8] = {
+            "poly_a10_gr_up_simt_q6_K_r1", "poly_a10_gr_up_simt_q6_K_r2",
+            "poly_a10_gr_up_simt_q6_K_r3", "poly_a10_gr_up_simt_q6_K_r4",
+            "poly_a10_gr_up_simt_q6_K_r5", "poly_a10_gr_up_simt_q6_K_r6",
+            "poly_a10_gr_up_simt_q6_K_r7", "poly_a10_gr_up_simt_q6_K_r8",
+        };
+        dispatch(kSimtLibName, gr_a10_simt_source(), kUpR[rows - 1], au, stream,
+                 {gx, 1u, 1u}, 256u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    } else {
+        dispatch(kSimtLibName, gr_a10_simt_source(), "poly_a10_gr_up_simt_q6_K_m8", au, stream,
+                 {gx, uint32_t((rows + 7) / 8), 1u}, 256u,
+                 {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+    }
+}
+
 void gr_a10_up_bf16_mpp_raw(const void* w_up, const void* lo_h, const void* xn_h,
                             float* out_mixed, void* out_xh,
                             int n_embd, int hc_lr, int rows, void* stream) {
@@ -1395,25 +1624,6 @@ void metal_gr_a10_set_override(int v) noexcept {
     g_override_gr_a10.store(v, std::memory_order_relaxed);
 }
 
-bool metal_gr_a10_v3_enabled() noexcept {
-    if (!metal_gr_a10_enabled()) return false;
-    if (!gr_a10_v3_flag_on()) return false;
-    return gr_a10_v3_ready();
-}
-
-void metal_gr_a10_v3_set_override(int v) noexcept {
-    g_override_gr_a10_v3.store(v, std::memory_order_relaxed);
-}
-
-bool metal_gr_a10_v3_norm_enabled() noexcept {
-    if (!metal_gr_a10_v3_enabled()) return false;
-    return gr_a10_v3_norm_flag_on();
-}
-
-void metal_gr_a10_v3_norm_set_override(int v) noexcept {
-    g_override_gr_a10_v3_norm.store(v, std::memory_order_relaxed);
-}
-
 bool gr_a10_v5_enabled() noexcept {
     if (!metal_gr_a10_enabled()) return false;
     if (!gr_a10_v5_flag_on()) return false;
@@ -1470,6 +1680,20 @@ void metal_gr_a10_set_sk_fuse_override(int v) noexcept {
     g_override_gr_a10_sk_fuse.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gr_a10_sk2_4sg_enabled() noexcept {
+    if (!gr_a10_sk2_4sg_flag_on_impl()) return false;
+    if (!metal_gr_a10_enabled()) return false;
+    if (!metal_detail::is_apple10() || !metal_detail::coop_k4() ||
+        metal_detail::metal_force_m3_enabled()) {
+        return false;
+    }
+    return gr_a10_sk2_4sg_ready();
+}
+
+void metal_gr_a10_sk2_4sg_set_override(int v) noexcept {
+    g_override_gr_a10_sk2_4sg.store(v, std::memory_order_relaxed);
+}
+
 bool metal_gr_a10_bf16_up_enabled() noexcept {
     if (!metal_gr_a10_enabled()) return false;
     if (!gr_a10_bf16_up_flag_on_impl()) return false;
@@ -1510,19 +1734,12 @@ void warm_gr_a10_pipelines() {
         const auto& simt_src = metal_detail::gr_a10_simt_source();
         const auto& src = metal_detail::gr_a10_source();
         std::string err;
-        static constexpr const char* kV1SimtKernels[] = {
+        static constexpr const char* kNormSimtKernels[] = {
             "poly_a10_gr_norm_write_h_a0",
             "poly_a10_gr_norm_write_h_a1",
         };
-        for (const char* k : kV1SimtKernels) {
+        for (const char* k : kNormSimtKernels) {
             strata::poly::metal_detail::pipeline(kSimtLibName, simt_src.c_str(), k, err, false);
-        }
-        static constexpr const char* kV1MppKernels[] = {
-            "poly_a10_gr_down_q8_0",
-            "poly_a10_gr_up_q8_0",
-        };
-        for (const char* k : kV1MppKernels) {
-            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, false);
         }
         static constexpr const char* kV3SimtKernels[] = {
             "poly_a10_moe_combine_gr_write_ss_0",
@@ -1553,11 +1770,16 @@ void warm_gr_a10_pipelines() {
     if (gr_a10_sk_fuse_flag_on_impl()) {
         (void) gr_a10_sk_fuse_ready();
     }
+    if (gr_a10_sk2_4sg_flag_on_impl() && metal_detail::is_apple10() &&
+        metal_detail::coop_k4() && !metal_detail::metal_force_m3_enabled()) {
+        (void) gr_a10_sk2_4sg_ready();
+    }
     if (gr_a10_bf16_up_flag_on_impl()) {
         (void) gr_a10_bf16_up_ready();
     }
     if (gr_a10_down_inj_simt_k8_flag_on_impl()) {
         (void) gr_a10_simt_k8_ready();
+        (void) gr_a10_up_q6_k_ready();
     }
     if (gr_a10_widem_flag_on_impl()) {
         (void) gr_a10_widem_ready();
@@ -1579,25 +1801,14 @@ bool metal_gr_a10_fits(int w_down_type, int w_inj_type, const void* w_inj, bool 
     if (!gr_a10_base_shape_fits(w_down_type, w_inj_type, w_inj, has_inject, w_up_type, n_embd, hc, hc_lr)) {
         return false;
     }
-    const int hc_dim = hc * n_embd;
-    const bool wide_rows =
-        metal_gr_a10_v3_enabled() ||
-        ((gr_a10_v5_enabled() ||
-          ((metal_gr_a10_down_inj_simt_k8_enabled() || metal_gr_a10_widem_enabled()) && gr_a10_v5_ready())) &&
-         (hc_lr % 16) == 0 && hc_dim >= 256 && (hc_dim % 256) == 0);
-    if (wide_rows) {
-        if (rows < 1 || rows > kMaxRows) return false;
-    } else {
-        if (rows < 4 || rows > kMaxV1Rows) return false;
-    }
-    return true;
+    return rows >= 1 && rows <= kMaxRows;
 }
 
 bool metal_gr_a10_moe_combine_gr_write_ss(float* r_io, const float* sh_fo, const float* sg,
                                           const float* moe_d, const float* moe_w, const float* prev_inj,
                                           float* tap_dst, int64_t tap_stride,
                                           int n_embd, int n_used, int hc, int rows, void* stream) {
-    if (!metal_gr_a10_v3_norm_enabled()) return false;
+    if (!metal_gr_a10_enabled()) return false;
     if (!r_io || !sh_fo || !sg || !moe_d || !moe_w || !prev_inj) return false;
     if (hc != 4 || n_embd < 128 || n_embd > kMaxEmbd || (n_embd % 128) != 0) return false;
     if (rows < 1 || rows > kMaxRows || n_used < 1 || n_used > 32) return false;
@@ -1654,7 +1865,9 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     }
 
     const bool up_bf16 = (w_up_type == 30);
+    const bool up_q6k  = (w_up_type == 14);
     if (up_bf16 && (reinterpret_cast<uintptr_t>(w_up) & 7ULL) != 0ULL) return false;
+    if (up_q6k && ((reinterpret_cast<uintptr_t>(w_up) & 1ULL) != 0ULL || !gr_a10_up_q6_k_ready())) return false;
 
     const int hc_dim = hc * n_embd;
     const uint64_t down_row_bytes = quant::row_bytes(8, hc_dim);
@@ -1673,10 +1886,10 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     if (!fmt_supported(fmt_down) || !fmt_supported(fmt_up) || (need_inj && !fmt_supported(fmt_inj))) {
         return false;
     }
-    if (up_bf16 && fmt_up != PlanarPackFormat::None) return false;
+    if ((up_bf16 || up_q6k) && fmt_up != PlanarPackFormat::None) return false;
 
     const bool down_k8 = (fmt_down == PlanarPackFormat::Q8_0_K8);
-    const bool up_k8 = !up_bf16 && (fmt_up == PlanarPackFormat::Q8_0_K8);
+    const bool up_k8 = !up_bf16 && !up_q6k && (fmt_up == PlanarPackFormat::Q8_0_K8);
     const bool inj_k8 = need_inj && (fmt_inj == PlanarPackFormat::Q8_0_K8);
     const bool any_k8 = down_k8 || up_k8 || inj_k8;
 
@@ -1692,7 +1905,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     if (simt_standalone) {
         if (rows > kSimtK8MaxRows || use_cached_part_ss) return false;
-        if (up_bf16 || !down_k8 || !up_k8 || (need_inj && !inj_k8)) return false;
+        if (up_bf16 || up_q6k || !down_k8 || !up_k8 || (need_inj && !inj_k8)) return false;
         auto& sc = gr_simt_k8_scratch();
         if (!sc.ensure(stream) || !sc.xn_h || !sc.lo_h || !sc.out_xh) return false;
         metal_detail::gr_a10_norm_write_h_raw(
@@ -1717,12 +1930,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
         metal_gr_a10_down_inj_simt_k8_enabled() || metal_gr_a10_widem_enabled();
     const bool use_v5 = want_v5 && v5_shape_ok && gr_a10_v5_ready();
     if (any_k8 && !use_v5) {
-        // Never misread TileQ8_0_K8 weights via raw Q8_0 v1/v3 kernels.
-        return false;
-    }
-
-    const bool use_v3 = metal_gr_a10_v3_enabled();
-    if (!use_v5 && !use_v3 && (rows < 4 || rows > kMaxV1Rows)) {
+        // Never misread TileQ8_0_K8 weights via raw Q8_0 v3 kernels.
         return false;
     }
 
@@ -1754,7 +1962,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
 
     // Kernel 1: RMSNorm (+ optional residual write) -> sc.xn_h (1-dispatch norm UNCHANGED for v3 & v5)
     const bool use_apply_norm =
-        use_cached_part_ss && !apply && metal_gr_a10_v3_norm_enabled() &&
+        use_cached_part_ss && !apply &&
         (n_embd % 128) == 0 && n_embd <= kMaxEmbd;
     if (use_apply_norm) {
         metal_detail::gr_a10_apply_norm_h_raw(
@@ -1764,11 +1972,42 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             r_io, block_out, prev_inject, w_norm, sc.xn_h, n_embd, rows, eps, stream);
     }
 
+    // Opt-in atomic-free Split-K=2 (K_SG=8) Apple10 MPP Down+Inject + 4-SG Aliased-TGSM Up
+    // (STRATA_METAL_GR_A10_SK2_4SG=1, default OFF). Evaluate shape/format/alignment guards before
+    // metal_gr_a10_sk2_4sg_enabled() so ineligible calls never trigger lazy PSO compilation.
+    void* const dst_xh = out_xh_ptr ? sc.out_xh : nullptr;
+    constexpr int kSk2K = 2;
+    const size_t sk2_part_bytes =
+        size_t(kSk2K) * size_t(rows) * size_t(n_out) * sizeof(float);
+    const bool sk2_4sg_eligible =
+        rows >= 7 && rows <= 16 &&
+        down_k8 && up_k8 && (!need_inj || inj_k8) &&
+        hc == 4 && hc_lr == 256 &&
+        (hc_dim % 2048) == 0 &&
+        sk2_part_bytes <= kDownPartBytes &&
+        (reinterpret_cast<uintptr_t>(w_down) & 15ULL) == 0ULL &&
+        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) == 0ULL &&
+        (!need_inj || (reinterpret_cast<uintptr_t>(v5_w_inj) & 15ULL) == 0ULL) &&
+        (reinterpret_cast<uintptr_t>(sc.down_part) & 15ULL) == 0ULL &&
+        (reinterpret_cast<uintptr_t>(sc.xn_h) & 7ULL) == 0ULL;
+    const bool use_sk2_4sg = sk2_4sg_eligible && metal_gr_a10_sk2_4sg_enabled();
+
+    if (use_sk2_4sg) {
+        metal_detail::gr_a10_sk2_4sg_raw(
+            w_down, eff_w_inj, need_inj, w_up,
+            sc.xn_h, sc.down_part, out_mixed, eff_out_inj, dst_xh,
+            n_embd, hc, hc_lr, rows, stream);
+        if (out_xh_ptr) *out_xh_ptr = dst_xh;
+        if (out_xq != nullptr) {
+            kernels::native_quantize_q8_1(out_mixed, out_xq, n_embd, rows, stream);
+        }
+        return true;
+    }
+
     // Opt-in atomic-free Split-K (sk=8) Apple10 MPP Down+Inject + Prologue-Fused Up (STRATA_METAL_GR_A10_SK_FUSE=1).
     // Strictly gated to rows in [9, 16] so M <= 8 stays byte-identical on prod SIMT down+up;
     // evaluate shape/format/alignment guards before metal_gr_a10_sk_fuse_enabled() so ineligible calls
     // never trigger lazy PSO compilation.
-    void* const dst_xh = out_xh_ptr ? sc.out_xh : nullptr;
     constexpr int kSkFuseK = 8;
     const size_t sk_fuse_part_bytes =
         size_t(kSkFuseK) * size_t(rows) * size_t(n_out) * sizeof(float);
@@ -1801,7 +2040,7 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
     const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
     const size_t inj_b = need_inj ? (4ULL * size_t(rows) * size_t(hc)) : 0ULL;
-    const size_t split_elems = (!use_gz2 && (use_v5 || use_v3) && rows > 16) ? 512ULL : 256ULL;
+    const size_t split_elems = (!use_gz2 && rows > 16) ? 512ULL : 256ULL;
     const size_t part_b = (sk > 1)
                               ? (size_t(use_gz2 ? (2 * n_tiles) : n_tiles) * size_t(sk) * split_elems * 4ULL)
                               : 0ULL;
@@ -1926,17 +2165,19 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
             ptrs[nres] = sc.down_part;    modes[nres] = gpu::metal::Access::RW; sizes[nres++] = part_b;
             ptrs[nres] = down_arrive_ptr; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = arr_b;
         }
-        const char* down_k = use_v3
-                                 ? (rows > 16 ? "poly_a10_gr_down_v3_fast_q8_0_m32" : "poly_a10_gr_down_v3_fast_q8_0_m16")
-                                 : "poly_a10_gr_down_q8_0";
+        const char* down_k =
+            rows > 16 ? "poly_a10_gr_down_v3_fast_q8_0_m32" : "poly_a10_gr_down_v3_fast_q8_0_m16";
         metal_detail::dispatch(kLibName, metal_detail::gr_a10_source(), down_k, ad, stream,
                                {uint32_t(n_tiles), uint32_t(sk), 1u}, 128u,
-                               {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/use_v3);
+                               {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
     }
 
-    // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 / BF16 up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
+    // Kernel 3: Single-dispatch 4-stream Q8_0 / TileQ8_0_K8 / BF16 / Q6_K up + gate-mean -> out_mixed (+ optional direct FP16 out_xh)
     if (up_bf16) {
         metal_detail::gr_a10_up_bf16_mpp_raw(
+            w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
+    } else if (up_q6k) {
+        metal_detail::gr_a10_up_simt_q6_k_raw(
             w_up, sc.lo_h, sc.xn_h, out_mixed, dst_xh, n_embd, hc_lr, rows, stream);
     } else {
         const bool use_widem_up =
@@ -1995,12 +2236,12 @@ bool metal_gr_a10_read(int w_down_type, const void* w_down,
                                    ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8_gz2" : "poly_a10_gr_up_v5_q8_0_gz2")
                                    : (use_v5
                                           ? (up_k8 ? "poly_a10_gr_up_v5_q8_k8" : "poly_a10_gr_up_v5_q8_0")
-                                          : (use_v3 ? "poly_a10_gr_up_v3a_q8_0" : "poly_a10_gr_up_q8_0"));
-            const uint32_t up_threads = (use_v5 || use_v3) ? 256u : 128u;
+                                          : "poly_a10_gr_up_v3a_q8_0");
+            const uint32_t up_threads = 256u;
             const uint32_t up_gz = use_gz2 ? 2u : 1u;
             metal_detail::dispatch(kLibName, metal_detail::gr_a10_source(), up_k, au, stream,
                                    {uint32_t((n_embd + 15) / 16), 1u, up_gz}, up_threads,
-                                   {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/(use_v5 || use_v3));
+                                   {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
         }
     }
 

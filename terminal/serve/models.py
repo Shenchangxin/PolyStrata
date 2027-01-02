@@ -17,7 +17,9 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import json
+import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +43,8 @@ BACKENDS = {
     "inkling2_loop": "inkling2_loop",
     "inkling2": "inkling2_loop",   # Unsloth's top-level files: the same engine (inkling2.cpp)
     "nemochonk": "nemochonk",      # Mistral 5 Nano (NemoChonk): strata-poly's Nemochonk engine
+    "muse-glimmer": "muse-glimmer",
+    "muse_glimmer": "muse-glimmer",
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
@@ -149,18 +153,22 @@ def describe(config: Path) -> dict | None:
         return None
     args = [str(a) for a in cfg["args"]]
     cwd = Path(cfg.get("cwd") or ROOT)
-    # A hand-set --shard or --ple-gguf overrides the generated paths at startup (server.engine_args).
+    # Use the same overrides for the model files and context as at startup (server.engine_args).
     file_args = user_args.merge(args, user_args.capture(cfg)) if cfg.get("user_args") else args
     model = _arg(file_args, "--model") or _arg(file_args, "--native")
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
-    ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
+    ctx = _arg(file_args, "--max-context") or _arg(file_args, "--ctx")
+    try:
+        context = int(ctx) if ctx and ctx.isdigit() else None
+    except ValueError:  # Some digit strings (e.g. superscripts) cannot be read by int().
+        context = None
     e = {
         "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
         "config": str(config),
         "display_name": None, "backend": "qwen4exp", "path": str(path) if path else None,
         "quantization": None, "params_total": None, "params_active": None,
-        "context": int(ctx) if ctx and str(ctx).isdigit() else None,
+        "context": context,
         "multimodal": bool(cfg.get("vision")),
         "aliases": _aliases(cfg.get("aliases")),
         "mtp": bool(_arg(args, "--draft-model")) and "--no-draft" not in args,
@@ -202,23 +210,73 @@ def describe(config: Path) -> dict | None:
     return e
 
 
+_PROTECTED_OVERRIDE_KEYS = frozenset({"id", "config", "status", "problem"})
+
+
+def _dir_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def discover_dirs(roots: Sequence[Path]) -> list[dict]:
+    """Read-only model discovery across directories in priority order (first dir wins).
+
+    Within each directory, newer ``strata-*.json`` files win over older ones with the same id
+    (tie-broken deterministically by filename). ``models.json`` overrides are merged across
+    directories with higher-priority directories winning on conflicting keys.
+    """
+    deduped: list[Path] = []
+    seen_dirs: set[str] = set()
+    for raw_root in roots:
+        root = Path(raw_root)
+        key = _dir_key(root)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            deduped.append(root)
+
+    merged_overrides: dict[str, dict] = {}
+    for root in reversed(deduped):
+        try:
+            extra = json.loads((root / "models.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(extra, dict):
+            continue
+        for model_id, fields in extra.items():
+            if not isinstance(fields, dict):
+                continue
+            target = merged_overrides.setdefault(model_id, {})
+            for k, v in fields.items():
+                if k not in _PROTECTED_OVERRIDE_KEYS:
+                    target[k] = v
+
+    out: dict[str, dict] = {}
+    for root in deduped:
+        if not root.is_dir():
+            continue
+        candidates: list[tuple[float, Path]] = []
+        for p in root.glob("strata-*.json"):
+            if p.name.endswith(".shared-settings.json"):
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((mtime, p))
+        candidates.sort(key=lambda item: (-item[0], item[1].name))
+        for _mtime, p in candidates:
+            e = describe(p)
+            if e is None or e["id"] in out:
+                continue
+            more = merged_overrides.get(e["id"])
+            if more:
+                e.update(more)
+            out[e["id"]] = e
+    return sorted(out.values(), key=lambda e: e["id"])
+
+
 def discover(root: Path = ROOT) -> list[dict]:
     """Every model of the installation, by name.  Two configs of one name: the newer file is the model."""
-    root = Path(root)
-    try:
-        extra = json.loads((root / "models.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        extra = {}
-    out: dict[str, dict] = {}
-    for p in sorted(root.glob("strata-*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        e = describe(p)
-        if e is None or e["id"] in out:
-            continue
-        more = extra.get(e["id"]) if isinstance(extra, dict) else None
-        if isinstance(more, dict):
-            e.update({k: v for k, v in more.items() if k not in ("id", "config", "status", "problem")})
-        out[e["id"]] = e
-    return sorted(out.values(), key=lambda e: e["id"])
+    return discover_dirs([Path(root)])
 
 
 def find(models: list[dict], name: str) -> dict | None:

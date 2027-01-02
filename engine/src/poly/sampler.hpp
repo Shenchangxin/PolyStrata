@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
 #ifndef STRATA_POLY_SAMPLER_STANDALONE
 #include "engine.hpp"
@@ -10,6 +11,7 @@
 #include "../../metal/src/poly/hw_topo.hpp"
 #endif
 #include "gpu_topk.hpp"
+#include "tree_leviathan.hpp"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -235,12 +237,12 @@ public:
 
     static bool fast_topp_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SAMPLER_STANDALONE)
-        static const int env = metal_detail::parse_optional_bool_str(std::getenv("STRATA_POLY_FAST_TOPP"));
+        static const int env = metal_detail::parse_optional_bool_str(strata::poly::env::env_str("STRATA_POLY_FAST_TOPP"));
         return metal_detail::resolve_metal_bool_override(env, metal_detail::metal_tier_defaults_now().fast_topp);
 #else
         static const int env = []() noexcept {
-            const char* v = std::getenv("STRATA_POLY_FAST_TOPP");
-            if (!v || !*v) return -1;
+            const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_FAST_TOPP");
+            if (!v) return -1;
             return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
         }();
         if (env >= 0) return env != 0;
@@ -320,7 +322,120 @@ public:
         return true;
     }
 
+    /// Exact lossless multi-sibling residual Tree-Leviathan verification (TVD == 0).
+    /// Verifies ordered sibling drafts `(sib_toks[0..n_sibs-1], sib_props[0..n_sibs-1])` sequentially against
+    /// the running residual target distribution built from `logits` (with full grammar_mask / penalties / filters).
+    ResidualVerifyResult verify_leviathan_siblings(const float* logits, int n_vocab, const Sampling& s,
+                                                   const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                                   const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                   int n_sibs, const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        if (!build_target_dist(logits, n_vocab, s, history, greedy_tok, grammar_mask)) {
+            const double one = 1.0;
+            return verify_residual_siblings_dist(&greedy_tok, &one, 1, n_vocab, sib_toks, sib_props, n_sibs, rng);
+        }
+        return verify_leviathan_siblings_built(n_vocab, rng, sib_toks, sib_props, n_sibs);
+    }
+
+    /// Lossless O(64) fast path for verify_leviathan_siblings() over GPU exact top-64 candidates.
+    /// Returns true and writes `res_out` when the strict boundary certificate holds; returns false without
+    /// touching `rng` so the caller can fall back transparently to full-vocab logits.
+    bool try_verify_leviathan_siblings_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s,
+                                                 const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                                 const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                 int n_sibs, ResidualVerifyResult& res_out,
+                                                 const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        bool dist_ready = false;
+        if (!try_build_target_dist_from_topk(tk, n_vocab, s, history, greedy_tok, dist_ready, grammar_mask))
+            return false;
+        if (!dist_ready) {
+            const double one = 1.0;
+            res_out = verify_residual_siblings_dist(&greedy_tok, &one, 1, n_vocab, sib_toks, sib_props, n_sibs, rng);
+            return true;
+        }
+        res_out = verify_leviathan_siblings_built(n_vocab, rng, sib_toks, sib_props, n_sibs);
+        return true;
+    }
+
+    /// Exact multi-sibling lossless residual rejection sampling (SpecInfer Theorem 4.2, TVD == 0).
+    /// Evaluates siblings `j = 0..n_children-1` sequentially in chronological draw order against evolving
+    /// normalized residual distributions `cur_p_{j+1} = norm(max(0, cur_p_j - q_j))`.
+    /// When `n_children == 1`, executes bit-identically to `verify_leviathan()`.
+    /// When `n_children <= 0`, draws directly from the exact target distribution `p_` (`accepted_child_idx = -1`).
+    bool verify_leviathan_siblings(const float* logits, int n_vocab, const Sampling& s,
+                                   const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                   const int32_t* child_tokens, const int32_t* const* child_q_ids,
+                                   const float* const* child_q_p, const int* child_q_n, int n_children,
+                                   int32_t& tok_out, int& accepted_child_idx,
+                                   const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        if (!build_target_dist(logits, n_vocab, s, history, greedy_tok, grammar_mask)) {
+            tok_out = greedy_tok;
+            accepted_child_idx = -1;
+            if (child_tokens && n_children > 0) {
+                for (int j = 0; j < n_children; ++j) {
+                    if (child_tokens[j] == greedy_tok) {
+                        accepted_child_idx = j;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return verify_leviathan_siblings_built(n_vocab, rng, child_tokens, child_q_ids, child_q_p, child_q_n,
+                                               n_children, tok_out, accepted_child_idx);
+    }
+
+    /// Lossless O(64) fast path for `verify_leviathan_siblings()` over GPU exact top-64 candidates.
+    /// Returns true and writes `tok_out` / `accepted_out` / `accepted_child_idx` with bit-identical RNG
+    /// consumption to `verify_leviathan_siblings()` whenever the strict boundary certificate holds; returns false
+    /// without touching `rng` to trigger transparent full-vocab fallback.
+    bool try_verify_leviathan_siblings_from_topk(const TopKRow& tk, int n_vocab, const Sampling& s,
+                                                 const std::vector<int32_t>& history, std::mt19937_64& rng,
+                                                 const int32_t* child_tokens, const int32_t* const* child_q_ids,
+                                                 const float* const* child_q_p, const int* child_q_n, int n_children,
+                                                 int32_t& tok_out, bool& accepted_out, int& accepted_child_idx,
+                                                 const int32_t* grammar_mask = nullptr) {
+        int32_t greedy_tok = 0;
+        bool dist_ready = false;
+        if (!try_build_target_dist_from_topk(tk, n_vocab, s, history, greedy_tok, dist_ready, grammar_mask))
+            return false;
+        if (!dist_ready) {
+            tok_out = greedy_tok;
+            accepted_child_idx = -1;
+            if (child_tokens && n_children > 0) {
+                for (int j = 0; j < n_children; ++j) {
+                    if (child_tokens[j] == greedy_tok) {
+                        accepted_child_idx = j;
+                        break;
+                    }
+                }
+            }
+            accepted_out = (accepted_child_idx >= 0);
+            return true;
+        }
+        accepted_out = verify_leviathan_siblings_built(n_vocab, rng, child_tokens, child_q_ids, child_q_p, child_q_n,
+                                                       n_children, tok_out, accepted_child_idx);
+        return true;
+    }
+
 private:
+    ResidualVerifyResult verify_leviathan_siblings_built(int n_vocab, std::mt19937_64& rng,
+                                                         const int32_t* sib_toks, const TreeNodeProposal* sib_props,
+                                                         int n_sibs) {
+        constexpr int kStackIds = 128;
+        int32_t ids_stack[kStackIds];
+        std::vector<int32_t> ids_heap;
+        const int n_cand = static_cast<int>(cand_.size());
+        int32_t* ids = ids_stack;
+        if (n_cand > kStackIds) {
+            ids_heap.resize(static_cast<size_t>(n_cand));
+            ids = ids_heap.data();
+        }
+        for (int i = 0; i < n_cand; ++i) ids[i] = static_cast<int32_t>(cand_[static_cast<size_t>(i)].id);
+        return verify_residual_siblings_dist(ids, p_.data(), n_cand, n_vocab, sib_toks, sib_props, n_sibs, rng);
+    }
     bool verify_leviathan_built(int n_vocab, std::mt19937_64& rng, int32_t draft_token,
                                 const int32_t* q_ids, const float* q_p, int q_n, int32_t& tok_out) {
         // Normalize proposal distribution q in double precision (merging any duplicate ids).
@@ -331,6 +446,7 @@ private:
         int q_cnt = 0;
         double q_sum = 0.0;
         bool use_q_map = false;
+        uint32_t q_gen = 0u;
         int32_t q_min_id = INT32_MAX, q_max_id = -1;
 
         if (q_ids != nullptr && q_p != nullptr && q_n > 0) {
@@ -359,13 +475,23 @@ private:
                 }
             } else {
                 use_q_map = true;
-                q_map_.clear();
+                q_gen = next_vocab_stamp((size_t) n_vocab);
+                if (q_prob_.size() < (size_t) n_vocab) q_prob_.resize((size_t) n_vocab);
+                q_touched_.clear();
+                uint32_t* stamp = topk_stamp_.data();
+                double* qprob = q_prob_.data();
                 for (int j = 0; j < q_n; ++j) {
                     const int32_t id = q_ids[j];
                     const float qp = q_p[j];
                     if (id < 0 || id >= n_vocab || !(qp > 0.f) || !std::isfinite(qp)) continue;
                     q_sum += (double) qp;
-                    q_map_[id] += (double) qp;
+                    if (stamp[(size_t) id] != q_gen) {
+                        stamp[(size_t) id] = q_gen;
+                        qprob[(size_t) id] = (double) qp;
+                        q_touched_.push_back(id);
+                    } else {
+                        qprob[(size_t) id] += (double) qp;
+                    }
                     if (id < q_min_id) q_min_id = id;
                     if (id > q_max_id) q_max_id = id;
                 }
@@ -385,7 +511,8 @@ private:
         } else {
             const double inv_q = 1.0 / q_sum;
             if (use_q_map) {
-                for (auto& kv : q_map_) kv.second *= inv_q;
+                double* qprob = q_prob_.data();
+                for (const int32_t id : q_touched_) qprob[(size_t) id] *= inv_q;
             } else {
                 for (int m = 0; m < q_cnt; ++m) q_small_p[m] *= inv_q;
             }
@@ -401,8 +528,9 @@ private:
         }
         double q_d = 0.0;
         if (use_q_map) {
-            auto it = q_map_.find(draft_token);
-            if (it != q_map_.end()) q_d = it->second;
+            if (draft_token >= 0 && draft_token < n_vocab && topk_stamp_[(size_t) draft_token] == q_gen) {
+                q_d = q_prob_[(size_t) draft_token];
+            }
         } else {
             for (int m = 0; m < q_cnt; ++m) {
                 if (q_small_id[m] == draft_token) {
@@ -446,12 +574,13 @@ private:
                 res_sum += r;
             }
         } else {
+            const uint32_t* stamp = topk_stamp_.data();
+            const double* qprob = q_prob_.data();
             for (size_t i = 0; i < cand_.size(); ++i) {
                 const int32_t id = cand_[i].id;
                 double qx = 0.0;
-                if (id >= q_min_id && id <= q_max_id) {
-                    auto it = q_map_.find(id);
-                    if (it != q_map_.end()) qx = it->second;
+                if (id >= q_min_id && id <= q_max_id && stamp[(size_t) id] == q_gen) {
+                    qx = qprob[(size_t) id];
                 }
                 const double r = std::max(0.0, p_[i] - qx);
                 res_[i] = r;
@@ -466,6 +595,211 @@ private:
         }
 
         const double target = std::generate_canonical<double, 53>(rng) * res_sum;
+        double cum = 0.0;
+        size_t pick_idx = 0;
+        size_t last_pos = 0;
+        bool picked = false;
+        for (size_t i = 0; i < res_.size(); ++i) {
+            if (res_[i] > 0.0) {
+                last_pos = i;
+                cum += res_[i];
+                if (!picked && target < cum) {
+                    pick_idx = i;
+                    picked = true;
+                    break;
+                }
+            }
+        }
+        tok_out = cand_[picked ? pick_idx : last_pos].id;
+        return false;
+    }
+
+    bool verify_leviathan_siblings_built(int n_vocab, std::mt19937_64& rng, const int32_t* child_tokens,
+                                         const int32_t* const* child_q_ids, const float* const* child_q_p,
+                                         const int* child_q_n, int n_children, int32_t& tok_out,
+                                         int& accepted_child_idx) {
+        accepted_child_idx = -1;
+        if (n_children <= 0 || child_tokens == nullptr) {
+            tok_out = cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
+            return false;
+        }
+
+        constexpr int kSmallQ = 32;
+        int32_t q_small_id[kSmallQ];
+        double q_small_p[kSmallQ];
+
+        cur_p_.assign(p_.begin(), p_.end());
+        res_.resize(cand_.size());
+        bool have_unnorm_res = false;
+        double last_res_sum = 0.0;
+
+        for (int j = 0; j < n_children; ++j) {
+            const int32_t draft_token = child_tokens[j];
+            const int32_t* q_ids = child_q_ids ? child_q_ids[j] : nullptr;
+            const float* q_p = child_q_p ? child_q_p[j] : nullptr;
+            const int q_n = child_q_n ? child_q_n[j] : 0;
+
+            int q_cnt = 0;
+            double q_sum = 0.0;
+            bool use_q_map = false;
+            uint32_t q_gen = 0u;
+            int32_t q_min_id = INT32_MAX, q_max_id = -1;
+
+            if (q_ids != nullptr && q_p != nullptr && q_n > 0) {
+                if (q_n <= kSmallQ) {
+                    for (int m = 0; m < q_n; ++m) {
+                        const int32_t id = q_ids[m];
+                        const float qp = q_p[m];
+                        if (id < 0 || id >= n_vocab || !(qp > 0.f) || !std::isfinite(qp)) continue;
+                        q_sum += (double) qp;
+                        int at = -1;
+                        for (int k = 0; k < q_cnt; ++k) {
+                            if (q_small_id[k] == id) {
+                                at = k;
+                                break;
+                            }
+                        }
+                        if (at >= 0) {
+                            q_small_p[at] += (double) qp;
+                        } else {
+                            q_small_id[q_cnt] = id;
+                            q_small_p[q_cnt] = (double) qp;
+                            ++q_cnt;
+                            if (id < q_min_id) q_min_id = id;
+                            if (id > q_max_id) q_max_id = id;
+                        }
+                    }
+                } else {
+                    use_q_map = true;
+                    q_gen = next_vocab_stamp((size_t) n_vocab);
+                    if (q_prob_.size() < (size_t) n_vocab) q_prob_.resize((size_t) n_vocab);
+                    q_touched_.clear();
+                    uint32_t* stamp = topk_stamp_.data();
+                    double* qprob = q_prob_.data();
+                    for (int m = 0; m < q_n; ++m) {
+                        const int32_t id = q_ids[m];
+                        const float qp = q_p[m];
+                        if (id < 0 || id >= n_vocab || !(qp > 0.f) || !std::isfinite(qp)) continue;
+                        q_sum += (double) qp;
+                        if (stamp[(size_t) id] != q_gen) {
+                            stamp[(size_t) id] = q_gen;
+                            qprob[(size_t) id] = (double) qp;
+                            q_touched_.push_back(id);
+                        } else {
+                            qprob[(size_t) id] += (double) qp;
+                        }
+                        if (id < q_min_id) q_min_id = id;
+                        if (id > q_max_id) q_max_id = id;
+                    }
+                }
+            }
+
+            if (!(q_sum > 0.0) || !std::isfinite(q_sum)) {
+                use_q_map = false;
+                q_cnt = 0;
+                if (draft_token >= 0 && draft_token < n_vocab) {
+                    q_small_id[0] = draft_token;
+                    q_small_p[0] = 1.0;
+                    q_cnt = 1;
+                    q_min_id = q_max_id = draft_token;
+                }
+            } else {
+                const double inv_q = 1.0 / q_sum;
+                if (use_q_map) {
+                    double* qprob = q_prob_.data();
+                    for (const int32_t id : q_touched_) qprob[(size_t) id] *= inv_q;
+                } else {
+                    for (int k = 0; k < q_cnt; ++k) q_small_p[k] *= inv_q;
+                }
+            }
+
+            double p_d = 0.0;
+            for (size_t i = 0; i < cand_.size(); ++i) {
+                if (cand_[i].id == draft_token) {
+                    p_d = cur_p_[i];
+                    break;
+                }
+            }
+            double q_d = 0.0;
+            if (use_q_map) {
+                if (draft_token >= 0 && draft_token < n_vocab && topk_stamp_[(size_t) draft_token] == q_gen) {
+                    q_d = q_prob_[(size_t) draft_token];
+                }
+            } else {
+                for (int k = 0; k < q_cnt; ++k) {
+                    if (q_small_id[k] == draft_token) {
+                        q_d = q_small_p[k];
+                        break;
+                    }
+                }
+            }
+
+            const double u_acc = std::generate_canonical<double, 53>(rng);
+            if (q_d > 0.0 && p_d > 0.0 && (p_d >= q_d || u_acc * q_d < p_d)) {
+                tok_out = draft_token;
+                accepted_child_idx = j;
+                return true;
+            }
+
+            double res_sum = 0.0;
+            if (!use_q_map && q_cnt == 1) {
+                const int32_t qid0 = q_small_id[0];
+                const double qp0 = q_small_p[0];
+                for (size_t i = 0; i < cand_.size(); ++i) {
+                    const double r = (cand_[i].id == qid0) ? std::max(0.0, cur_p_[i] - qp0) : cur_p_[i];
+                    res_[i] = r;
+                    res_sum += r;
+                }
+            } else if (!use_q_map) {
+                for (size_t i = 0; i < cand_.size(); ++i) {
+                    const int32_t id = cand_[i].id;
+                    double qx = 0.0;
+                    if (id >= q_min_id && id <= q_max_id) {
+                        for (int k = 0; k < q_cnt; ++k) {
+                            if (q_small_id[k] == id) {
+                                qx = q_small_p[k];
+                                break;
+                            }
+                        }
+                    }
+                    const double r = std::max(0.0, cur_p_[i] - qx);
+                    res_[i] = r;
+                    res_sum += r;
+                }
+            } else {
+                const uint32_t* stamp = topk_stamp_.data();
+                const double* qprob = q_prob_.data();
+                for (size_t i = 0; i < cand_.size(); ++i) {
+                    const int32_t id = cand_[i].id;
+                    double qx = 0.0;
+                    if (id >= q_min_id && id <= q_max_id && stamp[(size_t) id] == q_gen) {
+                        qx = qprob[(size_t) id];
+                    }
+                    const double r = std::max(0.0, cur_p_[i] - qx);
+                    res_[i] = r;
+                    res_sum += r;
+                }
+            }
+
+            if (!(res_sum > 0.0) || !std::isfinite(res_sum)) {
+                have_unnorm_res = false;
+                break;
+            }
+            if (j + 1 < n_children) {
+                const double inv_r = 1.0 / res_sum;
+                for (size_t i = 0; i < cand_.size(); ++i) cur_p_[i] = res_[i] * inv_r;
+            } else {
+                have_unnorm_res = true;
+                last_res_sum = res_sum;
+            }
+        }
+
+        if (!have_unnorm_res) {
+            tok_out = cand_[std::discrete_distribution<size_t>(cur_p_.begin(), cur_p_.end())(rng)].id;
+            return false;
+        }
+
+        const double target = std::generate_canonical<double, 53>(rng) * last_res_sum;
         double cum = 0.0;
         size_t pick_idx = 0;
         size_t last_pos = 0;
@@ -1023,17 +1357,8 @@ private:
         cand_.resize((size_t) m);
         uint32_t gen = 0u;
         if (use_stamp) {
-            if (topk_stamp_.size() < (size_t) n_vocab) {
-                topk_stamp_.assign((size_t) n_vocab, 0u);
-                topk_slot_.resize((size_t) n_vocab);
-                topk_gen_ = 0u;
-            }
-            ++topk_gen_;
-            if (topk_gen_ == 0u) {
-                std::fill(topk_stamp_.begin(), topk_stamp_.end(), 0u);
-                topk_gen_ = 1u;
-            }
-            gen = topk_gen_;
+            gen = next_vocab_stamp((size_t) n_vocab);
+            if (topk_slot_.size() < (size_t) n_vocab) topk_slot_.resize((size_t) n_vocab);
         }
 
         for (int i = 0; i < m; ++i) {
@@ -1135,21 +1460,74 @@ private:
         }
     }
 
+    uint32_t next_vocab_stamp(size_t n_vocab) {
+        if (topk_stamp_.size() < n_vocab) topk_stamp_.resize(n_vocab, 0u);
+        ++topk_gen_;
+        if (topk_gen_ == 0u) {
+            std::fill(topk_stamp_.begin(), topk_stamp_.end(), 0u);
+            topk_gen_ = 1u;
+        }
+        return topk_gen_;
+    }
+
     // on pen_, the logits' copy
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
         const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) {
-            const int32_t id = history[i];
-            if (id >= 0 && (size_t) id < pen_.size()) ++seen_[id];
-        }
-        for (const auto& [id, count] : seen_) {
-            float& l = pen_[(size_t) id];
-            if (!std::isfinite(l)) continue;
-            if (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f) {
-                l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+        if (n == 0u) return;
+        const size_t v_sz = pen_.size();
+        if (v_sz == 0u) return;
+        const uint32_t gen = next_vocab_stamp(v_sz);
+        uint32_t* stamp = topk_stamp_.data();
+        float* pen_data = pen_.data();
+        const int32_t* hist = history.data();
+        const size_t start = history.size() - n;
+        const size_t end = history.size();
+        const bool do_repeat = (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f);
+        const float rep = s.penalty_repeat;
+        const float freq = s.penalty_freq;
+        const float pres = s.penalty_present;
+
+        if (freq == 0.f) {
+            // Single-pass zero-allocation path for presence_penalty / repetition_penalty.
+            // `1.f * freq + pres` preserves IEEE-754 signed-zero parity with `(float) count * freq + pres`.
+            const float sub = 1.f * freq + pres;
+            for (size_t i = start; i < end; ++i) {
+                const int32_t id = hist[i];
+                if (id >= 0 && (size_t) id < v_sz && stamp[(size_t) id] != gen) {
+                    stamp[(size_t) id] = gen;
+                    float& l = pen_data[(size_t) id];
+                    if (!std::isfinite(l)) continue;
+                    if (do_repeat) {
+                        l = l <= 0.f ? l * rep : l / rep;
+                    }
+                    l -= sub;
+                }
             }
-            l -= (float) count * s.penalty_freq + s.penalty_present;
+            return;
+        }
+
+        if (pen_count_.size() < v_sz) pen_count_.resize(v_sz);
+        pen_touched_.clear();
+        int32_t* counts = pen_count_.data();
+        for (size_t i = start; i < end; ++i) {
+            const int32_t id = hist[i];
+            if (id >= 0 && (size_t) id < v_sz) {
+                if (stamp[(size_t) id] != gen) {
+                    stamp[(size_t) id] = gen;
+                    counts[(size_t) id] = 1;
+                    pen_touched_.push_back(id);
+                } else {
+                    ++counts[(size_t) id];
+                }
+            }
+        }
+        for (const int32_t id : pen_touched_) {
+            float& l = pen_data[(size_t) id];
+            if (!std::isfinite(l)) continue;
+            if (do_repeat) {
+                l = l <= 0.f ? l * rep : l / rep;
+            }
+            l -= (float) counts[(size_t) id] * freq + pres;
         }
     }
 
@@ -1173,9 +1551,12 @@ private:
     std::vector<Cand> cand_hot_;
     std::vector<float> pen_;
     std::vector<double> p_;
+    std::vector<double> cur_p_;
     std::vector<double> res_;
-    std::unordered_map<int32_t, int> seen_;
-    std::unordered_map<int32_t, double> q_map_;
+    std::vector<int32_t> pen_count_;
+    std::vector<int32_t> pen_touched_;
+    std::vector<double> q_prob_;
+    std::vector<int32_t> q_touched_;
     std::vector<uint32_t> topk_stamp_;
     std::vector<uint8_t> topk_slot_;
     uint32_t topk_gen_ = 0;

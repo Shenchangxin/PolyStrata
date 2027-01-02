@@ -17,6 +17,9 @@ constexpr int64_t kMetalHkFlatPrefillMaxRowsNvfp4 = 270336;   // covers 256K + m
 constexpr int64_t kMetalHkFlatPrefillMaxRowsQ8 = 135168;      // covers 128K + margin
 constexpr int64_t kMetalHkFlatPrefillMaxRowsFp16 = 69632;     // covers 64K + margin
 constexpr size_t kMetalHkFlatPrefillMaxBytes = size_t(1700) << 20;   // 1,700 MiB hard ceiling on projected flat KV
+constexpr uint64_t kMetalHkFlatPrefill24GRamMinBytes = uint64_t(18) << 30;
+constexpr int64_t kMetalHkFlatPrefillMaxRowsQ8_24G = 212992;         // covers 200K + 4096 alignment margin on > 18 GiB Macs
+constexpr size_t kMetalHkFlatPrefillMaxBytes_24G = size_t(2560) << 20;   // 2,560 MiB hard ceiling on > 18 GiB Macs
 constexpr size_t kMetalHkFlatPrefillHeadroomMarginBytes = size_t(64) << 20;   // 64 MiB headroom safety margin
 
 // Tracks whether the most recent external VRAM reserve release completed an elastic strata-vision cycle.
@@ -104,7 +107,20 @@ enum class MetalHkFlatKvFmt {
     kFp16 = 3,
 };
 
-inline bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
+namespace detail {
+
+constexpr bool hk_flat_str_eq(const char* a, const char* b) noexcept {
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) return false;
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+}   // namespace detail
+
+constexpr bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
     if (!raw) return false;
     size_t raw_len = 0;
     while (raw[raw_len] != '\0') {
@@ -126,14 +142,20 @@ inline bool parse_metal_hk_flat_prefill_env(const char* raw) noexcept {
         norm[i] = c;
     }
     norm[n] = '\0';
-    if (std::strcmp(norm, "0") == 0 || std::strcmp(norm, "off") == 0 || std::strcmp(norm, "false") == 0) {
+    if (detail::hk_flat_str_eq(norm, "0") || detail::hk_flat_str_eq(norm, "off") ||
+        detail::hk_flat_str_eq(norm, "false")) {
         return false;
     }
-    if (std::strcmp(norm, "1") == 0 || std::strcmp(norm, "on") == 0 || std::strcmp(norm, "true") == 0 ||
-        std::strcmp(norm, "auto") == 0) {
+    if (detail::hk_flat_str_eq(norm, "1") || detail::hk_flat_str_eq(norm, "on") ||
+        detail::hk_flat_str_eq(norm, "true") || detail::hk_flat_str_eq(norm, "auto")) {
         return true;
     }
     return false;
+}
+
+constexpr bool resolve_metal_hk_flat_prefill_env(const char* raw, bool tier_default) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return tier_default;
+    return parse_metal_hk_flat_prefill_env(raw);
 }
 
 constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt) noexcept {
@@ -144,6 +166,18 @@ constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt) noexcept 
     case MetalHkFlatKvFmt::kOther: return 0;
     }
     return 0;
+}
+
+constexpr int64_t metal_hk_flat_prefill_max_rows(MetalHkFlatKvFmt fmt, uint64_t host_ram_bytes) noexcept {
+    if (host_ram_bytes > kMetalHkFlatPrefill24GRamMinBytes && fmt == MetalHkFlatKvFmt::kQ8_0) {
+        return kMetalHkFlatPrefillMaxRowsQ8_24G;
+    }
+    return metal_hk_flat_prefill_max_rows(fmt);
+}
+
+constexpr size_t metal_hk_flat_prefill_max_bytes(uint64_t host_ram_bytes) noexcept {
+    return host_ram_bytes > kMetalHkFlatPrefill24GRamMinBytes ? kMetalHkFlatPrefillMaxBytes_24G
+                                                              : kMetalHkFlatPrefillMaxBytes;
 }
 
 // Exact prompt rounding without kv_ahead() padding (decode never runs on the ephemeral flat buffer).
@@ -186,6 +220,7 @@ struct MetalHkFlatPrefillEligibilityInput {
     size_t external_reserve_bytes = 0;
     size_t current_kv_bytes = 0;
     size_t reclaimable_headroom_bytes = std::numeric_limits<size_t>::max();
+    uint64_t host_ram_bytes = 0;
 };
 
 struct MetalHkFlatPrefillEligibilityResult {
@@ -219,19 +254,19 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
     if (in.has_images && !in.elastic_vision_released) {
         return {false, 0, 0, "resident-vision"};
     }
-    if (in.pos != 0 || in.draft_pos != 0) {
-        return {false, 0, 0, "non-cold-pos"};
+    if (in.pos < 0 || in.draft_pos < 0 || in.draft_pos > in.pos || (in.pos > 0 && in.pos > in.end)) {
+        return {false, 0, 0, "invalid-pos"};
     }
     if (in.kv_fmt == MetalHkFlatKvFmt::kOther) {
         return {false, 0, 0, "unsupported-kv-fmt"};
     }
-    if (in.end < kMetalHkFlatPrefillMinRows) {
+    if (in.end < kMetalHkFlatPrefillMinRows || (in.end - in.pos) < kMetalHkFlatPrefillMinRows) {
         return {false, 0, 0, "below-min-rows"};
     }
     if (in.max_context <= 0 || in.end > in.max_context) {
         return {false, 0, 0, "exceeds-max-context"};
     }
-    if (in.end > metal_hk_flat_prefill_max_rows(in.kv_fmt)) {
+    if (in.end > metal_hk_flat_prefill_max_rows(in.kv_fmt, in.host_ram_bytes)) {
         return {false, 0, 0, "exceeds-fmt-cap"};
     }
     if (in.total_kv_row_bytes == 0 || in.kv_grow_step <= 0) {
@@ -249,7 +284,7 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
         return {false, target_rows, std::numeric_limits<size_t>::max(), "exceeds-byte-cap"};
     }
     const size_t projected_bytes = static_cast<size_t>(target_u) * in.total_kv_row_bytes;
-    if (projected_bytes > kMetalHkFlatPrefillMaxBytes) {
+    if (projected_bytes > metal_hk_flat_prefill_max_bytes(in.host_ram_bytes)) {
         return {false, target_rows, projected_bytes, "exceeds-byte-cap"};
     }
     const size_t additional_kv_bytes =
@@ -261,6 +296,16 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
         }
     }
     return {true, target_rows, projected_bytes, "ok"};
+}
+
+constexpr bool metal_hk_flat_prefix_needs_cold_hydrate(int64_t live_rows, int64_t ring,
+                                                       bool is_draft = false) noexcept {
+    return ring > 0 && live_rows > 0 && (live_rows > ring || is_draft);
+}
+
+constexpr bool metal_hk_flat_shrink_should_copy_ring(bool dump_cold, int64_t live_rows, int64_t ring,
+                                                     bool is_draft = false) noexcept {
+    return live_rows > 0 && ring > 0 && (dump_cold || (!is_draft && live_rows <= ring));
 }
 
 struct MetalHkRingCopySpan {

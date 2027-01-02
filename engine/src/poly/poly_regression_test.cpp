@@ -1073,73 +1073,6 @@ struct StageNextTestAccess {
         return true;
     }
 
-    static bool check_instant_sam15_policy() {
-        using E = Engine;
-        // parse_instant_sam15_env: strict {1, 2} with optional ASCII whitespace; all else fails closed to 0.
-        if (E::parse_instant_sam15_env(nullptr) != 0) return false;
-        if (E::parse_instant_sam15_env("") != 0) return false;
-        if (E::parse_instant_sam15_env("   \t\r\n") != 0) return false;
-        if (E::parse_instant_sam15_env("0") != 0) return false;
-        if (E::parse_instant_sam15_env("1") != 1) return false;
-        if (E::parse_instant_sam15_env("2") != 2) return false;
-        if (E::parse_instant_sam15_env(" 1 ") != 1) return false;
-        if (E::parse_instant_sam15_env("\t2\n") != 2) return false;
-        if (E::parse_instant_sam15_env("\r 1\t\n") != 1) return false;
-        if (E::parse_instant_sam15_env("-1") != 0) return false;
-        if (E::parse_instant_sam15_env("3") != 0) return false;
-        if (E::parse_instant_sam15_env("10") != 0) return false;
-        if (E::parse_instant_sam15_env("1a") != 0) return false;
-        if (E::parse_instant_sam15_env("1abc") != 0) return false;
-        if (E::parse_instant_sam15_env("true") != 0) return false;
-        if (E::parse_instant_sam15_env("abc") != 0) return false;
-
-        // Greedy (temperature <= 0): always permitted regardless of mode or cache/arch state.
-        for (float temp : {0.0f, -0.1f}) {
-            for (int mode : {0, 1, 2, -1}) {
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                    return false;
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/true))
-                    return false;
-                if (!E::should_allow_instant_sam15(mode, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
-                    return false;
-            }
-        }
-
-        // Sampled decode (temperature > 0 or NaN):
-        const float qnan = std::numeric_limits<float>::quiet_NaN();
-        for (float temp : {0.6f, qnan}) {
-            // Mode 0 (default): always false even when all-cached and non-pre-SM80.
-            if (E::should_allow_instant_sam15(/*mode=*/0, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            // Mode 1 (opt-in all-cached non-pre-SM80): true iff cached >= total > 0 && !pre_sm80.
-            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10500, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
-                return false;
-            if (E::should_allow_instant_sam15(/*mode=*/1, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/false))
-                return false;
-            // Mode 2 (opt-in unconditional): always true even on partial VRAM, pre-SM80, or total == 0.
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true))
-                return false;
-            if (!E::should_allow_instant_sam15(/*mode=*/2, temp, /*cached=*/0, /*total=*/0, /*pre_sm80=*/true))
-                return false;
-            // Invalid modes fail closed to false.
-            for (int bad_mode : {-1, 3}) {
-                if (E::should_allow_instant_sam15(bad_mode, temp, /*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false))
-                    return false;
-            }
-        }
-        return true;
-    }
-
     static bool check_wddm_prefill_kick_policy(Engine& e) {
         const bool saved_small = e.wddm_small_gpu_;
         const int saved_cached = e.cached_;
@@ -1415,6 +1348,7 @@ struct StageNextTestAccess {
         if (!e.all_cached() || !e.slots_table_dirty_) return false;
         // Now card_moe(1) MUST refresh d_slots_ (non-null pointers) and eval() must match ref_logits bit-exact.
         if (!e.card_moe(1)) return false;
+        e.sync_st("test_async_loan_all_cached_dirty");
         std::vector<void*> dev_slots(ne, nullptr);
         if (cudaMemcpy(dev_slots.data(), e.d_slots_ + (size_t) il * ne, ne * sizeof(void*),
                        cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -1599,6 +1533,132 @@ struct StageNextTestAccess {
         }
         if (ev_st) cudaEventDestroy(ev_st);
         if (ev_swap) cudaEventDestroy(ev_swap);
+        if (d_st) cudaFree(d_st);
+        if (d_swap) cudaFree(d_swap);
+        if (h_mir) cudaFreeHost(h_mir);
+        return ok;
+#endif
+    }
+
+    // Async retiring mirror WAR safety & watermark check:
+    //   1) mirror_give_async() while st_ and swap_st_ are busy records events into mirror_retiring_ without
+    //      prematurely returning h_mir to mirror_spare_.
+    //   2) mirror_take() Pass 2 targeted sync waits for h_mir's events before returning it; clobbering h_mir
+    //      immediately afterward preserves 0x55 in both d_st and d_swap (zero WAR race).
+    //   3) When streams are idle, mirror_give_async() returns directly to mirror_spare_ with 0 retiring entries.
+    //   4) should_keep_mirror_persistent(c) enforces the mirror_base_spares_[c] watermark.
+    static bool test_mirror_give_async_war_reclaim(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.layers_[(size_t) l].trade >= 0 && e.n_expert_ >= 1) { il = l; break; }
+        }
+        if (il < 0 || !e.st_) return false;
+        const int c = e.layers_[(size_t) il].trade;
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+        constexpr size_t kCopyBytes = size_t(1) << 20;
+
+        uint8_t* h_mir = nullptr;
+        uint8_t* d_st = nullptr;
+        uint8_t* d_swap = nullptr;
+        cudaStream_t temp_swap_st = nullptr;
+
+        e.drain_retiring_mirrors();
+        const auto saved_mirror_of = e.mirror_of_;
+        const auto saved_mirror_spare = e.mirror_spare_;
+        const auto saved_base_spares = e.mirror_base_spares_;
+        const bool saved_persistent_keep = e.mirror_persistent_keep_;
+        void* const saved_swap_st = e.swap_st_;
+
+        bool ok = false;
+        do {
+            if (cudaMallocHost((void**) &h_mir, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_st, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_swap, kCopyBytes) != cudaSuccess) break;
+            if (!e.swap_st_) {
+                if (cudaStreamCreateWithFlags(&temp_swap_st, cudaStreamNonBlocking) != cudaSuccess) break;
+                e.swap_st_ = temp_swap_st;
+            }
+
+            std::memset(h_mir, 0x55, kCopyBytes);
+            e.mirror_of_.assign(total, nullptr);
+            if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
+            e.mirror_spare_[(size_t) c].clear();
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+
+            // Queue back-to-back async reads of h_mir on BOTH st_ and swap_st_.
+            bool queued = true;
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_st, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.st_) != cudaSuccess ||
+                    cudaMemcpyAsync(d_swap, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.swap_st_) != cudaSuccess) {
+                    queued = false;
+                    break;
+                }
+            }
+            if (!queued) break;
+
+            // Async retire must clear mirror_of_ immediately without stalling; if either stream is busy,
+            // h_mir stays in mirror_retiring_ (not prematurely in mirror_spare_).
+            e.mirror_give_async(il, 0);
+            const bool cleared = (e.mirror_of_[(size_t) il * ne + 0] == nullptr);
+            const bool busy_now =
+                (cudaStreamQuery((cudaStream_t) e.st_) == cudaErrorNotReady) ||
+                (cudaStreamQuery((cudaStream_t) e.swap_st_) == cudaErrorNotReady);
+            const bool guarded_while_busy =
+                !busy_now || (e.mirror_spare_[(size_t) c].empty() && e.count_retiring_for_trade(c) == 1);
+
+            // Non-blocking poll must remain safe, and mirror_take() must synchronize Pass 2 before yielding h_mir.
+            e.reclaim_retiring_mirrors(-1);
+            uint8_t* const taken = e.mirror_take(il);
+            const bool took_same = (taken == h_mir) && (e.count_retiring_for_trade(c) == 0);
+
+            // Immediately clobber h_mir after mirror_take(); both device buffers must still hold 0x55 (no WAR race).
+            std::memset(h_mir, 0xAA, kCopyBytes);
+            std::vector<uint8_t> check_st(kCopyBytes, 0), check_swap(kCopyBytes, 0);
+            const bool rb_ok =
+                cudaMemcpy(check_st.data(), d_st, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(check_swap.data(), d_swap, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            bool bytes_ok = rb_ok;
+            for (size_t i = 0; bytes_ok && i < kCopyBytes; i += 4096) {
+                if (check_st[i] != 0x55 || check_swap[i] != 0x55) bytes_ok = false;
+            }
+
+            // Idle fast path: once all streams are synced, mirror_give_async() returns directly to mirror_spare_.
+            if (e.up_) (void) cudaStreamSynchronize((cudaStream_t) e.up_);
+            (void) cudaStreamSynchronize((cudaStream_t) e.st_);
+            (void) cudaStreamSynchronize((cudaStream_t) e.swap_st_);
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+            e.mirror_give_async(il, 0);
+            const bool idle_fast_ok = (e.mirror_of_[(size_t) il * ne + 0] == nullptr) &&
+                                      (e.mirror_retiring_.empty()) &&
+                                      (e.mirror_spare_[(size_t) c].size() == 1) &&
+                                      (e.mirror_spare_[(size_t) c].back() == h_mir);
+
+            // Watermark guard: below mirror_base_spares_[c] returns false; at/above returns true.
+            e.mirror_persistent_keep_ = true;
+            if (e.mirror_base_spares_.size() <= (size_t) c) e.mirror_base_spares_.resize((size_t) c + 1, 0);
+            e.mirror_base_spares_[(size_t) c] = 2;
+            const bool wm_below = !e.should_keep_mirror_persistent(c);          // 1 spare < 2
+            const bool wm_at = e.should_keep_mirror_persistent(c, 1);           // 1 spare + 1 pending >= 2
+
+            ok = cleared && guarded_while_busy && took_same && bytes_ok && idle_fast_ok && wm_below && wm_at &&
+                 (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        e.drain_retiring_mirrors();
+        e.swap_st_ = saved_swap_st;
+        e.mirror_of_ = saved_mirror_of;
+        e.mirror_spare_ = saved_mirror_spare;
+        e.mirror_base_spares_ = saved_base_spares;
+        e.mirror_persistent_keep_ = saved_persistent_keep;
+        if (temp_swap_st) {
+            cudaStreamSynchronize(temp_swap_st);
+            cudaStreamDestroy(temp_swap_st);
+        }
         if (d_st) cudaFree(d_st);
         if (d_swap) cudaFree(d_swap);
         if (h_mir) cudaFreeHost(h_mir);
@@ -1862,15 +1922,17 @@ struct StageNextTestAccess {
                     break;
                 }
                 // Immediately quiesce swaps and capture a graph on st_ while follow_loop() is racing to process s->freed.
-                e.quiesce_swaps_for_capture();
-                if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
-                    throw std::runtime_error("begin capture");
-                const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
                 cudaGraph_t g = nullptr;
-                const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
-                if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
-                    if (g) cudaGraphDestroy(g);
-                    throw std::runtime_error("end capture");
+                {
+                    const auto cap_lk = e.quiesce_swaps_for_capture();
+                    if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                        throw std::runtime_error("begin capture");
+                    const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
+                    const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                    if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
+                        if (g) cudaGraphDestroy(g);
+                        throw std::runtime_error("end capture");
+                    }
                 }
                 const cudaError_t inst_rc = cudaGraphInstantiateWithFlags(&exec, g, 0);
                 cudaGraphDestroy(g);
@@ -1916,6 +1978,59 @@ struct StageNextTestAccess {
                 if (got_verify[i] != pat_slot) bytes_ok = false;
             if (!bytes_ok || cudaGetLastError() != cudaSuccess) record_race_ok = false;
         }
+
+        // 2b) #1333 deterministic regression: block swap_st_ with cudaLaunchHostFunc, then verify
+        //     quiesce_swaps_for_capture() returns immediately without draining swap_st_ (cudaErrorNotReady),
+        //     graph capture on st_ succeeds while swap_st_ stays actively blocked, and swap_st_ finishes
+        //     cleanly once the host gate is released.
+#if !defined(STRATA_USE_HIP)
+        if (record_race_ok) {
+            struct Gate1333 {
+                std::atomic<bool> release{false};
+                std::atomic<bool> timed_out{false};
+                static void CUDART_CB cb(void* ud) {
+                    auto* g = static_cast<Gate1333*>(ud);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (!g->release.load(std::memory_order_acquire)) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            g->timed_out.store(true, std::memory_order_release);
+                            return;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            } gate;
+            if (cudaLaunchHostFunc((cudaStream_t) e.swap_st_, &Gate1333::cb, &gate) != cudaSuccess) {
+                record_race_ok = false;
+            } else {
+                try {
+                    {
+                        const auto cap_lk = e.quiesce_swaps_for_capture();
+                        if (cudaStreamQuery((cudaStream_t) e.swap_st_) != cudaErrorNotReady)
+                            throw std::runtime_error("#1333 quiesce unexpectedly drained swap_st_");
+                        if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                            throw std::runtime_error("#1333 begin capture");
+                        const cudaError_t m_rc = cudaMemsetAsync(d_cap, 0x77, 4096, (cudaStream_t) e.st_);
+                        cudaGraph_t g = nullptr;
+                        const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                        if (g) cudaGraphDestroy(g);
+                        if (m_rc != cudaSuccess || end_rc != cudaSuccess) throw std::runtime_error("#1333 end capture");
+                        if (cudaStreamQuery((cudaStream_t) e.swap_st_) != cudaErrorNotReady)
+                            throw std::runtime_error("#1333 swap_st_ drained during capture");
+                    }
+                    gate.release.store(true, std::memory_order_release);
+                    e.settle_swaps();
+                    if (gate.timed_out.load(std::memory_order_acquire))
+                        throw std::runtime_error("#1333 host gate timed out (quiesce blocked swap_st_)");
+                } catch (const std::exception& ex) {
+                    gate.release.store(true, std::memory_order_release);
+                    (void) cudaStreamSynchronize((cudaStream_t) e.swap_st_);
+                    std::fprintf(stderr, "  #1333 non-blocking quiesce threw: %s\n", ex.what());
+                    record_race_ok = false;
+                }
+            }
+        }
+#endif
 
         // 3) End-to-end eval() with graphs=true and partial expert cache exercises Engine::run() -> follow() -> record().
         if (record_race_ok) {
@@ -2547,114 +2662,124 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
         }
     };
 
-    // 1. STRATA_POLY_CUDA_COW_PINNED_RING=1 parity on 4-QSA Q8_0 KV_COW (save crossing pfx_len, full/sub-slice load,
-    //    dev_row_base==0 boundary, and materialize on first < pfx_len).
-    bool cow_ring_ok = false;
-    try {
-        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
-        ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", "1");
-        ScopedEnv env_ring("STRATA_POLY_PINNED_ROW_RING", "1");
-        ScopedEnv env_cow_ring_off("STRATA_POLY_CUDA_COW_PINNED_RING", "0");
-        ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
+    // 1. STRATA_POLY_CUDA_COW_PINNED_RING=1 parity on 4-QSA Q8_0 and (SM80+) NVFP4 KV_COW (save crossing pfx_len,
+    //    full/sub-slice load, dev_row_base==0 boundary, and materialize on first < pfx_len).
+    int cow_dev = 0, cow_major = 0;
+    const bool cow_sm80_ok =
+        cudaGetDevice(&cow_dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+        cow_major >= 8;
+    for (const KvFmt fmt : {KvFmt::kQ8_0, KvFmt::kNvfp4}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
+        const char* fmt_name = (fmt == KvFmt::kNvfp4) ? "NVFP4" : "Q8_0";
+        bool cow_ring_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", "1");
+            ScopedEnv env_ring("STRATA_POLY_PINNED_ROW_RING", "1");
+            ScopedEnv env_cow_ring_off("STRATA_POLY_CUDA_COW_PINNED_RING", "0");
+            ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
 
-        Options o;
-        o.model = model_path.string();
-        o.max_context = 128;
-        o.prompt_batch = 32;
-        o.threads = 2;
-        o.draft = false;
-        o.graphs = false;
-        o.kv_grow = true;
-        o.batch = 2;
-        o.kv_format = KvFmt::kQ8_0;
-        o.gpu_experts = true;
-        o.freeze_experts = true;
-        o.cpu_share = 0.0f;
-        auto eng = Engine::open(o);
-        if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
-        PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.batch = 2;
+            o.kv_format = fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
+            PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
 
-        constexpr int64_t kPfx = 24;
-        constexpr int64_t kTotal = 38;
-        std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
-        for (int64_t i = 0; i < kTotal; ++i) {
-            prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
-            alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
-        }
-        eng->bind(0);
-        eval_all(*eng, prompt);
-        std::vector<uint8_t> state_ref(eng->state_bytes());
-        eng->save_state(state_ref.data());
-        const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
-        if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) throw std::runtime_error("capture_kv_cow_prefix failed");
-
-        const size_t rb = eng->row_bytes();
-        auto cmp_save = [&](int64_t first, int64_t n, std::vector<uint8_t>& out_ring) -> bool {
-            std::vector<uint8_t> leg((size_t) n * rb, 0xCCu);
-            out_ring.assign((size_t) n * rb, 0xDDu);
-            eng->save_rows(first, n, leg.data());
-            {
-                ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
-                eng->save_rows(first, n, out_ring.data());
+            constexpr int64_t kPfx = 24;
+            constexpr int64_t kTotal = 38;
+            std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
+            for (int64_t i = 0; i < kTotal; ++i) {
+                prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+                alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
             }
-            return std::memcmp(leg.data(), out_ring.data(), leg.size()) == 0;
-        };
-        std::vector<uint8_t> full_ring, cross_ring, sfx_ring, pfx_ring, tiny_ring;
-        const bool saves_ok = cmp_save(0, kTotal, full_ring) &&
-                              cmp_save(8, 26, cross_ring) &&
-                              cmp_save(kPfx, kTotal - kPfx, sfx_ring) &&
-                              cmp_save(0, 20, pfx_ring) &&
-                              cmp_save(0, 2, tiny_ring);
+            eng->bind(0);
+            eval_all(*eng, prompt);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
+            if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) throw std::runtime_error("capture_kv_cow_prefix failed");
 
-        // Reference logits via legacy load_rows on suffix [kPfx, kTotal).
-        const int seq0 = 0;
-        const int32_t dec_tok = 19;
-        eng->bind(1);
-        eval_all(*eng, alt_prompt);
-        std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
-        eng->save_rows(0, kTotal, alt_rows.data());
-        eng->bind(0);
-        eng->step(&seq0, &dec_tok, 1);
-        const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+            const size_t rb = eng->row_bytes();
+            auto cmp_save = [&](int64_t first, int64_t n, std::vector<uint8_t>& out_ring) -> bool {
+                std::vector<uint8_t> leg((size_t) n * rb, 0xCCu);
+                out_ring.assign((size_t) n * rb, 0xDDu);
+                eng->save_rows(first, n, leg.data());
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->save_rows(first, n, out_ring.data());
+                }
+                return std::memcmp(leg.data(), out_ring.data(), leg.size()) == 0;
+            };
+            std::vector<uint8_t> full_ring, cross_ring, sfx_ring, pfx_ring, tiny_ring;
+            const bool saves_ok = cmp_save(0, kTotal, full_ring) &&
+                                  cmp_save(8, 26, cross_ring) &&
+                                  cmp_save(kPfx, kTotal - kPfx, sfx_ring) &&
+                                  cmp_save(0, 20, pfx_ring) &&
+                                  cmp_save(0, 2, tiny_ring);
 
-        auto check_load_exact = [&](const char* what, const std::vector<uint8_t>& src,
-                                    int64_t from, int64_t count, int64_t first, int64_t n,
-                                    bool expect_still_cow) -> bool {
-            eng->load_rows(alt_rows.data(), 0, kTotal, first, n);
-            {
-                ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
-                eng->load_rows(src.data(), from, count, first, n);
-            }
-            if (expect_still_cow && eng->kv_cow_bound_id() != slab_id) {
-                std::fprintf(stderr, "  COW pinned ring %s lost CoW binding\n", what);
-                return false;
-            }
-            std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
-            eng->save_rows(0, kTotal, rb_buf.data());
-            if (std::memcmp(rb_buf.data(), full_ring.data(), full_ring.size()) != 0) {
-                std::fprintf(stderr, "  COW pinned ring %s bytes mismatch\n", what);
-                return false;
-            }
-            eng->load_state(state_ref.data(), kTotal);
+            // Reference logits via legacy load_rows on suffix [kPfx, kTotal).
+            const int seq0 = 0;
+            const int32_t dec_tok = 19;
+            eng->bind(1);
+            eval_all(*eng, alt_prompt);
+            std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
+            eng->save_rows(0, kTotal, alt_rows.data());
+            eng->bind(0);
             eng->step(&seq0, &dec_tok, 1);
-            if (std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) != 0) {
-                std::fprintf(stderr, "  COW pinned ring %s logits mismatch\n", what);
-                return false;
-            }
-            return true;
-        };
-        const bool loads_ok =
-            check_load_exact("sfx_dev0", full_ring, 0, kTotal, kPfx, kTotal - kPfx, true) &&
-            check_load_exact("sfx_partial", cross_ring, 8, 26, 26, 8, true) &&
-            check_load_exact("sfx_only_buf", sfx_ring, kPfx, kTotal - kPfx, kPfx, kTotal - kPfx, true) &&
-            check_load_exact("materialize_below_pfx", full_ring, 0, kTotal, 10, kTotal - 10, false);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
 
-        cow_ring_ok = saves_ok && loads_ok;
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "  CUDA COW pinned ring test threw: %s\n", e.what());
+            auto check_load_exact = [&](const char* what, const std::vector<uint8_t>& src,
+                                        int64_t from, int64_t count, int64_t first, int64_t n,
+                                        bool expect_still_cow) -> bool {
+                eng->load_rows(alt_rows.data(), 0, kTotal, first, n);
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->load_rows(src.data(), from, count, first, n);
+                }
+                if (expect_still_cow && eng->kv_cow_bound_id() != slab_id) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) lost CoW binding\n", fmt_name, what);
+                    return false;
+                }
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                if (std::memcmp(rb_buf.data(), full_ring.data(), full_ring.size()) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) bytes mismatch\n", fmt_name, what);
+                    return false;
+                }
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq0, &dec_tok, 1);
+                if (std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) logits mismatch\n", fmt_name, what);
+                    return false;
+                }
+                return true;
+            };
+            const bool loads_ok =
+                check_load_exact("sfx_dev0", full_ring, 0, kTotal, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("sfx_partial", cross_ring, 8, 26, 26, 8, true) &&
+                check_load_exact("sfx_only_buf", sfx_ring, kPfx, kTotal - kPfx, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("materialize_below_pfx", full_ring, 0, kTotal, 10, kTotal - 10, false);
+
+            cow_ring_ok = saves_ok && loads_ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA COW pinned ring (%s) test threw: %s\n", fmt_name, e.what());
+        }
+        const std::string cow_label = std::string("CUDA COW pinned ring: 4-QSA ") + fmt_name +
+                                      " cross-pfx save, full/partial/dev0 load, and materialize 0-bit exact";
+        expect(cow_ring_ok, cow_label.c_str());
     }
-    expect(cow_ring_ok,
-           "CUDA COW pinned ring: 4-QSA Q8_0 cross-pfx save, full/partial/dev0 load, and materialize 0-bit exact");
 
     // 2. STRATA_POLY_CUDA_PINNED_PARK=1 parity for BOTH default COMPACT_IDX_SAVE=0 (full-block idx_pool)
     //    AND COMPACT_IDX_SAVE=1 (compact slice idx_pool), across nocow and cow_active at non-aligned length
@@ -3281,8 +3406,43 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         ~ScopedIdxF16TcOverride() { q4_qsa_score_f16_tc_override(-1); }
     };
 
-    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 and Q8_0.
+    bool cow_sm80_ok = false;
+#if !defined(STRATA_USE_HIP) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    {
+        int cow_dev = 0, cow_major = 0;
+        cow_sm80_ok =
+            cudaGetDevice(&cow_dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+            cow_major >= 8;
+    }
+#endif
+
+    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 (SM80+) and Q8_0.
     for (KvFmt fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) {
+            bool rejected = false;
+            try {
+                ScopedIdxF16Override f16_guard(1);
+                ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+                Options o;
+                o.model = model_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.threads = 2;
+                o.draft = false;
+                o.kv_grow = true;
+                o.batch = 1;
+                o.kv_format = fmt;
+                o.gpu_experts = true;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("SM80+") != std::string::npos;
+            }
+            expect(rejected, "CUDA KV CoW rejects NVFP4 cleanly on pre-SM80 CUDA (SM80+ required)");
+            continue;
+        }
         bool f16_cow_ok = false;
         try {
             ScopedIdxF16Override f16_guard(1);
@@ -3380,6 +3540,7 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     };
 
     for (const CowCase& tc : cases) {
+        if (tc.fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
         bool ok = false;
         std::string fail_msg;
         try {
@@ -4482,8 +4643,22 @@ int main(int argc, char** argv) {
                    std::fabs(resolve_df2_conf_cut_auto(20, true) - 0.50f) < 1e-6f &&
                    std::fabs(resolve_df2_conf_cut_auto(32, true) - 0.35f) < 1e-6f &&
                    resolve_df2_conf_cut_auto(64, true) == 0.f &&
-                   resolve_df2_conf_cut_auto(0, true) == 0.f,
-                   "resolve_df2_conf_cut_auto maps partial-cache and GPU core tiers cleanly");
+                   resolve_df2_conf_cut_auto(0, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(16, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(40, true, true) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(10, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(8, true, true) - 0.50f) < 1e-6f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, true, false) - 0.50f) < 1e-6f &&
+                   resolve_df2_conf_cut_auto(64, true, true) == 0.f &&
+                   std::fabs(resolve_df2_conf_cut_auto(20, false, true) - 0.55f) < 1e-6f,
+                   "resolve_df2_conf_cut_auto maps partial-cache, Apple10 16..40c, and GPU core tiers cleanly");
+            expect(resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f) == 0.f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f) - 0.35f) < 1e-6f &&
+                   std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.f, 0.35f) - 0.35f) < 1e-6f &&
+                   resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f) == 0.f &&
+                   resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f) == 0.f,
+                   "resolve_step_windows_df2_conf_cut enforces opt-in, force_max, and use_trees gating");
             Qwen4 eng;
             {
                 ScopedEnv sc("STRATA_POLY_DF2_CONF_CUT", nullptr);
@@ -8136,7 +8311,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 13. #340: Turing opt-in --prompt-int8 / --no-prompt-int8 unlocked for Gemma 4 and Qwen4 (default OFF),
+    // 13. #340: Turing opt-in --prompt-int8 / --no-prompt-int8 unlocked for Gemma 4, Qwen3.5, and Qwen4 (default OFF),
     //     while --attn-requant / --loop-bf16 stay Inkling 2 only and unsupported archs still reject --prompt-int8.
     {
         const fs::path q4_p = tmp.path / "qwen4.gguf";
@@ -8211,14 +8386,44 @@ int main(int argc, char** argv) {
             }
             expect(rejected, (std::string("#340: ") + label + " still rejects --loop-bf16").c_str());
         }
-        // 13d. Unsupported arch (qwen35moe) still rejects --prompt-int8
+        // 13d. Qwen3.5 (qwen35moe) accepts --prompt-int8 (1) and --no-prompt-int8 (0) and matches default (-1)
         {
-            const fs::path q35_stub = tmp.path / "qwen35-stub.gguf";
+            const fs::path q35_pi8 = tmp.path / "qwen35_prompt_int8.gguf";
+            write_synthetic_qwen35_draft(q35_pi8);
+            const auto run_q35 = [&](int pi8) {
+                Options o;
+                o.model = q35_pi8.string();
+                o.max_context = 64;
+                o.prompt_batch = 16;
+                o.prompt_int8 = pi8;
+                o.draft = false;
+                o.threads = 2;
+                o.vram_reserve_mib = 0;
+                auto e = Engine::open(o);
+                const int32_t toks[4] = {1, 2, 3, 4};
+                e->eval(toks, 4, true);
+                return std::vector<float>(e->logits(), e->logits() + e->n_vocab());
+            };
+            const std::vector<float> base = run_q35(-1);
+            const std::vector<float> on = run_q35(1);
+            const std::vector<float> off = run_q35(0);
+            bool finite = !base.empty() && on.size() == base.size() && off.size() == base.size();
+            float max_diff = 0.0f;
+            for (size_t i = 0; finite && i < base.size(); ++i) {
+                finite = std::isfinite(base[i]) && std::isfinite(on[i]) && std::isfinite(off[i]);
+                max_diff = std::max(max_diff, std::fabs(base[i] - on[i]));
+                max_diff = std::max(max_diff, std::fabs(base[i] - off[i]));
+            }
+            expect(finite && max_diff < 1e-3f, "#340: Qwen3.5 accepts --prompt-int8 / --no-prompt-int8 with parity vs default");
+        }
+        // 13e. Unsupported arch (deepseek2) still rejects --prompt-int8
+        {
+            const fs::path ds2_stub = tmp.path / "deepseek2-stub.gguf";
             GgufBuilder gb;
-            gb.add_str("general.architecture", "qwen35moe");
-            gb.write(q35_stub);
+            gb.add_str("general.architecture", "deepseek2");
+            gb.write(ds2_stub);
             Options o;
-            o.model = q35_stub.string();
+            o.model = ds2_stub.string();
             o.max_context = 64;
             o.prompt_int8 = 1;
             bool rejected = false;
@@ -8226,9 +8431,9 @@ int main(int argc, char** argv) {
                 (void) Engine::open(o);
             } catch (const std::exception& e) {
                 rejected = std::string(e.what()).find("--prompt-int8") != std::string::npos &&
-                           std::string(e.what()).find("qwen35moe") != std::string::npos;
+                           std::string(e.what()).find("deepseek2") != std::string::npos;
             }
-            expect(rejected, "#340: unsupported architecture (qwen35moe) still rejects --prompt-int8");
+            expect(rejected, "#340: unsupported architecture (deepseek2) still rejects --prompt-int8");
         }
     }
 
@@ -8482,6 +8687,12 @@ int main(int argc, char** argv) {
         // Partial-cache --batch-mtp on/auto + --defer-rank 0 + --snap-dtype fp16/bf16 + --draft-cache-boost +
         // win_/step_seqs_ mutual exclusion.
         {
+            // Pin autotune OFF around baseline partial-auto skip checks ("defer=-1 skips", "max_seqs=1 skips")
+            // so this test stays deterministic on sm89-16g-wddm-32g hardware (which graduates cuda_batch_mtp_auto).
+            struct ScopedAutotuneOff {
+                ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+            } at_off;
             ScopedEnv partial_gpu("STRATA_GPU_EXPERTS", "2");
 
             auto run_partial_solo = [&](const std::vector<int32_t>& pr, int defer_rank, float draft_boost) {
@@ -9857,62 +10068,6 @@ int main(int argc, char** argv) {
             }
             expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
             expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
-
-            // Issue #717: opt-in cold CPU expert mmap prefetch parity.
-            expect(!Options{}.cold_expert_prefetch, "#717: cold_expert_prefetch defaults to off (byte-identical)");
-
-            bool cold_prefetch_ok = false;
-            bool cold_prefetch_env_ok = false;
-            try {
-                ScopedEnv gpu_exps("STRATA_GPU_EXPERTS", "0"), cold_pool("STRATA_COLD_POOL", nullptr),
-                    pin("STRATA_POLY_WARM_PIN_MIB", "0"),
-                    prefetch_clear("STRATA_POLY_COLD_EXPERT_PREFETCH", nullptr);
-                auto run_once = [&](bool prefetch, bool& getter_val) -> std::vector<float> {
-                    Options o;
-                    o.model = ink_iq3s_path.string();
-                    o.max_context = 128;
-                    o.prompt_batch = 128;
-                    o.graphs = false;
-                    o.draft = false;
-                    o.threads = 2;
-                    o.kv_format = default_kv;
-                    o.cold_expert_prefetch = prefetch;
-                    auto eng = Engine::open(o);
-                    getter_val = eng->cold_expert_prefetch();
-                    const int32_t tok = 3;
-                    eng->eval(&tok, 1, true);
-                    const float* lg = eng->logits();
-                    return std::vector<float>(lg, lg + eng->n_vocab());
-                };
-                bool off_val = true, on_val = false;
-                const std::vector<float> lg_off = run_once(false, off_val);
-                const std::vector<float> lg_on = run_once(true, on_val);
-                cold_prefetch_ok = !off_val && on_val && lg_off.size() == lg_on.size() && !lg_off.empty() &&
-                                   std::memcmp(lg_off.data(), lg_on.data(), lg_off.size() * sizeof(float)) == 0 &&
-                                   cudaGetLastError() == cudaSuccess;
-
-                // Env var must be re-evaluated on each Engine::load() (no process-wide one-shot cache).
-                bool env_on_val = false, env_off_val = true, opt_wins_val = false;
-                std::vector<float> lg_env_on;
-                {
-                    ScopedEnv prefetch_on("STRATA_POLY_COLD_EXPERT_PREFETCH", "1");
-                    lg_env_on = run_once(false, env_on_val);
-                }
-                {
-                    ScopedEnv prefetch_off("STRATA_POLY_COLD_EXPERT_PREFETCH", "0");
-                    (void) run_once(false, env_off_val);
-                    (void) run_once(true, opt_wins_val);
-                }
-                cold_prefetch_env_ok = env_on_val && !env_off_val && opt_wins_val &&
-                                       lg_env_on.size() == lg_off.size() &&
-                                       std::memcmp(lg_off.data(), lg_env_on.data(), lg_off.size() * sizeof(float)) == 0 &&
-                                       cudaGetLastError() == cudaSuccess;
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "  cold_expert_prefetch test threw: %s\n", e.what());
-            }
-            expect(cold_prefetch_ok, "#717: opt-in cold_expert_prefetch keeps bit-identical cold CPU expert logits");
-            expect(cold_prefetch_env_ok,
-                   "#717: STRATA_POLY_COLD_EXPERT_PREFETCH toggles cleanly across Engine loads and keeps option precedence");
         }
     }
 
@@ -10086,8 +10241,6 @@ int main(int argc, char** argv) {
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
         expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
-        expect(StageNextTestAccess::check_instant_sam15_policy(),
-               "poly: STRATA_POLY_INSTANT_SAM15 parses mode and gates sampled instant SAM M=15 burst");
     }
 
     // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:
@@ -11082,15 +11235,25 @@ int main(int argc, char** argv) {
 
 #if !defined(STRATA_GPU_METAL)
         // 25c. Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) under --batch 2:
-        //      default skips RO verify on all slots (0 experts evicted, baseline snap_places_ preserved even with
-        //      --batch-mtp off); STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
-        //      + post_cache_vram_breakdown().
+        //      - baseline / STRATA_CUDA_AUTOTUNE=0 skips RO verify on all slots (0 experts evicted, baseline
+        //        snap_places_ preserved even with --batch-mtp off);
+        //      - explicit STRATA_POLY_GDN_RO_VERIFY=0 skips RO verify on all slots even on tiers that auto-promote
+        //        batch_partial_gdn_ro (e.g. sm89-24g-linux-partial);
+        //      - STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
+        //        + post_cache_vram_breakdown().
         {
             bool ok_skip = false;
+            bool ok_explicit_off = false;
             bool ok_force = false;
             try {
                 ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
                 {
+                    // Pin autotune OFF around baseline default-skip check so this test is deterministic on
+                    // sm89-24g-linux-partial (which auto-promotes batch_partial_gdn_ro).
+                    struct ScopedAutotuneOff {
+                        ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                        ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+                    } at_off;
                     ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
                     Options o;
                     o.model = q4_batch_ro_path.string();
@@ -11117,6 +11280,39 @@ int main(int argc, char** argv) {
                         if (!ok_skip) {
                             std::fprintf(stderr,
                                          "  Qwen4 --batch 2 partial skip failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
+                                         (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
+                                         (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
+                                         (int) b0_off, (int) b1_off, sp);
+                        }
+                    }
+                }
+                {
+                    ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", "0");
+                    Options o;
+                    o.model = q4_batch_ro_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 32;
+                    o.window = 8;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kQ8_0;
+                    o.batch = 2;
+                    o.batch_mtp_mode = BatchMtpMode::kOff;
+                    o.batch_mtp = false;
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    if (q4) {
+                        eng->bind(0);
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        const int sp = Qwen4RoVerifyTestAccess::snap_places(*q4);
+                        ok_explicit_off = !Qwen4RoVerifyTestAccess::all_cached(*q4) &&
+                                          !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
+                                          b0_off && b1_off && sp == kSnapPlaces;
+                        if (!ok_explicit_off) {
+                            std::fprintf(stderr,
+                                         "  Qwen4 --batch 2 partial explicit-off failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
                                          (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
                                          (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
                                          (int) b0_off, (int) b1_off, sp);
@@ -11154,6 +11350,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "  Qwen4 --batch 2 partial-VRAM admission threw: %s\n", e.what());
             }
             expect(ok_skip, "Qwen4 --batch 2: !all_cached() skips post-cache RO verify on all slots and keeps baseline snap_places_");
+            expect(ok_explicit_off, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=0 rollback on all slots");
             expect(ok_force, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=1 across seq 0 and seq 1");
         }
 #endif
@@ -11430,8 +11627,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // D2: !all_cached() + STRATA_POLY_TREE=1 + --batch 2 -> post-cache skip turns off tree_verify & df2 tree_mode
+                // D2: !all_cached() + STRATA_POLY_TREE=1 + --batch 2 (baseline / autotune=0) -> post-cache skip turns off tree_verify & df2 tree_mode
                 {
+                    struct ScopedAutotuneOff {
+                        ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                        ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+                    } at_off;
                     ScopedEnv cap("STRATA_GPU_EXPERTS", "2");
                     ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
                     ScopedEnv env_tree("STRATA_POLY_TREE", "1");
@@ -12005,8 +12206,9 @@ int main(int argc, char** argv) {
             m.write(q4_573_path);
         }
 
-        // 26a: test_mirror_give_war_sync & 26b: test_ple_async_war_event
+        // 26a: test_mirror_give_war_sync, test_mirror_give_async_war_reclaim & 26b: test_ple_async_war_event
         bool mirror_573_ok = false;
+        bool mirror_async_ok = false;
         bool ple_573_ok = false;
         try {
             ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
@@ -12022,6 +12224,7 @@ int main(int argc, char** argv) {
             auto eng_a = Engine::open(o);
             auto eng_b = Engine::open(o);
             mirror_573_ok = StageNextTestAccess::test_mirror_give_war_sync(*eng_a);
+            mirror_async_ok = StageNextTestAccess::test_mirror_give_async_war_reclaim(*eng_a);
             if (auto* qa = dynamic_cast<Qwen4*>(eng_a.get())) {
                 if (auto* qb = dynamic_cast<Qwen4*>(eng_b.get())) {
                     ple_573_ok = Qwen4RaceTestAccess::test_ple_async_war_event(*qa, *qb);
@@ -12031,6 +12234,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "  #573 mirror/ple test threw: %s\n", e.what());
         }
         expect(mirror_573_ok, "#573: mirror_give() drains st_ and swap_st_ before releasing pinned mirror (no WAR race)");
+        expect(mirror_async_ok, "mirror_give_async()/reclaim_retiring_mirrors()/watermark preserve WAR safety & non-exhaustion");
         expect(ple_573_ok, "#573: Qwen4 PLE ev_ple_used_ fences ple_stream_ behind st_ across async chunks & graph launches");
 
         // 26c: test_follow_slot_freed_event_card_far_false (partial cache so swap_ is active)
@@ -12218,13 +12422,17 @@ int main(int argc, char** argv) {
 
     // 30. Review-audit regressions: wide_mmvq::type_supported() guard & Qwen4 gr_up_scratch_latched_ early=false->final=true.
     if (!only_26) {
-        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(12) &&
-                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14),
-               "wide_mmvq::type_supported accepts Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14)");
+        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(10) &&
+                   wide_mmvq::type_supported(11) && wide_mmvq::type_supported(12) &&
+                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14) &&
+                   wide_mmvq::type_supported(16) && wide_mmvq::type_supported(17) &&
+                   wide_mmvq::type_supported(18) && wide_mmvq::type_supported(21) &&
+                   wide_mmvq::type_supported(22) && wide_mmvq::type_supported(23),
+               "wide_mmvq::type_supported accepts Q8_0/Q2_K..Q6_K/IQ2_*/IQ3_*/IQ4_XS");
         expect(!wide_mmvq::type_supported(30) && !wide_mmvq::type_supported(0) &&
-                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(11) &&
-                   !wide_mmvq::type_supported(23),
-               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q3_K(11), IQ4_XS(23)");
+                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(2) &&
+                   !wide_mmvq::type_supported(19),
+               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q4_0(2), IQ1_S(19)");
 
         // Early partial-cache estimator honors expert_cap < total_moe_experts even when VRAM fits all weights.
         {
@@ -12302,6 +12510,79 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+    }
+
+    // 31. Stream-ordered 1D / 2D KV copy helpers against a cudaStreamNonBlocking stream.
+    if (!only_26) {
+        cudaStream_t nb = nullptr;
+        expect(cudaStreamCreateWithFlags(&nb, cudaStreamNonBlocking) == cudaSuccess && nb != nullptr,
+               "stream_copy: create cudaStreamNonBlocking");
+        if (nb) {
+            constexpr size_t kRows = 16, kWidth = 96, kHostPitch = 160, kDevPitch = 192;
+            std::vector<uint8_t> h_in(kRows * kHostPitch, 0xA5);
+            for (size_t r = 0; r < kRows; ++r) {
+                for (size_t c = 0; c < kWidth; ++c) {
+                    h_in[r * kHostPitch + c] = static_cast<uint8_t>((r * 37 + c * 13 + 7) & 0xFF);
+                }
+            }
+            void* d_buf = nullptr;
+            expect(cudaMalloc(&d_buf, kRows * kDevPitch) == cudaSuccess && d_buf != nullptr,
+                   "stream_copy: alloc device buffer");
+            if (d_buf) {
+                // Zero via async memset on nb, then stream-order H2D -> D2H via copy_rows_2d and staged_1d.
+                expect(cudaMemsetAsync(d_buf, 0, kRows * kDevPitch, nb) == cudaSuccess,
+                       "stream_copy: async memset on non-blocking stream");
+                copy_rows_2d(d_buf, kDevPitch, h_in.data(), kHostPitch, kWidth, kRows,
+                             cudaMemcpyHostToDevice, "stream_copy h2d 2d", nb, false);
+                std::vector<uint8_t> h_out_2d(kRows * kHostPitch, 0x5A);
+                copy_rows_2d(h_out_2d.data(), kHostPitch, d_buf, kDevPitch, kWidth, kRows,
+                             cudaMemcpyDeviceToHost, "stream_copy d2h 2d", nb, true);
+                bool eq_2d = true;
+                for (size_t r = 0; r < kRows && eq_2d; ++r) {
+                    for (size_t c = 0; c < kWidth; ++c) {
+                        if (h_out_2d[r * kHostPitch + c] != h_in[r * kHostPitch + c]) { eq_2d = false; break; }
+                    }
+                    for (size_t c = kWidth; c < kHostPitch && eq_2d; ++c) {
+                        if (h_out_2d[r * kHostPitch + c] != 0x5A) { eq_2d = false; break; }
+                    }
+                }
+                expect(eq_2d, "stream_copy: copy_rows_2d(nb) round-trip preserves payload and padding");
+
+                // Staged 1D D2H with small chunking on non-blocking stream.
+                std::vector<uint8_t> h_out_staged(kRows * kHostPitch, 0x3C);
+                copy_rows_2d_staged_1d(h_out_staged.data(), kHostPitch, d_buf, kDevPitch, kWidth, kRows,
+                                       cudaMemcpyDeviceToHost, "stream_copy staged d2h", 512, nb, true);
+                bool eq_staged = true;
+                for (size_t r = 0; r < kRows && eq_staged; ++r) {
+                    for (size_t c = 0; c < kWidth; ++c) {
+                        if (h_out_staged[r * kHostPitch + c] != h_in[r * kHostPitch + c]) { eq_staged = false; break; }
+                    }
+                }
+                expect(eq_staged, "stream_copy: copy_rows_2d_staged_1d(nb) matches multi-chunk payload");
+
+                // Contiguous 1D overwrite + readback on nb without extra host sync in between.
+                constexpr size_t kOneD = kRows * kDevPitch;
+                std::vector<uint8_t> v1(kOneD), v2(kOneD), v_out(kOneD, 0);
+                for (size_t i = 0; i < v1.size(); ++i) {
+                    v1[i] = static_cast<uint8_t>(i & 0xFF);
+                    v2[i] = static_cast<uint8_t>((~i) & 0xFF);
+                }
+                stream_copy_1d(d_buf, v1.data(), v1.size(), cudaMemcpyHostToDevice, nb, "stream_copy 1d v1", false);
+                stream_copy_1d(d_buf, v2.data(), v2.size(), cudaMemcpyHostToDevice, nb, "stream_copy 1d v2", false);
+                stream_copy_1d(v_out.data(), d_buf, v_out.size(), cudaMemcpyDeviceToHost, nb, "stream_copy 1d out", true);
+                expect(v_out == v2, "stream_copy: back-to-back stream_copy_1d preserves FIFO stream order");
+                cudaFree(d_buf);
+            }
+            cudaStreamDestroy(nb);
+        }
+
+        // #340: --prompt-int8 architecture gate accepts qwen35moe/clover_moe alongside Inkling 2, Gemma 4, and Qwen4.
+        expect(Engine::supports_prompt_int8_arch("qwen35moe") && Engine::supports_prompt_int8_arch("clover_moe") &&
+                   Engine::supports_prompt_int8_arch("qwen4exp") && Engine::supports_prompt_int8_arch("inkling2") &&
+                   Engine::supports_prompt_int8_arch("inkling2_loop") && Engine::supports_prompt_int8_arch("gemma4"),
+               "#340: supports_prompt_int8_arch accepts Inkling 2, Gemma 4, Qwen3.5, and Qwen4");
+        expect(!Engine::supports_prompt_int8_arch("deepseek2") && !Engine::supports_prompt_int8_arch("nemochonk"),
+               "#340: supports_prompt_int8_arch rejects unsupported families");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

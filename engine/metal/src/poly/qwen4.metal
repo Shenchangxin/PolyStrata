@@ -1256,6 +1256,216 @@ kernel decltype(q4_qsa_score_batch_mma_tmpl<float>) q4_qsa_score_batch_mma_tmpl<
 template [[host_name("q4_qsa_score_batch_mma_f16")]]
 kernel decltype(q4_qsa_score_batch_mma_tmpl<half>) q4_qsa_score_batch_mma_tmpl<half>;
 
+// Monotonic uint16_t score encoding matching qsa_mpp.metal::encode_qsa_score_u16 bit-for-bit:
+// masked / NaN / negative -> 0u; zero -> 1u; positive -> 1u + uint(as_type<ushort>(half(min(sc, kHalfMax)))).
+inline ushort q4_encode_qsa_score_u16(float sc, bool masked) {
+    if (masked || !(sc > 0.0f)) {
+        return (masked || !(sc == sc) || sc < 0.0f) ? ushort(0u) : ushort(1u);
+    }
+    const float clamped = min(sc, kHalfMax);
+    return ushort(1u + uint(as_type<ushort>(half(clamped))));
+}
+
+// Pure-MSL-3.1 high-intensity 32x32 simdgroup_half8x8 QSA indexer scoring with monotonic uint16_t output
+// (idx_dim == 128). Unlocks q4_qsa_topk_u16_small_4 / q4_qsa_topk_u16_2pass with 0 B extra VRAM and 2x q_chunk.
+// Grid: {ceil(max_blocks / 32), ceil(rows / 32), 1}, Threads: 128 (4 warps = 2x2 grid of 16x16 sub-tiles).
+// TGSM: sK[32][136] (8,704 B, loaded once across heads) + aliased sQ[32][72] / sDot[32][32] (4,608 B)
+//     = 13,312 B <= 16,384 B (preserves 2 TGs/core on Apple9 M4).
+template <typename PoolT>
+kernel void q4_qsa_score_m3_32x32_u16_tmpl(constant Q4Args& a [[buffer(0)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int kKStride = 136;  // 128 + 8 half -> 16-byte aligned rows, avoids bank conflicts
+    constexpr int kQStride = 72;   // 64 + 8 half -> 16-byte aligned rows, avoids bank conflicts
+    threadgroup uint4 sK_raw[(32 * kKStride) / 8];   // 8,704 B -> sK[32][136]
+    threadgroup uint4 sQD_raw[(32 * kQStride) / 8];  // 4,608 B -> aliased sQ[32][72] (4,608 B) / sDot[32][32] (4,096 B)
+    static_assert(sizeof(sK_raw) + sizeof(sQD_raw) == 13312u &&
+                  sizeof(sK_raw) + sizeof(sQD_raw) <= 16384u &&
+                  sizeof(sQD_raw) >= 32u * 32u * sizeof(float),
+                  "q4_qsa_score_m3_32x32_u16 TGSM must be <= 16 KiB and fit sDot[32][32]");
+
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+    const bool aligned4 = (a.n[6] != 0);
+    const bool uniform_committed = (a.n[7] != 0);
+
+    const int b0 = int(group.x * 32u);
+    const int t0 = int(group.y * 32u);
+    if (b0 >= max_blocks || t0 >= rows) return;
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint sg_t = warp >> 1u;   // 0..1 -> 16 token rows per simdgroup
+    const uint sg_b = warp & 1u;    // 0..1 -> 16 block cols per simdgroup
+    const uint ti0 = sg_t * 16u + (lane >> 2u);
+    const uint ti1 = ti0 + 8u;
+    const uint bi = sg_b * 16u + (lane & 3u) * 4u;
+
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    const long base_pos = at ? at[0] : a.pos;
+    device ushort* score_u16 = static_cast<device ushort*>(a.p[2]);
+    const int t_last = min(t0 + 32, rows) - 1;
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(t_last) + 1l) / long(idx_block));
+
+    // Causal early-out: entire 32x32 tile lies beyond the last valid block for all rows in this tile.
+    if (long(b0) >= nv_max) {
+        const int b_start = b0 + int(bi);
+        const bool can_vec4 = aligned4 && (b_start + 3 < score_stride);
+        const int ts[2] = {t0 + int(ti0), t0 + int(ti1)};
+#pragma clang loop unroll(full)
+        for (int ri = 0; ri < 2; ++ri) {
+            const int t = ts[ri];
+            if (t < rows) {
+                const ulong row_off = ulong(t) * ulong(score_stride);
+                if (can_vec4) {
+                    *reinterpret_cast<device ushort4*>(score_u16 + row_off + ulong(b_start)) = ushort4(0u);
+                } else {
+#pragma clang loop unroll(full)
+                    for (int k = 0; k < 4; ++k) {
+                        const int b = b_start + k;
+                        if (b < score_stride) score_u16[row_off + ulong(b)] = ushort(0u);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    threadgroup half* sK = reinterpret_cast<threadgroup half*>(sK_raw);
+    threadgroup half* sQ = reinterpret_cast<threadgroup half*>(sQD_raw);
+    threadgroup float* sDot = reinterpret_cast<threadgroup float*>(sQD_raw);
+
+    device const float* q_ptr = static_cast<device const float*>(a.p[0]);
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_p[0]);
+    const int pfx_blocks = a.pfx_blocks;
+
+    // Cooperative coalesced load of K_tile [32, 128] once across all heads (8 rows per warp, 4 elems per lane).
+    // Zero-pad out-of-range or future causal blocks (b >= nv_max) so unwritten pool slots never inject NaN/Inf.
+#pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint b_loc = warp * 8u + r;
+        const int b = b0 + int(b_loc);
+        half4 kh = half4(0.0h);
+        if (b < max_blocks && long(b) < nv_max) {
+            device const PoolT* kb = (pfx_blocks > 0 && b < pfx_blocks)
+                ? (pfx_k_pool + ulong(b) * 128ul)
+                : (k_pool + ulong(b - pfx_blocks) * 128ul);
+            kh = load_pool_h4(kb, lane * 4u);
+        }
+        *reinterpret_cast<threadgroup half4*>(sK + b_loc * uint(kKStride) + lane * 4u) = kh;
+    }
+
+    const ulong q_row_stride = ulong(idx_heads) * 128ul;
+    threadgroup half* sq0_sg = sQ + (sg_t * 16u) * uint(kQStride);
+    threadgroup half* sq1_sg = sQ + (sg_t * 16u + 8u) * uint(kQStride);
+    threadgroup half* sk0_sg = sK + (sg_b * 16u) * uint(kKStride);
+    threadgroup half* sk1_sg = sK + (sg_b * 16u + 8u) * uint(kKStride);
+    threadgroup float* sdot_sg00 = sDot + (sg_t * 16u) * 32u + (sg_b * 16u);
+    threadgroup float* sdot_sg01 = sdot_sg00 + 8u;
+    threadgroup float* sdot_sg10 = sdot_sg00 + 8u * 32u;
+    threadgroup float* sdot_sg11 = sdot_sg10 + 8u;
+
+    const uint q_sub_row = lane >> 4u;        // 0..1 -> 2 rows per warp step
+    const uint q_d_loc = (lane & 15u) * 4u;   // 0, 4, ..., 60 -> 64 floats per row
+
+    float4 tot0 = float4(0.0f);
+    float4 tot1 = float4(0.0f);
+    for (int h = 0; h < idx_heads; ++h) {
+        simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+#pragma clang loop unroll(full)
+        for (int dh = 0; dh < 2; ++dh) {
+            const int d_base = dh * 64;
+            // Cooperative coalesced load of Q_tile [32, 64] for head h, half dh (4 warps * 8 rows, float4 loads).
+#pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint t_loc = warp * 8u + r * 2u + q_sub_row;
+                const int t = t0 + int(t_loc);
+                half4 qh = half4(0.0h);
+                if (t < rows) {
+                    const float4 qv = *reinterpret_cast<device const float4*>(
+                        q_ptr + ulong(t) * q_row_stride + ulong(h) * 128ul + ulong(d_base) + ulong(q_d_loc));
+                    qh = half4(clamp(qv, float4(-kHalfMax), float4(kHalfMax)));
+                }
+                *reinterpret_cast<threadgroup half4*>(sQ + t_loc * uint(kQStride) + q_d_loc) = qh;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+            for (int d = 0; d < 64; d += 8) {
+                simdgroup_half8x8 mq0, mq1, mk0, mk1;
+                simdgroup_load(mq0, sq0_sg + d, kQStride, ulong2(0, 0), false);
+                simdgroup_load(mq1, sq1_sg + d, kQStride, ulong2(0, 0), false);
+                simdgroup_load(mk0, sk0_sg + (d_base + d), kKStride, ulong2(0, 0), true);
+                simdgroup_load(mk1, sk1_sg + (d_base + d), kKStride, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc00, mq0, mk0, acc00);
+                simdgroup_multiply_accumulate(acc01, mq0, mk1, acc01);
+                simdgroup_multiply_accumulate(acc10, mq1, mk0, acc10);
+                simdgroup_multiply_accumulate(acc11, mq1, mk1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc00, sdot_sg00, 32, ulong2(0, 0), false);
+        simdgroup_store(acc01, sdot_sg01, 32, ulong2(0, 0), false);
+        simdgroup_store(acc10, sdot_sg10, 32, ulong2(0, 0), false);
+        simdgroup_store(acc11, sdot_sg11, 32, ulong2(0, 0), false);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 d4_0 = *reinterpret_cast<threadgroup const float4*>(sDot + ti0 * 32u + bi);
+        const float4 d4_1 = *reinterpret_cast<threadgroup const float4*>(sDot + ti1 * 32u + bi);
+        tot0 += select(float4(0.0f), d4_0, d4_0 > 0.0f);
+        tot1 += select(float4(0.0f), d4_1, d4_1 > 0.0f);
+
+        if (h + 1 < idx_heads) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const float inv_sqrt_d = rsqrt(128.0f);
+    const int b_start = b0 + int(bi);
+    const bool can_vec4 = aligned4 && (b_start + 3 < score_stride);
+    const int ts[2] = {t0 + int(ti0), t0 + int(ti1)};
+    const float4 vals[2] = {tot0 * inv_sqrt_d, tot1 * inv_sqrt_d};
+#pragma clang loop unroll(full)
+    for (int ri = 0; ri < 2; ++ri) {
+        const int t = ts[ri];
+        if (t < rows) {
+            const long nv = uniform_committed ? (base_pos / long(idx_block))
+                                              : ((base_pos + long(t) + 1l) / long(idx_block));
+            const ulong row_off = ulong(t) * ulong(score_stride);
+            const float4 v = vals[ri];
+            const ushort4 enc = ushort4(
+                q4_encode_qsa_score_u16(v.x, (b_start + 0 >= max_blocks) || (long(b_start + 0) >= nv)),
+                q4_encode_qsa_score_u16(v.y, (b_start + 1 >= max_blocks) || (long(b_start + 1) >= nv)),
+                q4_encode_qsa_score_u16(v.z, (b_start + 2 >= max_blocks) || (long(b_start + 2) >= nv)),
+                q4_encode_qsa_score_u16(v.w, (b_start + 3 >= max_blocks) || (long(b_start + 3) >= nv))
+            );
+            if (can_vec4) {
+                *reinterpret_cast<device ushort4*>(score_u16 + row_off + ulong(b_start)) = enc;
+            } else {
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 4; ++k) {
+                    const int b = b_start + k;
+                    if (b < score_stride) score_u16[row_off + ulong(b)] = enc[k];
+                }
+            }
+        }
+    }
+}
+template [[host_name("q4_qsa_score_m3_32x32_u16")]]
+kernel decltype(q4_qsa_score_m3_32x32_u16_tmpl<float>) q4_qsa_score_m3_32x32_u16_tmpl<float>;
+template [[host_name("q4_qsa_score_m3_32x32_f16_u16")]]
+kernel decltype(q4_qsa_score_m3_32x32_u16_tmpl<half>) q4_qsa_score_m3_32x32_u16_tmpl<half>;
+
 inline uint order_key(float s) {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
@@ -9898,6 +10108,8 @@ Q4_GR_FUSED_UP_MMA_INST(q4_K, 12)
 // ---- 12. Multi-Sequence Batched Metal KV Store + Vectorized GQA-4 HD=256 Attention + Fused Sigmoid/Q8_1 ----
 // Replaces 33 per-sequence dispatches/layer in batch=8 with 3 dispatches (kv_store + attend_seqs + join_sig_q8).
 
+struct alignas(16) MetalStepTree16SegMeta { int first[64], rows[64], tree_idx[64], row_seg[64], row_off[64]; long seg_pos[64]; int n_seqs, total_rows, _pad[2]; };
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808 && __builtin_offsetof(MetalStepTree16SegMeta, row_seg) == 768, "MetalStepTree16SegMeta layout");
 struct Q4KvSeqsArgs {
     device void* p[8];        // [0]: k/q, [1]: v/qg, [2]: at, [3]: scratch, [4]: out, [5]: q8_out, [6]: sel_ids, [7]: sel_count
     device void* k_data[32];
@@ -9911,36 +10123,31 @@ struct Q4KvSeqsArgs {
     int pfx_len[32];
     int n_rows, kv_elems, n_head, n_kv, splits, is_q8, sel_cap, is_nvfp4;
     float scale;
-    int head_dim;
+    int head_dim; device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(Q4KvSeqsArgs) == 2280, "Q4KvSeqsArgs size mismatch");
+static_assert(sizeof(Q4KvSeqsArgs) == 2288 && __builtin_offsetof(Q4KvSeqsArgs, d_segs) == 2280, "Q4KvSeqsArgs size mismatch");
 
 // Grid: {kv_elems / 32, n_rows, 2} (z=0: K, z=1: V), Threads: 32.
 kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
                                     uint3 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
-    const int r = int(group.y);
-    if (r >= a.n_rows) return;
-    const uint blk = group.x;
-    const uint col = blk * 32u + lane;
-    if (int(col) >= a.kv_elems) return;
+    const int r = int(group.y); if (r >= a.n_rows) return;
+    const int idx = a.d_segs ? a.d_segs->row_seg[r] : r; if (a.d_segs && (idx < 0 || idx >= 32)) return;
+    const uint col = group.x * 32u + lane; if (int(col) >= a.kv_elems) return;
     const bool is_v = (group.z != 0u);
     long pos = static_cast<device const long*>(a.p[2])[2 * r];
-    if (a.is_q8 && a.pfx_len[r] > 0) {
-        if (pos < long(a.pfx_len[r])) return;
-        pos -= long(a.pfx_len[r]);
-    }
+    if (a.is_q8 && a.pfx_len[idx] > 0) { if (pos < long(a.pfx_len[idx])) return; pos -= long(a.pfx_len[idx]); }
     device const float* src = static_cast<device const float*>(is_v ? a.p[1] : a.p[0]);
     const float x = src[ulong(r) * ulong(a.kv_elems) + ulong(col)];
     const ulong j = ulong(pos) * ulong(a.kv_elems) + ulong(col);
     if (a.is_q8) {
         const float d = simd_max(abs(x)) / 127.0f;
-        device char* codes = static_cast<device char*>(is_v ? a.v_data[r] : a.k_data[r]);
-        device half* scales = static_cast<device half*>(is_v ? a.v_scales[r] : a.k_scales[r]);
+        device char* codes = static_cast<device char*>(is_v ? a.v_data[idx] : a.k_data[idx]);
+        device half* scales = static_cast<device half*>(is_v ? a.v_scales[idx] : a.k_scales[idx]);
         codes[j] = char(d != 0.0f ? round(x / d) : 0.0f);
         if (lane == 0u) scales[j >> 5] = half(d);
     } else {
-        device half* dst = static_cast<device half*>(is_v ? a.v_data[r] : a.k_data[r]);
+        device half* dst = static_cast<device half*>(is_v ? a.v_data[idx] : a.k_data[idx]);
         dst[j] = half(x);
     }
 }
@@ -9951,40 +10158,29 @@ kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
 kernel void q4_kv_store_seqs_nvfp4_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
                                           uint3 group [[threadgroup_position_in_grid]],
                                           uint lane [[thread_index_in_simdgroup]]) {
-    const int r = int(group.y);
-    if (r >= a.n_rows) return;
-    const int head_dim = a.head_dim;
-    const int n_kv = a.n_kv;
+    const int r = int(group.y); if (r >= a.n_rows) return;
+    const int idx = a.d_segs ? a.d_segs->row_seg[r] : r; if (a.d_segs && (idx < 0 || idx >= 32)) return;
+    const int head_dim = a.head_dim, n_kv = a.n_kv;
     const uint blocks_per_head = uint((head_dim + 31) >> 5);
-    const int h = int(group.x / blocks_per_head);
-    if (h >= n_kv) return;
+    const int h = int(group.x / blocks_per_head); if (h >= n_kv) return;
     const long pos = static_cast<device const long*>(a.p[2])[2 * r];
-    const long pfx = (a.pfx_len[r] > 0) ? long(a.pfx_len[r]) : 0l;
-    if (pos < pfx) return;
-    const uint blk = group.x % blocks_per_head;
-    const uint d = blk * 32u + lane;
+    const long pfx = (a.pfx_len[idx] > 0) ? long(a.pfx_len[idx]) : 0l; if (pos < pfx) return;
+    const uint blk = group.x % blocks_per_head, d = blk * 32u + lane;
     const bool is_v = (group.z != 0u);
-
     device const float* src = static_cast<device const float*>(is_v ? a.p[1] : a.p[0]);
-    const float x = (int(d) < head_dim)
-                        ? src[(ulong(r) * ulong(n_kv) + ulong(h)) * ulong(head_dim) + ulong(d)]
-                        : 0.0f;
+    const float x = (int(d) < head_dim) ? src[(ulong(r) * ulong(n_kv) + ulong(h)) * ulong(head_dim) + ulong(d)] : 0.0f;
     float amax = fmax(0.0f, fabs(x));
     amax = fmax(amax, simd_shuffle_xor(amax, 8u));
     amax = fmax(amax, simd_shuffle_xor(amax, 4u));
     amax = fmax(amax, simd_shuffle_xor(amax, 2u));
     amax = fmax(amax, simd_shuffle_xor(amax, 1u));
-
     const uchar sc = nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f));
     const float inv = (sc >= 0x7Fu) ? 0.0f : kNvfp4Ue4m3Inv[sc];
     const uchar q = nvfp4_f32_to_e2m1(x * inv);
     const uchar q_hi = uchar(simd_shuffle_xor(uint(q), 1u));
-
     if (int(d) < head_dim) {
-        const ulong phys_row = ulong(pos - pfx);
-        const ulong packed_bytes = ulong(head_dim >> 1);
-        const ulong head_bytes = packed_bytes + ulong(head_dim >> 4);
-        device uchar* dst = static_cast<device uchar*>(is_v ? a.v_data[r] : a.k_data[r]) +
+        const ulong phys_row = ulong(pos - pfx), packed_bytes = ulong(head_dim >> 1), head_bytes = packed_bytes + ulong(head_dim >> 4);
+        device uchar* dst = static_cast<device uchar*>(is_v ? a.v_data[idx] : a.k_data[idx]) +
                             (phys_row * ulong(n_kv) + ulong(h)) * head_bytes;
         if ((lane & 1u) == 0u) dst[d >> 1u] = uchar(q | (q_hi << 4u));
         if ((lane & 15u) == 0u) dst[packed_bytes + ulong(d >> 4u)] = sc;
@@ -10801,14 +10997,6 @@ kernel void q4_tree_build_dense_sel_kernel(constant Q4Args& a [[buffer(0)]],
     const int dep = int(d_tree->depth[b]);
     if (int(tid) <= dep) dst[p0 + int(tid)] = p0 + int(d_tree->anc[b][tid]);
     if (tid == 0u) sel_count[b] = p0 + dep + 1;
-}
-
-inline ushort q4_encode_qsa_score_u16(float sc, bool masked) {
-    if (masked || !(sc > 0.0f)) {
-        return (masked || !(sc == sc) || sc < 0.0f) ? ushort(0u) : ushort(1u);
-    }
-    const float clamped = min(sc, kHalfMax);
-    return ushort(1u + uint(as_type<ushort>(half(clamped))));
 }
 
 kernel void q4_ple_conv_res_ro_tree16_kernel(constant Q4Args& a [[buffer(0)]],

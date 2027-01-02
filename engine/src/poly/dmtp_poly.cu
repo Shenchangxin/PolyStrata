@@ -9,6 +9,7 @@
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
 #include "fattn.hpp"
+#include "poly_env.hpp"
 #include "poly_pdl.hpp"
 #include "wide_mmvq.hpp"
 
@@ -1990,7 +1991,6 @@ struct DmtpDrafter::Impl {
     float head_scale = 1.0f;
     bool head_bound = false;
     bool fused_topk = true;
-    bool head_timing = false;
 
     // MTP device sources
     const int32_t* t1_tok_src = nullptr;
@@ -2005,8 +2005,6 @@ struct DmtpDrafter::Impl {
     cudaEvent_t ev_hs[2] = {nullptr, nullptr};
     cudaEvent_t ev_t0 = nullptr;
     cudaEvent_t ev_t1 = nullptr;
-    cudaEvent_t ev_head_a = nullptr;
-    cudaEvent_t ev_head_b = nullptr;
     bool early_inflight = false;
     bool launched = false;
     bool last_draw_active = false;
@@ -2118,8 +2116,6 @@ struct DmtpDrafter::Impl {
                 if (ev_hs[i]) cudaEventDestroy(ev_hs[i]);
             if (ev_t0) cudaEventDestroy(ev_t0);
             if (ev_t1) cudaEventDestroy(ev_t1);
-            if (ev_head_a) cudaEventDestroy(ev_head_a);
-            if (ev_head_b) cudaEventDestroy(ev_head_b);
             if (cs) cudaStreamDestroy(cs);
             if (cs2) cudaStreamDestroy(cs2);
             if (early) cudaStreamDestroy(early);
@@ -2476,7 +2472,6 @@ struct DmtpDrafter::Impl {
         }
 
         // Target LM head over Dn = 6 scored rows (opt-in universal 2-bit shortlist + exact rescoring, Q4_0, or native)
-        if (head_timing && !graphs_on && ev_head_a) cudaEventRecord(ev_head_a, st);
         if (screen_table != nullptr) {
             kernels::native_quantize_q8_1(hidden, xq_head, N, Dn, st);
             draft_head_screen_topk(screen_table, head_w, head_type, xq_head, hidden, N, n_dvocab, Dn, kTopK,
@@ -2506,10 +2501,7 @@ struct DmtpDrafter::Impl {
                     const bool il_on = (head_type != 14u) &&
                                        kernels::native_mmvq_il_supported((int) head_type, Dn, (int) n_dvocab);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-                    static const bool head_mma_on = [] {
-                        const char* e = std::getenv("STRATA_POLY_DF2_HEAD_MMA");
-                        return !(e && e[0] == '0');
-                    }();
+                    static const bool head_mma_on = env::env_flag_default("STRATA_POLY_DF2_HEAD_MMA", true);
                     if (head_mma_on && wide_mmvq::enabled() &&
                         wide_mmvq::run((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, Dn, st)) {
                         // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq)
@@ -2534,7 +2526,6 @@ struct DmtpDrafter::Impl {
                             cval, cidx, dvocab, kTopBlocks, topval, toptok);
             check_kernel("topk_merge");
         }
-        if (head_timing && !graphs_on && ev_head_b) cudaEventRecord(ev_head_b, st);
 
         if (hs_fork) {
             cudaStreamWaitEvent(st, ev_hs[1], 0);
@@ -2702,8 +2693,8 @@ DmtpWeightFormat DmtpDrafter::parse_weight_format(const char* s, DmtpWeightForma
 int DmtpDrafter::resolve_full_window(int requested, int max_context, size_t gpu_total_bytes) {
     int req = requested;
     if (req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_FULL_WINDOW"); env && *env) {
-            std::string s(env);
+        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_FULL_WINDOW")) {
+            std::string s(env_v);
             for (char& c : s) c = (char) std::tolower((unsigned char) c);
             if (s != "auto") {
                 req = std::atoi(s.c_str());
@@ -2878,17 +2869,17 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     cudaDeviceGetAttribute(&impl->sm_minor, cudaDevAttrComputeCapabilityMinor, device);
     cudaDeviceGetAttribute(&impl->sm_count, cudaDevAttrMultiProcessorCount, device);
     impl->tc_sm80 = (impl->sm_major >= 8);
-    if (const char* p = std::getenv("STRATA_POLY_DMTP_PDL"); p && p[0] == '0') impl->pdl_on = false;
+    if (!env::env_flag_default("STRATA_POLY_DMTP_PDL", true)) impl->pdl_on = false;
 #else
     impl->tc_sm80 = false;
     impl->pdl_on = false;
 #endif
-    if (const char* g = std::getenv("STRATA_POLY_DMTP_GRAPHS"); g && g[0] == '0') impl->graphs_on = false;
+    if (!env::env_flag_default("STRATA_POLY_DMTP_GRAPHS", true)) impl->graphs_on = false;
 
     // Resolve weight format (STRATA_POLY_DMTP_WEIGHTS=auto|nvfp4|q8|bf16)
     DmtpWeightFormat wf = opts.weights;
     if (wf == DmtpWeightFormat::kAuto) {
-        wf = parse_weight_format(std::getenv("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
+        wf = parse_weight_format(env::env_str("STRATA_POLY_DMTP_WEIGHTS"), DmtpWeightFormat::kAuto);
     }
     impl->wf_req = wf;
     if (wf == DmtpWeightFormat::kAuto) {
@@ -2930,19 +2921,8 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->full_window = resolve_full_window(opts.full_window, max_ctx, total_b);
     const int eff_l4_span = (impl->full_window > 0) ? std::min(max_ctx, impl->full_window) : max_ctx;
     impl->full_cap = std::max(C.sliding_window + 64, eff_l4_span + 64);
-    int l4_q8_req = opts.l4_kv_q8;
-    if (l4_q8_req < 0) {
-        if (const char* env = std::getenv("STRATA_POLY_DMTP_L4_Q8"); env && *env) {
-            if (env[0] == '0') l4_q8_req = 0;
-            else if (env[0] == '1') l4_q8_req = 1;
-        }
-    }
-    impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
+    impl->l4_q8 = (opts.l4_kv_q8 >= 0) ? (opts.l4_kv_q8 != 0) : (impl->full_cap > 4096);
     impl->head_screen_opt = !impl->head_q4_opt && (opts.head_screen || draft_head_screen_enabled());
-    if (const char* ht = std::getenv("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
-        impl->head_timing = true;
-        impl->graphs_on = false;   // stream-level events measure exact LM head stage duration
-    }
 
     // 3. Create streams & events
     if (cudaStreamCreateWithFlags(&impl->cs, cudaStreamNonBlocking) != cudaSuccess ||
@@ -2955,12 +2935,6 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         cudaEventCreate(&impl->ev_t1) != cudaSuccess) {
         err = "dmtp_poly: failed to create CUDA streams/events";
         return false;
-    }
-    if (impl->head_timing) {
-        if (cudaEventCreate(&impl->ev_head_a) != cudaSuccess || cudaEventCreate(&impl->ev_head_b) != cudaSuccess) {
-            err = "dmtp_poly: failed to create head timing events";
-            return false;
-        }
     }
 
     // 4. Read & upload all weights from model.safetensors (single streaming pass + GPU quant)
@@ -3783,10 +3757,6 @@ bool DmtpDrafter::draft_finish(int32_t* ids_out, float* probs_out, int& n_out, s
     }
     float gpu_ms = 0.0f;
     if (cudaEventElapsedTime(&gpu_ms, impl_->ev_t0, impl_->ev_t1) == cudaSuccess) ms_gpu += (double) gpu_ms;
-    if (impl_->head_timing && impl_->ev_head_a && impl_->ev_head_b) {
-        float hg = 0.0f;
-        if (cudaEventElapsedTime(&hg, impl_->ev_head_a, impl_->ev_head_b) == cudaSuccess) ms_head += (double) hg;
-    }
     ms_draft += ms_since(impl_->launch_t0);
     ++rounds;
 

@@ -3,6 +3,7 @@
 
 #include "npu_xdna_linear.hpp"
 #include "npu_xdna_abi.h"
+#include "poly_env.hpp"
 
 #include <dlfcn.h>
 #include <hip/hip_runtime.h>
@@ -27,16 +28,16 @@ namespace strata::poly {
 
 bool hip_npu_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_NPU");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HIP_NPU");
+        return v != nullptr && std::strcmp(v, "0") != 0;
     }();
     return on;
 }
 
 int hip_npu_mask() {
     static const int mask = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_NPU_MASK");
-        if (!v || !v[0]) return 3;  // default: GDN Z (1) + QSA Gate (2); Shared Expert (4) opt-in via mask=7
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HIP_NPU_MASK");
+        if (!v) return 3;  // default: GDN Z (1) + QSA Gate (2); Shared Expert (4) opt-in via mask=7
         const int m = std::atoi(v);
         return (m >= 0 && m <= 7) ? m : 3;
     }();
@@ -44,14 +45,6 @@ int hip_npu_mask() {
 }
 
 namespace {
-
-bool hip_npu_force_sync() {
-    static const bool s = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_NPU_SYNC");
-        return v && v[0] == '1';
-    }();
-    return s;
-}
 
 constexpr size_t kQ8BlockBytes = 34u;
 constexpr size_t kABytes = (size_t) XdnaLinearEngine::kMPad * (size_t) XdnaLinearEngine::kKChunk * 9u / 8u;
@@ -587,19 +580,19 @@ bool XdnaLinearEngine::init(int n_layers) {
 
     auto p = std::make_unique<Impl>();
     p->mask = hip_npu_mask();
-    p->force_sync = hip_npu_force_sync();
+    p->force_sync = false;
     if (p->mask == 0) return false;
 
     const std::string ed = exe_dir();
-    const char* env_dir = std::getenv("STRATA_POLY_HIP_NPU_DIR");
+    const char* env_dir = strata::poly::env::env_nonempty_str("STRATA_POLY_HIP_NPU_DIR");
     std::vector<std::string> search_dirs;
-    if (env_dir && env_dir[0]) search_dirs.emplace_back(env_dir);
+    if (env_dir) search_dirs.emplace_back(env_dir);
     search_dirs.push_back(ed + "/npu_xdna");
     search_dirs.push_back(ed);
 
     // 1. Locate and dlopen libstrata_xdna_npu.so
     std::vector<std::string> lib_cands;
-    if (env_dir && env_dir[0]) lib_cands.push_back(std::string(env_dir) + "/libstrata_xdna_npu.so");
+    if (env_dir) lib_cands.push_back(std::string(env_dir) + "/libstrata_xdna_npu.so");
     lib_cands.push_back(ed + "/libstrata_xdna_npu.so");
     lib_cands.emplace_back("libstrata_xdna_npu.so");
 

@@ -152,12 +152,59 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
 void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                              float* rs, float* xn, void* q8_act, int n_embd, int hc, int rows, float eps,
                              void* stream);
+/// Native BF16 residual variant of q4_gr_norm_rs_q8_planes (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1):
+/// - When `r_f32_init != nullptr` (layer entry, `block_out == nullptr`): reads FP32 `r_f32_init`, stores BF16 into
+///   `r_bf16`, and computes `rs` + `q8_act` in one launch.
+/// - When `r_f32_init == nullptr`: reads/updates BF16 `r_bf16` (optionally adding FP32 or BF16 `block_out`), and
+///   computes `rs` + `q8_act` with 8 BF16/thread `uint4` memory access (STACK:0 LOCAL:0).
+void q4_gr_norm_rs_q8_planes_bf16(uint16_t* r_bf16, const float* r_f32_init, const void* block_out, bool bo_bf16,
+                                  const float* prev_inject, const float* w_norm, float* rs, void* q8_act,
+                                  int n_embd, int hc, int rows, float eps, void* stream);
+/// Universal SM80+ fused GR residual update + per-stream RMSNorm + direct prefill_q8 emission + inline 4-row Q8_0
+/// `hc_*.inject` dot product (1 CTA/token, SMEM-staged block_out, STACK:0 LOCAL:0). Returns false if ineligible.
+bool q4_gr_norm_rs_q8_planes_inject(float* r, const float* block_out, const float* prev_inject,
+                                    const float* w_norm, const void* w_inject_q8_0, float w_inject_scale,
+                                    float* rs, float* out_inj, void* q8_act,
+                                    int n_embd, int hc, int rows, float eps, void* stream);
+/// Native BF16 residual variant of q4_gr_norm_rs_q8_planes_inject (supports r_f32_init, BF16/FP32 block_out, or
+/// live BF16 r without block_out; STACK:0 LOCAL:0). Returns false if ineligible.
+bool q4_gr_norm_rs_q8_planes_bf16_inject(uint16_t* r_bf16, const float* r_f32_init, const void* block_out,
+                                         bool bo_bf16, const float* prev_inject, const float* w_norm,
+                                         const void* w_inject_q8_0, float w_inject_scale,
+                                         float* rs, float* out_inj, void* q8_act,
+                                         int n_embd, int hc, int rows, float eps, void* stream);
+/// Fused HC up projection + gated stream mean + direct prefill_q8 emission reading BF16 residual `r_bf16`
+/// (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1, sm_80+ CUDA, hc == 4, cp.async.cg 2-barrier staging, STACK:0 LOCAL:0).
+/// `mixed_mode`: 0 = skip writing `mixed`, 1 = write FP32 `mixed`, 2 = write BF16 `mixed`.
+bool q4_gr_up_mean_tc_q8p_bf16(const uint16_t* lo, const uint16_t* wup, const uint16_t* r_bf16, const float* rs,
+                               const float* w_norm, void* mixed, int mixed_mode, void* q8p_out,
+                               int n, int n_embd, int hc, int k, void* stream);
+/// Fused BF16 residual + FP32 block_out -> FP32 residual write (materializes final FP32 `r_f32` at layer boundary
+/// in a single launch, STACK:0 LOCAL:0).
+void q4_gr_write_bf16_to_f32(const uint16_t* r_bf16, const float* block_out, const float* inject,
+                             float* r_f32, int n_embd, int hc, int rows, void* stream);
+/// Safe in-place BF16 -> FP32 expansion of `n` elements in `buf` (uses `scratch` >= n*2 bytes for fast out-of-place
+/// copy+convert when non-null, or a race-free single-CTA high-to-low reverse kernel when `scratch == nullptr`).
+void q4_bf16_to_f32_inplace(float* buf, void* scratch, size_t n, void* stream);
+/// BF16-input per-head RMSNorm + RoPE (matches head_norm_rope bit-for-bit on BF16 input rows, STACK:0 LOCAL:0).
+void q4_head_norm_rope_bf16(const uint16_t* x_bf16, int x_stride, const float* w, float* y, int dim, int heads,
+                            int n_rot, float theta_scale, int64_t pos, int rows, float eps, void* stream,
+                            const float* freq = nullptr, const int32_t* axes = nullptr, int sections = 1,
+                            const long long* at = nullptr);
+/// In-place `y[row, i] *= sigmoid(bf16_to_f32(gate_bf16[row * g_stride + i]))` (matches mul_sigmoid on BF16 gates).
+void q4_mul_sigmoid_bf16_gate(float* y, const uint16_t* gate_bf16, int n, int rows, int g_stride, void* stream);
 #endif
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
                       float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
+/// Opt-in fused HC up projection + gated stream mean + direct prefill_q8 activation plane emission
+/// (STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1, sm_80+ CUDA, hc 4). When `mixed == nullptr`, skips writing FP32 mixed.
+/// Bitwise identical to q4_gr_up_mean_tc(..., mixed_xq=nullptr) followed by prefill_q8::quantize_f32().
+bool q4_gr_up_mean_tc_q8p(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs,
+                          const float* w_norm, float* mixed, void* q8p_out,
+                          int n, int n_embd, int hc, int k, void* stream);
 
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// True when STRATA_POLY_CUDA_GR_PREFILL_OPT=1 is set (default OFF).
@@ -237,6 +284,15 @@ struct Q4GdnRoSeqs {
     int rows[kMaxSeqs]{};
     float* past[kMaxSeqs]{};
     float* state[kMaxSeqs]{};
+};
+/// Previous-step RO stash descriptor for lossless FP32 fused lazy GDN commit on Metal.
+struct Q4GdnLazyPrev {
+    const float* qkv = nullptr;
+    const float* alpha = nullptr;
+    const float* beta = nullptr;
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t keep[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool any_prev = false;
 };
 /// One (layer, sequence) copy-on-commit item for multi-sequence RO-GDN commit.
 struct Q4GdnRoCommitItem {
@@ -756,6 +812,13 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// Fused SwiGLU clamp + prefill_q8 activation plane quantization (separate gate [rows, cols] and up [rows, cols];
+/// cols % 32 == 0). Bitwise identical to swiglu_clamp() followed by prefill_q8::quantize_f32(), including zeroed
+/// padded tail scale rows [rows, act_scale_ld(rows)).
+void q4_swiglu_clamp_q8_planes(const float* gate, const float* up, void* q8_act,
+                               int cols, int rows, float limit, void* stream);
+#endif
 #endif
 
 /// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
@@ -829,13 +892,15 @@ void q4_gdn_decode_fused_seqs_64(const float* qkv_gate, const float* beta_alpha,
 
 /// Multi-sequence read-only fused GDN verify for concurrent batch DFlash2 (`Engine::step_windows()`):
 /// 0-ULP identical math to `q4_gdn_decode_fused_ro` across `segs.n` contiguous sequence runs (up to 64 sequences).
-/// Never mutates `segs.past[i]` or `segs.state[i]`; stashes raw_qkv, qkv, alpha, beta for copy-on-commit.
+/// Never mutates `segs.past[i]` or `segs.state[i]` unless `lazy_prev && lazy_prev->any_prev` (fused FP32 lazy commit);
+/// stashes raw_qkv, qkv, alpha, beta for copy-on-commit.
 void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                  const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream, bool state_bf16 = false);
+                                 float eps, void* stream, bool state_bf16 = false,
+                                 const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 /// Tree-aware multi-sequence read-only GDN verify descriptor (B <= 8 per sequence, up to 64 sequences).
 struct Q4GdnRoSeqsTree {
@@ -853,10 +918,11 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
                                       float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch multi-sequence copy-on-commit of GDN `past` and `state` across `n_items` (layer, seq) items.
-/// Items with `n_keep <= 0` are skipped.
+/// Items with `n_keep <= 0` are skipped. `do_state` / `do_conv` allow splitting conv-only commit from state-only flush.
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
                                    int s_dim, int v_heads, int k_heads, void* stream,
-                                   bool state_bf16 = false);
+                                   bool state_bf16 = false,
+                                   bool do_state = true, bool do_conv = true);
 
 /// Multi-sequence B<=8 mini-tree descriptor (up to 64 contiguous segments, each rows <= 8).
 /// `at` is a device pointer to `[total_rows * 2]` int64 pairs where `at[2 * first[si]]` is the dynamic
@@ -1093,6 +1159,8 @@ void metal_qsa_topk_part_release_scratch(void* stream);
 
 /// Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + top-K (STRATA_METAL_QSA_SCORE_V3=1, default OFF).
 bool q4_metal_qsa_score_v3_enabled() noexcept;
+/// Streaming-ring QSA score V3/V4 gate (strictly apple9-m4-16g tier default + STRATA_METAL_QSA_SCORE_V3).
+bool q4_metal_qsa_score_v3_stream_enabled() noexcept;
 void set_qsa_score_v3_for_test(int mode) noexcept;
 bool q4_qsa_score_v3_u16_ready(bool f16_idx);
 bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
@@ -1100,11 +1168,22 @@ bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16
                          int64_t pos, int rows, void* stream, const long long* at = nullptr,
                          bool uniform_committed = false, void* idx_qh_scratch = nullptr,
                          size_t idx_qh_scratch_bytes = 0);
+/// Pure-MSL-3.1 32x32 simdgroup_half8x8 monotonic-uint16 QSA indexer score (STRATA_METAL_QSA_SCORE_M3_U16;
+/// default ON strictly on verified apple9-m4-16g under STRATA_METAL_AUTOTUNE, OFF on all other tiers;
+/// prioritized below Apple10 Metal 4 STRATA_METAL_QSA_SCORE_V3).
+bool q4_metal_qsa_score_m3_u16_enabled() noexcept;
+void set_qsa_score_m3_u16_for_test(int mode) noexcept;
+bool q4_qsa_score_m3_u16_ready(bool f16_idx);
+bool q4_qsa_score_m3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false);
 bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
                         int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
                         void* stream, const long long* at = nullptr, bool per_row_at = false);
 
 namespace metal_detail {
+const std::string& qwen4_source();
 const std::string& qsa_mpp_source();
 bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16, void* score_out,
                          int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
@@ -1408,11 +1487,28 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 /// Test override for STRATA_POLY_QSA_PAIR_NVFP4: -1 = read env, 0 = force off, 1 = force on.
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
+/// Returns true when 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention is enabled
+/// (default ON strictly on verified sm120-96g-linux, sm120-8g-wddm-32g, sm89-24g-linux-resident,
+/// and sm89-16g-wddm-32g when !is_muse_glimmer && !dump under STRATA_CUDA_AUTOTUNE; OFF on all other
+/// tiers; roll back via STRATA_POLY_QSA_PAIR_NVFP4=0, STRATA_QSA_V3=0, or STRATA_CUDA_AUTOTUNE=0).
+bool q4_qsa_pair_nvfp4_f16pv_enabled() noexcept;
+
+/// Test override for 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention: -1 = tier default, 0 = off, 1 = on.
+void q4_qsa_pair_nvfp4_f16pv_override(int mode) noexcept;
+
 /// Returns true when opt-in 2-query paired Q8_0 QSA prompt attention (STRATA_POLY_QSA_PAIR_Q8=1) is enabled.
 bool q4_qsa_pair_q8_enabled() noexcept;
 
 /// Test override for STRATA_POLY_QSA_PAIR_Q8: -1 = read env, 0 = force off, 1 = force on.
 void q4_qsa_pair_q8_override(int mode) noexcept;
+
+/// Returns true when 3-CTA/SM FP16-acc PV paired Q8_0 QSA prompt attention is enabled
+/// (default ON strictly on verified sm89-24g-linux-resident and sm89-16g-wddm-32g
+/// under STRATA_CUDA_AUTOTUNE; OFF on all other tiers).
+bool q4_qsa_pair_q8_f16pv_enabled() noexcept;
+
+/// Test override for 3-CTA/SM FP16-acc PV paired Q8_0 QSA prompt attention: -1 = tier default, 0 = off, 1 = on.
+void q4_qsa_pair_q8_f16pv_override(int mode) noexcept;
 
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0
@@ -1428,7 +1524,9 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
 #if defined(STRATA_POLY_HAS_KV_COW)
                       , const QsaKv2Seg* pfx = nullptr
 #endif
-                      , bool sel_sorted = true);
+                      , bool sel_sorted = true,
+                      void* q8p_act = nullptr, int64_t q8p_total_rows = 0, int q8p_row_off = 0,
+                      bool qg_bf16 = false);
 #if defined(STRATA_POLY_HAS_KV_COW)
 inline bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -1475,6 +1573,33 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
 
+/// Direct prefill_q8 activation-plane output variant of q4_gdn_prompt_fused(): fuses output RMSNorm +
+/// sigmoid/SiLU gating + bit-exact prefill_q8 quantization (including zero-padded tail scale rows)
+/// directly into `q8p_out`, eliminating the gated_ FP32 HBM round-trip before B.wo.
+bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, void* q8p_out,
+                             float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream);
+/// Native BF16-input variants of q4_gdn_prompt_fused[_q8p] (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1):
+/// reads BF16 `qkv_in` and `z_in` (keeping `alpha_in`, `beta_in`, `hist`, `conv_w`, and `state` in FP32).
+bool q4_gdn_prompt_fused_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                              const float* alpha_in, const float* beta_in, int ab_stride,
+                              const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                              float* state, const float* o_norm, float* out,
+                              float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                              int s_dim, int v_heads, int k_heads, int rows, float eps,
+                              bool sigmoid_gate, void* stream);
+bool q4_gdn_prompt_fused_q8p_bf16(const uint16_t* qkv_in, int qkv_stride, const uint16_t* z_in, int z_stride,
+                                  const float* alpha_in, const float* beta_in, int ab_stride,
+                                  const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                                  float* state, const float* o_norm, void* q8p_out,
+                                  float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                                  int s_dim, int v_heads, int k_heads, int rows, float eps,
+                                  bool sigmoid_gate, void* stream);
+
 // ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
 
 /// Returns true when STRATA_QSA_SELECT_V2 is enabled (default OFF).
@@ -1484,11 +1609,16 @@ bool q4_qsa_select_v2_enabled();
 /// 2 = 3xTF32 TC + cluster/reg, 3 = BF16 TC + force non-cluster reg/wide decode top-k.
 void q4_qsa_select_v2_override(int mode);
 
-/// Opt-in QSA block scorer: register-resident decode (rows <= 8) or BF16 / 3xTF32 TC prompt scorer (rows > 8).
+/// Opt-in QSA block scorer: register-resident decode (rows <= 16) or BF16 / 3xTF32 TC prompt scorer (rows > 16).
+/// Supports 2-segment KV CoW (`pfx`) on CUDA when `STRATA_POLY_HAS_KV_COW` is defined.
 /// Returns true if launched, false to fall back to stock q4_qsa_score.
 bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                     int64_t pos, int rows, void* stream, const long long* at = nullptr);
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                     , const QsaKv2Seg* pfx = nullptr
+#endif
+                     );
 
 /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
 /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
@@ -1558,6 +1688,10 @@ bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
                              bool sigmoid_gate, void* stream, const uint16_t* z_npu_tiled = nullptr,
                              int z_npu_row_off = 0);
+#endif
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+inline bool q4_qsa_pair_q8_f16pv_enabled() noexcept { return false; }
+inline void q4_qsa_pair_q8_f16pv_override(int) noexcept {}
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -1636,6 +1770,10 @@ struct Q4StepIndirectMeta {
     float*   gdn_state_base[kMaxSegs] = {};   ///< seq_state(s, state_)
     float*   gdn_snap_base[kMaxSegs] = {};    ///< rows_of_[first].snap (or nullptr)
     QsaSegRowMap row_chunks[kRowChunks] = {}; ///< 4 x 64 B: row_chunks[c].slot[r] = seq for row (64*c + r)
+    uint8_t  gdn_ro_slot = 0;                 ///< current step RO stash ping-pong slot (0 or 1)
+    uint8_t  gdn_prev_ro_slot = 0;            ///< pending lazy-commit RO stash slot (0 or 1)
+    uint16_t gdn_prev_first[kMaxSegs] = {};   ///< previous step RO starting row for segment sg
+    uint8_t  gdn_prev_keep[kMaxSegs] = {};    ///< previous step kept count (0 = skip lazy commit)
 };
 
 /// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
@@ -1742,7 +1880,8 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                    size_t q8_rs, int rows, float scale, void* stream,
                    const float* qg = nullptr, void* q8_out = nullptr,
-                   const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
+                   const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false,
+                   bool sel_sorted = true);
 
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// CUDA SM80+ Tensor Core / split-K fast path for multi-segment attention (`qwen4_qsa_tc.cu`).
@@ -1806,8 +1945,10 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch commit of ALL GDN layers across ALL batch segments with exact per-segment keep[sg] (0 = no-op).
+/// `do_state` / `do_conv` allow splitting conv-only commit (at keep_step_multi) from state-only flush (on lazy commit boundaries).
 void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
-                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16 = false);
+                                   int s_dim, int v_heads, int k_heads, void* stream, bool state_bf16 = false,
+                                   bool do_state = true, bool do_conv = true);
 
 /// Read-only multi-sequence PLE dilated causal conv + SiLU + residual add (never mutates per-slot ple_hist).
 void q4_ple_conv_res_segs_ro(const float* conv_in, const float* gated, const float* w_conv, const SeqStates& seqs,
@@ -1831,13 +1972,16 @@ void q4_gdn_decode_fused_seqs_indirect(const float* qkv_gate, const float* beta_
                                        float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                                        float eps, void* stream, bool state_bf16 = false);
 
-/// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state).
+/// Device-indirect read-only multi-sequence fused GDN verify (0-ULP identical math; never mutates past/state unless
+/// `ro_slot_stride_f > 0`, which enables ping-pong 0-ULP FP32 fused lazy commit of `d_meta->gdn_prev_*` in the same pass).
+/// Optional `max_segs > 0` caps static `grid.y` to `min(max_segs, total_rows)` (for active sequence upper bound or bucketed wide indirect graphs).
 void q4_gdn_decode_fused_seqs_ro_indirect(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                           const Q4StepIndirectMeta* d_meta, ptrdiff_t past_off, ptrdiff_t state_off,
                                           float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                           const float* dt, const float* a, const float* o_norm,
                                           float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream, bool state_bf16 = false);
+                                          float eps, void* stream, bool state_bf16 = false, int max_segs = 0,
+                                          size_t ro_slot_stride_f = 0);
 
 /// Device-indirect multi-sequence PLE dilated causal conv1d + SiLU + residual add (supports up to
 /// Q4StepIndirectMeta::kMaxSegs segments and optional FP32 snapshots via `d_meta`).
@@ -1846,15 +1990,17 @@ void q4_ple_conv_res_seqs_indirect(const float* conv_in, const float* gated, con
                                    float* hidden, int channels, int conv_k, int dil, int total_rows, void* stream);
 
 /// Device-indirect read-only multi-sequence PLE dilated causal conv1d + SiLU + residual add (stashes `conv_in` -> `ro_in`).
+/// Optional `max_segs > 0` caps `grid.y` to `min(max_segs, total_rows)` for bucketed wide indirect graphs.
 void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, const float* w_conv,
                                       const Q4StepIndirectMeta* d_meta, ptrdiff_t hist_off,
                                       float* ro_in, float* hidden, int channels, int conv_k, int dil,
-                                      int total_rows, void* stream);
+                                      int total_rows, void* stream, int max_segs = 0);
 
 /// Device-indirect scatter of trunk hidden states `src[(first+j)*dh]` -> `gdn_state_base[sg] + hn_off + (1+j)*dh`
 /// for `--batch-mtp` / multi-draft step graphs (replaces per-row `cudaMemcpyAsync` with baked sequence pointers).
+/// Optional `max_segs > 0` caps `grid.y` to `min(max_segs, total_rows)` for bucketed wide indirect graphs.
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
-                                 size_t dh, int total_rows, void* stream);
+                                 size_t dh, int total_rows, void* stream, int max_segs = 0);
 
 /// By-value source pointer table for single-launch `keep_step()` `step_h_` gather (up to kQsaSegMaxRows rows).
 struct Q4PtrTable {
@@ -1874,6 +2020,9 @@ void q4_gather_step_h_ptrs(Q4PtrTable src_ptrs, float* dst, size_t dh, int n_row
 
 /// Single-launch bit-exact non-overlapping copy of `n_seqs` rows `tbl.src[i][0..dh)` -> `tbl.dst[i][0..dh)`.
 void q4_shift_hn_ptrs(Q4ShiftHnTable tbl, size_t dh, int n_seqs, void* stream);
+
+/// Tiny 1-CTA device-to-device extract of `in[i].token -> out_tok[i]` (i = 0..n-1) for 1-graph chained draft hops.
+void q4_extract_likeliest_tokens(const Likeliest* in, int32_t* out_tok, int n, void* stream);
 #endif
 #if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
 /// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
@@ -1886,6 +2035,29 @@ void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_byt
                      void* stream);
 #endif
 #else
+/// UMA device-resident segment metadata for zero-rebuild Metal 4 multi-sequence Tree16 step_windows() graphs.
+/// Updated via std::memcpy before graph replay so waterfill count partitions share a single recorded graph.
+struct alignas(16) MetalStepTree16SegMeta {
+    int32_t first[64];     ///< segment start row in [0, R) for si in [0, n_seqs)
+    int32_t rows[64];      ///< segment row count for si (1..16)
+    int32_t tree_idx[64];  ///< PolyTreeSpec16 index (= seqs[si])
+    int32_t row_seg[64];   ///< for each global row r in [0, R): segment index si
+    int32_t row_off[64];   ///< for each global row r in [0, R): local offset r - first[si]
+    int64_t seg_pos[64];   ///< pos0[si]
+    int32_t n_seqs;
+    int32_t total_rows;
+    int32_t _pad[2];
+};
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808);
+static_assert(offsetof(MetalStepTree16SegMeta, first) == 0);
+static_assert(offsetof(MetalStepTree16SegMeta, rows) == 256);
+static_assert(offsetof(MetalStepTree16SegMeta, tree_idx) == 512);
+static_assert(offsetof(MetalStepTree16SegMeta, row_seg) == 768);
+static_assert(offsetof(MetalStepTree16SegMeta, row_off) == 1024);
+static_assert(offsetof(MetalStepTree16SegMeta, seg_pos) == 1280);
+static_assert(offsetof(MetalStepTree16SegMeta, n_seqs) == 1792);
+static_assert(offsetof(MetalStepTree16SegMeta, total_rows) == 1796);
+
 struct Q4MetalKvSeqs {
     static constexpr int kMax = 32;
     int n_rows = 0;
@@ -1907,8 +2079,11 @@ bool q4_metal_batch_nvfp4_enabled() noexcept;
 
 /// Single-launch multi-sequence K+V scatter store on Metal (FP16, Q8_0, or NVFP4-G16, up to 32 rows).
 /// `head_dim` is required when `seqs.is_nvfp4 != 0`.
+/// When `d_segs != nullptr`, `seqs.{k,v}_{data,scales}[0..n_segs-1]` and `seqs.pfx_len[0..n_segs-1]` are indexed
+/// per segment via `d_segs->row_seg[r]` while `seqs.n_rows` gives total rows.
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream, int head_dim = 0);
+                            int kv_elems, void* stream, int head_dim = 0,
+                            const MetalStepTree16SegMeta* d_segs = nullptr, int n_segs = 0);
 
 /// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
@@ -2046,10 +2221,14 @@ struct QsaA10SharedPfxScoreDesc {
 };
 
 /// Opt-in Apple10 shared-prefix single-tile QSA score (FP16 or FP32 idx_pool, optional suffix segments).
+/// When `d_segs != nullptr`, reads segment mapping and positions from `d_segs` (and optional `at_base`),
+/// and supports `desc.pfx_blocks == 0` (independent non-CoW prompts routed directly to Stage 2).
 bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
                                  float* score, int score_stride, int max_blocks,
                                  int idx_heads, int idx_dim, int idx_block,
-                                 bool f16_idx, void* stream);
+                                 bool f16_idx, void* stream,
+                                 const MetalStepTree16SegMeta* d_segs = nullptr,
+                                 const long long* at_base = nullptr);
 
 /// Opt-in Apple10 multi-sequence QSA attend (Q8_0 or FP16, dim == 256, up to 32 rows).
 bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
@@ -2188,6 +2367,73 @@ void q4_hk_k8v4_store_chunked(const float* k, const float* v, const long long* a
 
 /// Updates one sequence's device-side epoch word in stream order (zero host lifetime hazard, graph-safe).
 void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);
+
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+/// One plane of a batched multi-sequence shared host-KV layer (`STRATA_POLY_BATCH_HK_SEG=1`, CUDA/HIP).
+/// `dev` holds `[seq0_ring | ... | seqK_ring | shared_cache | bypass]` contiguously in VRAM, while
+/// `seq_host_chunks` is a fixed-address device array `[n_seq]` of per-sequence chunk tables `[max_chunks]`.
+struct Q4HkBatchPlane {
+    uint8_t* dev = nullptr;
+    uint8_t* const* const* seq_host_chunks = nullptr;
+    int row_bytes = 0;
+    int host_row_bytes = 0;
+    int conv = 0;
+    int _pad = 0;
+};
+
+/// One QSA attention layer's batched multi-sequence shared host-KV descriptor (CUDA Graph capturable).
+struct Q4HkBatchLayer {
+    uint64_t* ent = nullptr;
+    Q4HkBatchPlane plane[4];
+    int n_planes = 0;
+    int n_seq = 0;
+};
+
+/// Per-instance device scratch for `q4_hk_translate_shared_seqs()` (allocated only when `q4_batch_hk_seg_enabled()`).
+/// `mark` is laid out as `[n_seq, mark_stride]` ints (zero between calls) so distinct sequences never collide
+/// and multi-row same-sequence calls deduplicate cold block misses automatically.
+/// `counters` aliases `hk_scratch_.counters` so clock monotonicity and totals stay unified across prefill & decode.
+struct Q4HkBatchScratch {
+    int32_t* mark = nullptr;
+    int32_t* miss_blk = nullptr;
+    uint8_t* miss_seq = nullptr;
+    int32_t* miss_slot = nullptr;
+    int32_t* counters = nullptr;
+    size_t mark_stride = 0;
+    int miss_cap = 0;
+};
+
+/// Returns true when batched multi-sequence shared host-KV decode (`STRATA_POLY_BATCH_HK_SEG`) is enabled.
+/// Auto-active on verified Linux 96 GiB Blackwell hosts (`sm120-96g-linux` under `--kv-block-cache` + `--batch > 0`)
+/// when `STRATA_CUDA_AUTOTUNE` is enabled; explicit `STRATA_POLY_BATCH_HK_SEG=0/1` always overrides, and all
+/// other tiers/HIP stay OFF unless opted in.
+bool q4_batch_hk_seg_enabled() noexcept;
+
+/// Test override for `STRATA_POLY_BATCH_HK_SEG`: -1 = read env / tier default, 0 = force OFF, 1 = force ON.
+void q4_batch_hk_seg_override(int mode) noexcept;
+
+/// Single-launch multi-sequence fused KV store into per-sequence VRAM ring (`sid * ring + (cell % ring)`)
+/// and 8192-row chunked pinned host mirror across up to `kQsaSegMaxRows` heterogeneous rows.
+/// Supports `kQsaSegNvfp4`, `kQsaSegFp16`, `kQsaSegQ8_0`, `kQsaSegQ4_0`, and `kQsaSegK8V4`.
+void q4_hk_store_mirror_seqs(const float* k, const float* v, const Q4HkBatchLayer& L,
+                             QsaSegRowMap row_map, const long long* at, int kv_mode,
+                             int n_kv, int head_dim, int ring, int rows, void* stream,
+                             const QsaSegRowMap* d_row_map = nullptr, int row_off = 0);
+
+/// Batched multi-sequence shared block-cache translation across up to `kQsaSegMaxRows` heterogeneous rows
+/// (direct `row_map` or device-indirect `d_row_map + row_off`, 100% CUDA Graph capturable).
+/// Ring cells map to `sid * ring + (cell % ring)`; cold blocks hit or fill into
+/// `[cache_base, cache_base + 4 * (slots + bypass))` tagged by `d_seq_epoch[sid]`.
+void q4_hk_translate_shared_seqs(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                 int rows, int32_t* out_ids, const long long* at, int max_m_per_seq,
+                                 int slack, int ring, int cache_base, int slots, int bypass,
+                                 const uint32_t* d_seq_epoch, QsaSegRowMap row_map,
+                                 const QsaSegRowMap* d_row_map, int row_off,
+                                 const Q4HkBatchLayer& L, const Q4HkBatchScratch& S, void* stream);
+#else
+inline bool q4_batch_hk_seg_enabled() noexcept { return false; }
+inline void q4_batch_hk_seg_override(int) noexcept {}
+#endif
 
 #if defined(STRATA_GPU_METAL)
 /// Opt-in Metal host-KV block-cache claim v2 (1 TG per set, register-resident 32 ways, zero CAS;

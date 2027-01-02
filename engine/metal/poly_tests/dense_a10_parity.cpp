@@ -1,4 +1,4 @@
-// metal/poly_tests/dense_a10_parity.cpp - Unit parity & micro-benchmark for Apple10 Metal 4
+// metal/poly_tests/dense_a10_parity.cpp - Unit parity for Apple10 Metal 4
 // Intra-TG + Single-Dispatch Cross-TG Split-K COOP_K4 Dense GEMM (Q8_0, Q6_K, Q4_K, Q5_K),
 // multi-matrix single-dispatch fusion, FP32->FP16 & SwiGLU->FP16 helpers, 1000-iter Split-K
 // coherence stress, and Metal ICB Graph capture/replay.
@@ -11,12 +11,11 @@
 //    single + multi-matrix (count=2,3,5, non-multiple-of-32 outputs), single-dispatch SK=2/4 parity
 //    (count=1,2,3 + non-mult-16 tails), 1000-iter back-to-back Split-K coherence stress test,
 //    rows in {4,5,8,9,12,15,16}, 0xFF NaN output poisoning, and ICB Graph capture/replay.
-//  - Optional --bench flag on Apple10: sweeps {16,8,1} vs {16,4,2}, {16,2,4}, {16,2,2}, {16,4,4}
-//    across 4096->2048, 2048->512+512, 512->2048, 8192->256, and 2048->12544 at rows=4,8,15.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_mpp.hpp"
+#include "../src/poly/poly_env.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
@@ -27,7 +26,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -64,6 +62,8 @@ constexpr const char* kAllPipelines[] = {
     "poly_a10_ksg_coop_q4_K_16_k4_d",
     "poly_a10_ksg_coop_q5_K_16_k2_d",
     "poly_a10_ksg_coop_q5_K_16_k4_d",
+    "poly_a10_ksg_coop_iq4_xs_16_k2_d",
+    "poly_a10_ksg_coop_iq4_xs_16_k4_d",
     "poly_a10_ksg_coop_tm32_q8_0_32_k4_d",
     "poly_a10_ksg_coop_tm32_q8_0_32_k4_d_hoist",
     "poly_a10_ksg_coop_bf16_16_k4_d",
@@ -99,6 +99,11 @@ constexpr V2PipeSpec kFastMathGemmPipelines[] = {
     {"poly_a10_ksg_coop_q8_0_16_k4_d",             128u},
     {"poly_a10_ksg_coop_q8_0_16_k8_d",             256u},
     {"poly_a10_ksg_coop_q8_0_16_k8_sk",            256u},
+    {"poly_a10_ksg_coop_q6_K_16_k4_d",             128u},
+    {"poly_a10_ksg_coop_q4_K_16_k4_d",             128u},
+    {"poly_a10_ksg_coop_q5_K_16_k4_d",             128u},
+    {"poly_a10_ksg_coop_iq4_xs_16_k2_d",            64u},
+    {"poly_a10_ksg_coop_iq4_xs_16_k4_d",           128u},
     {"poly_a10_ksg_coop_pipe_q8_0_k8_16_k8_d",     256u},
     {"poly_a10_dense_simt_k8_k1_r1",               128u},
     {"poly_a10_dense_simt_k8_k1_r2",               128u},
@@ -341,62 +346,30 @@ ErrStat check_err(const std::vector<float>& got, const std::vector<float>& ref, 
     return st;
 }
 
-int test_splitk_a10_policy(bool is_a10) {
+int test_dense_a10_policy_flags(bool is_a10) {
     int bad = 0;
     auto expect = [&](bool cond, const char* msg) {
         if (!cond) {
-            std::printf("FAIL splitk_policy: %s\n", msg);
+            std::printf("FAIL dense_a10_policy: %s\n", msg);
             ++bad;
         }
     };
 
-    // With STRATA_METAL_SPLITK_A10 forced ON (default when dense_a10 active): narrow-N Q8_0 with ni >= 2048 selects Split-K
-    // (preserving K_SG == 8 for net >= 16 K-splits); ni < 2048 stays on 16_k8. Pin NO_SK2=0 for baseline checks.
+    // Narrow-N Q8_0 with ni >= 2048 selects Split-K (preserving K_SG == 8 for net >= 16 K-splits);
+    // ni < 2048 stays on 16_k8. Pin NO_SK2=0 for baseline checks.
     p::metal_dense_a10_no_sk2_set_override(0);
-    p::metal_splitk_a10_set_override(1);
-    expect(md::splitk_a10_flag_on(), "splitk override(1) must set flag ON");
     expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048)) == "16_k8_s2",
-           "wo 4096->2048 must select 16_k8_s2 when SPLITK_A10=1");
+           "wo 4096->2048 must select 16_k8_s2");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 1024)) == "16_k8_s2",
-           "sh_gu 2048->1024 must select 16_k8_s2 when SPLITK_A10=1");
+           "sh_gu 2048->1024 must select 16_k8_s2");
     expect(std::string_view(md::dense_a10_pick_label(8, 512, 2048)) == "16_k8",
-           "sh_down 512->2048 (ni < 2048) must stay 16_k8 when SPLITK_A10=1");
+           "sh_down 512->2048 (ni < 2048) must stay 16_k8");
     expect(std::string_view(md::dense_a10_pick_label(8, 8192, 256)) == "16_k8_s4",
-           "gr_down 8192->256 must select 16_k8_s4 when SPLITK_A10=1");
+           "gr_down 8192->256 must select 16_k8_s4");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 12352)) == "32_k4",
            "qkvz_ba 2048->12352 must stay 32_k4");
     expect(std::string_view(md::dense_a10_pick_label(8, 2048, 8192)) == "16_k4",
            "wq 2048->8192 must stay 16_k4");
-
-    // With STRATA_METAL_SPLITK_A10 forced OFF: only Cross-TG Split-K disables -> falls back to sk=1 (16_k8),
-    // while dense_a10 itself remains active on Apple10.
-    p::metal_splitk_a10_set_override(0);
-    expect(!md::splitk_a10_flag_on(), "splitk override(0) must set flag OFF");
-    expect(!p::metal_splitk_a10_enabled(), "metal_splitk_a10_enabled() must be false when override(0)");
-    expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048)) == "16_k8",
-           "wo 4096->2048 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 2048, 1024)) == "16_k8",
-           "sh_gu 2048->1024 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 512, 2048)) == "16_k8",
-           "sh_down 512->2048 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 8192, 256)) == "16_k8",
-           "gr_down 8192->256 must fall back to 16_k8 when SPLITK_A10=0");
-    expect(std::string_view(md::dense_a10_pick_label(8, 2048, 12352)) == "32_k4",
-           "qkvz_ba must remain 32_k4 when SPLITK_A10=0");
-
-    if (is_a10) {
-        p::metal_dense_a10_set_override(1);
-        expect(p::metal_dense_a10_enabled(), "dense_a10 must stay active when SPLITK_A10=0");
-        expect(!p::metal_splitk_a10_enabled(), "splitk_a10 must stay disabled when SPLITK_A10=0");
-        p::metal_splitk_a10_set_override(1);
-        expect(p::metal_splitk_a10_enabled(), "splitk_a10 must enable when SPLITK_A10=1 on Apple10");
-        p::metal_dense_a10_set_override(-1);
-    } else {
-        p::metal_splitk_a10_set_override(1);
-        expect(!p::metal_splitk_a10_enabled(), "splitk_a10 must stay false on non-Apple10");
-    }
-
-    p::metal_splitk_a10_set_override(-1);
 
     // STRATA_METAL_DENSE_A10_Q6K_V2 gate policy check (0=off, 1=nw4_pipe, 2=nw4_lopipe, invalid->0)
     p::metal_dense_a10_q6k_v2_set_override(0);
@@ -423,18 +396,15 @@ int test_splitk_a10_policy(bool is_a10) {
 
     if (!is_a10) {
         p::metal_dense_a10_set_override(1);
-        p::metal_a10_batch_r32_set_override(1);
         p::metal_dense_a10_q6k_v2_set_override(1);
-        expect(!p::metal_a10_batch_r32_enabled(), "non-Apple10 must disable A10_BATCH_R32");
         expect(p::metal_dense_a10_q6k_v2_mode() == 0, "non-Apple10 must disable DENSE_A10_Q6K_V2=1");
         expect(!p::metal_dense_a10_fits(14, 2048, 248320, 4), "non-Apple10 Q6K_V2=1 fits must be false");
         p::warm_dense_a10_pipelines();
         p::metal_dense_a10_q6k_v2_set_override(2);
         expect(p::metal_dense_a10_q6k_v2_mode() == 0, "non-Apple10 must disable DENSE_A10_Q6K_V2=2");
         expect(p::metal_a10_max_decode_rows() == 16, "non-Apple10 max_decode_rows must stay 16");
-        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 A10_BATCH_R32/Q6K_V2 check must allocate 0 bytes");
+        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 Q6K_V2 check must allocate 0 bytes");
         p::metal_dense_a10_q6k_v2_set_override(-1);
-        p::metal_a10_batch_r32_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     } else {
         p::metal_dense_a10_set_override(1);
@@ -449,7 +419,6 @@ int test_splitk_a10_policy(bool is_a10) {
 
     // TM32_LARGE gate policy (opt-in, default OFF; Q8_0 {32,4,1} only for rows 17..32, total_no >= 8192)
     p::metal_dense_a10_no_sk2_set_override(0);
-    p::metal_splitk_a10_set_override(1);
     p::metal_dense_a10_q6k_v2_set_override(0);
     p::metal_dense_a10_tm32_large_set_override(-1);
     {
@@ -497,7 +466,6 @@ int test_splitk_a10_policy(bool is_a10) {
     p::metal_dense_a10_q6k_v2_set_override(-1);
 
     // Phase 1 Track B policy checks: NO_SK2 (0=off, 1=always 16_k8_d, 2=row-adaptive rows>=17), TN32_HOIST, FAST_MATH, PAD_ARRIVE
-    p::metal_splitk_a10_set_override(1);
     p::metal_dense_a10_no_sk2_set_override(0);
     expect(md::dense_a10_no_sk2_flag_val() == 0, "no_sk2 override(0) must return 0");
     expect(std::string_view(md::dense_a10_pick_label(8, 4096, 2048, 8)) == "16_k8_s2", "NO_SK2=0 wo r=8 must be 16_k8_s2");
@@ -543,8 +511,7 @@ int test_splitk_a10_policy(bool is_a10) {
         p::metal_dense_a10_set_override(-1);
     }
     p::metal_dense_a10_no_sk2_set_override(-1);
-    p::metal_splitk_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS STRATA_METAL_SPLITK_A10 & A10_BATCH_R32 & TM32_LARGE & Q6K_V2 & P1B policy check (is_apple10=%d)\n", int(is_a10));
+    if (bad == 0) std::printf("PASS dense_a10 Split-K & TM32_LARGE & Q6K_V2 & P1B policy check (is_apple10=%d)\n", int(is_a10));
     return bad;
 }
 
@@ -553,7 +520,6 @@ int test_kquant_min_rows_policy(bool is_a10) {
         ~Guard() {
             p::metal_dense_a10_set_kquant_min_rows_override(-1);
             p::metal_dense_a10_q6k_v2_set_override(-1);
-            p::metal_a10_batch_r32_set_override(-1);
             p::metal_dense_a10_set_override(-1);
         }
     } guard;
@@ -618,7 +584,6 @@ int test_kquant_min_rows_policy(bool is_a10) {
                "non-Apple10 kquant_min_rows check must allocate 0 bytes");
     } else {
         p::metal_dense_a10_set_override(1);
-        p::metal_a10_batch_r32_set_override(1);
         p::metal_dense_a10_q6k_v2_set_override(0);
 
         p::metal_dense_a10_set_kquant_min_rows_override(0);
@@ -701,7 +666,7 @@ int test_apple10_policy() {
     p::metal_dense_a10_q6k_v2_set_override(0);  // pin Q6K_V2=0 for legacy v1 policy checks
     p::metal_dense_a10_set_override(0);
     expect(!p::metal_dense_a10_enabled(), "override(0) must disable dense_a10");
-    expect(!p::metal_a10_batch_r32_enabled(), "dense_a10=0 must disable a10_batch_r32");
+    expect(p::metal_a10_max_decode_rows() == 16, "dense_a10=0 must cap max_decode_rows at 16");
     expect(p::metal_dense_a10_q6k_v2_mode() == 0, "dense_a10=0 must disable q6k_v2");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 8), "fits must be false when disabled");
     p::metal_dense_a10_set_override(1);
@@ -711,24 +676,14 @@ int test_apple10_policy() {
     g::metal::set_optimize(true);
     expect(p::metal_dense_a10_enabled(), "optimize=true must re-enable dense_a10");
 
-    // Gate #2 rollback: A10_BATCH_R32=0 keeps Checkpoint #4 rows<=16 limit
-    p::metal_a10_batch_r32_set_override(0);
-    expect(!p::metal_a10_batch_r32_enabled(), "override(0) must disable a10_batch_r32");
-    expect(p::metal_a10_max_decode_rows() == 16, "A10_BATCH_R32=0 must cap max_decode_rows at 16");
-    expect(!p::metal_dense_a10_fits(8, 2048, 8192, 17), "A10_BATCH_R32=0: rows=17 must be rejected");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 16), "A10_BATCH_R32=0: rows=16 must fit");
-
-    // Default / override(1): A10_BATCH_R32=1 widens rows to 4..32
-    p::metal_a10_batch_r32_set_override(1);
-    expect(p::metal_a10_batch_r32_enabled(), "override(1) must enable a10_batch_r32 on Apple10");
-    expect(p::metal_a10_max_decode_rows() == 32, "A10_BATCH_R32=1 must widen max_decode_rows to 32");
+    expect(p::metal_a10_max_decode_rows() == 32, "dense_a10=1 must widen max_decode_rows to 32");
 
     // gr_up 256->8192 stays on cur_mmvq
     expect(!p::metal_dense_a10_fits(8, 256, 8192, 8), "gr_up (ni=256) must be rejected");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 3), "rows=3 must be rejected");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 20), "rows=20 must fit with A10_BATCH_R32=1");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 24), "rows=24 must fit with A10_BATCH_R32=1");
-    expect(p::metal_dense_a10_fits(8, 2048, 8192, 32), "rows=32 must fit with A10_BATCH_R32=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 20), "rows=20 must fit when dense_a10=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 24), "rows=24 must fit when dense_a10=1");
+    expect(p::metal_dense_a10_fits(8, 2048, 8192, 32), "rows=32 must fit when dense_a10=1");
     expect(!p::metal_dense_a10_fits(8, 2048, 8192, 33), "rows=33 must be rejected");
     // Q6_K lm_head (Q6K_V2=0): rows 4..8 rejected, rows 9..32 accepted
     expect(!p::metal_dense_a10_fits(14, 2048, 248320, 8), "lm_head Q6_K rows=8 must be rejected when Q6K_V2=0");
@@ -763,9 +718,8 @@ int test_apple10_policy() {
     expect(!p::metal_dense_a10_many_fits(8, 2048, tiny_pair, 2, 8), "sum_no=256 < 512 must be rejected for count>1");
 
     p::metal_dense_a10_q6k_v2_set_override(-1);
-    p::metal_a10_batch_r32_set_override(-1);
     p::metal_dense_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS Apple10 policy & eligibility checks (R<=32 + rollback + Q6K_V2)\n");
+    if (bad == 0) std::printf("PASS Apple10 policy & eligibility checks (R<=32 + Q6K_V2)\n");
     return bad;
 }
 
@@ -785,10 +739,15 @@ int test_apple10_single_parity(g::Stream s, std::mt19937& rng) {
         {"sh_down_q8",     8,  512,  2048,  {4, 5, 8, 12, 16, 17, 20, 24, 28, 31, 32}},
         {"gr_down_q8",     8,  8192, 256,   {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
         {"gr_down_inj_q8", 8,  8192, 260,   {4, 9, 16, 17, 24, 28, 31, 32}},
-        {"dense_q6k",      14, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
-        {"lm_head_q6k",    14, 2048, 65536, {9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
-        {"dense_q4k",      12, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
-        {"dense_q5k",      13, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_q6k",          14, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_q6k_odd_tail", 14, 1536, 1000,  {4, 8, 16}},
+        {"lm_head_q6k",        14, 2048, 65536, {9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_q4k",          12, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_q4k_tail",     12, 1536, 1000,  {4, 8, 16}},
+        {"dense_q5k",          13, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_q5k_tail",     13, 1536, 1000,  {4, 8, 16}},
+        {"dense_iq4xs",        23, 2048, 4096,  {4, 5, 8, 9, 12, 15, 16, 17, 20, 24, 28, 31, 32}},
+        {"dense_iq4xs_tail",   23, 1536, 1000,  {4, 8, 16, 24}},
     };
 
     int bad = 0;
@@ -999,7 +958,7 @@ int test_apple10_splitk_stress(g::Stream s, std::mt19937& rng) {
     constexpr int kIters = 1000;
     constexpr int kVariants = 8;
     constexpr int kNi = 2048;
-    const int kRows = p::metal_a10_batch_r32_enabled() ? 28 : 12;  // 28 exercises TM32 partial 2nd tile (16+12) Split-K!
+    constexpr int kRows = 28;  // exercises TM32 partial 2nd tile (16+12) Split-K!
     constexpr int kNoEven0 = 512;
     constexpr int kNoEven1 = 512;
     constexpr int kNoOdd = 1292;  // non-multiple-of-16 tail (81 tiles)
@@ -1136,8 +1095,7 @@ int test_apple10_graph_replay(g::Stream s, std::mt19937& rng) {
     d_wr.put(w_r_host.data(), w_r_host.size());
     d_wq6.put(w_q6_host.data(), w_q6_host.size());
 
-    std::vector<int> row_cases = {12};
-    if (p::metal_a10_batch_r32_enabled()) row_cases.push_back(28);  // exercises TM32 + SINGLE_SK + Q6_K in ICB capture!
+    std::vector<int> row_cases = {12, 28};  // 28 exercises TM32 + SINGLE_SK + Q6_K in ICB capture!
     int bad = 0;
     for (int rows : row_cases) {
         auto x_host = values(size_t(rows) * size_t(ni), 0.75f);
@@ -1639,194 +1597,6 @@ int test_apple10_q6k_v2_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
-void run_apple10_q6k_lmhead_bench(g::Stream s, std::mt19937& rng) {
-    struct LmShape {
-        const char* name;
-        int ni;
-        int no;
-    };
-    // 248,320 x 2048 (417.2 MiB, 1 copy) & 106,299 x 2048 (170.3 MiB, 2 alternating copies = 340.6 MiB)
-    // exceed M5 Ultra dual-die SLC -> guaranteed SLC-cold!
-    const LmShape shapes[] = {
-        {"lmhead_raw_q6k",         2048, 248320},
-        {"lmhead_compact_raw_q6k", 2048, 106299},
-    };
-    const int row_cases[] = {4, 7, 8, 12, 16, 28};
-
-    std::printf("\n=== Apple10 SLC-Cold Q6_K LM Head Benchmark (v1_16_k2_d vs mma256 vs Q6K_V2 nw4_pipe/nw4_lopipe) ===\n");
-    for (const auto& sh : shapes) {
-        const size_t row_b = q::row_bytes(14, sh.ni);
-        const size_t w_bytes = size_t(sh.no) * row_b;
-        const int copies = (w_bytes < (256ULL << 20)) ? 2 : 1;
-        auto w_tile = make_quant_weights(14, sh.ni, 256, rng);
-        std::vector<uint8_t> w_raw(w_bytes);
-        for (int r = 0; r < sh.no; ++r) {
-            std::memcpy(w_raw.data() + size_t(r) * row_b, w_tile.data() + size_t(r & 255) * row_b, row_b);
-        }
-        std::vector<std::unique_ptr<Buffer>> dw_raw(static_cast<size_t>(copies));
-        for (int c = 0; c < copies; ++c) {
-            dw_raw[size_t(c)] = std::make_unique<Buffer>(w_bytes);
-            dw_raw[size_t(c)]->put(w_raw.data(), w_bytes);
-        }
-        ck(g::stream_synchronize(s));
-
-        auto x_host = values(size_t(32) * size_t(sh.ni), 0.75f);
-        Buffer dx(x_host);
-        Buffer dx_q8(k::native_q8_1_bytes(sh.ni, 32));
-        Buffer dy(size_t(32) * size_t(sh.no) * sizeof(float));
-
-        const int max_chunk = std::max(1, k::native_mmvq_max_rows(14, sh.ni, sh.no));
-        std::printf("\nShape %-22s (Q6_K Raw %d->%d, %.2f MiB, copies=%d, mmvq_max_rows=%d)\n",
-                    sh.name, sh.ni, sh.no,
-                    double(w_bytes) / (1024.0 * 1024.0), copies, max_chunk);
-        std::printf("%4s | %-20s | %8s | %7s\n", "rows", "variant", "ms", "GB/s");
-
-        for (int rows : row_cases) {
-            if (rows > p::metal_a10_max_decode_rows()) continue;
-            void* xh = p::metal_dense_a10_to_half(dx.as(), sh.ni, rows, s, false);
-            k::native_quantize_q8_1(dx.as(), dx_q8.ptr, sh.ni, rows, s);
-            ck(g::stream_synchronize(s));
-            const double bytes = double(w_bytes) + 2.0 * double(sh.ni) * rows + 4.0 * double(sh.no) * rows;
-
-            auto time_variant = [&](const char* label, auto&& fn) {
-                if (!fn(0)) return;
-                ck(g::stream_synchronize(s));
-                double best_ms = 1e30;
-                constexpr int kReps = 20;
-                for (int rd = 0; rd < 3; ++rd) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < kReps; ++i) (void) fn(i + 1);
-                    ck(g::stream_synchronize(s));
-                    const double ms = std::chrono::duration<double, std::milli>(
-                                          std::chrono::steady_clock::now() - t0).count() / kReps;
-                    best_ms = std::min(best_ms, ms);
-                }
-                std::printf("%4d | %-20s | %8.3f | %7.1f\n", rows, label, best_ms, bytes / (best_ms * 1e6));
-            };
-
-            auto w_at = [&](int iter) -> const void* {
-                return dw_raw[size_t(iter % copies)]->ptr;
-            };
-            time_variant("v1_16_k2_d", [&](int iter) {
-                return md::dense_a10_mul_f16_cfg(14, w_at(iter), xh, dy.as(), sh.ni, sh.no, rows, 16, 2, 1, s);
-            });
-            time_variant("mma256", [&](int iter) {
-                const void* w_raw_use = w_at(iter);
-                const size_t x_row_b = k::native_q8_1_bytes(sh.ni, 1);
-                for (int at = 0; at < rows; at += max_chunk) {
-                    const int ch = std::min(max_chunk, rows - at);
-                    k::native_mmvq(14, w_raw_use, static_cast<const uint8_t*>(dx_q8.ptr) + size_t(at) * x_row_b,
-                                   dy.as() + size_t(at) * size_t(sh.no), sh.ni, sh.no, ch, s);
-                }
-                return true;
-            });
-            time_variant("q6k_v2=1 (nw4_pipe)", [&](int iter) {
-                return md::dense_a10_mul_f16_q6k_v2_cfg(w_at(iter), xh, dy.as(), sh.ni, sh.no, rows, 1, s);
-            });
-            time_variant("q6k_v2=2 (nw4_lopipe)", [&](int iter) {
-                return md::dense_a10_mul_f16_q6k_v2_cfg(w_at(iter), xh, dy.as(), sh.ni, sh.no, rows, 2, s);
-            });
-        }
-    }
-}
-
-void run_apple10_bench(g::Stream s, std::mt19937& rng) {
-    struct BenchShape {
-        const char* name;
-        int ni;
-        std::vector<int> n_outs;
-    };
-    const BenchShape shapes[] = {
-        {"wo",      4096, {2048}},
-        {"sh_gu",   2048, {512, 512}},
-        {"sh_down",  512, {2048}},
-        {"gr_down", 8192, {256}},
-        {"qkvz_ba", 2048, {12544}},
-    };
-    struct Cfg {
-        const char* label;
-        int tn, k_sg, sk;
-    };
-    const Cfg cfgs[] = {
-        {"32/k4/s1", 32, 4, 1},
-        {"16/k4/s1", 16, 4, 1},
-        {"16/k8/s1", 16, 8, 1},
-        {"16/k2/s2", 16, 2, 2},
-        {"16/k4/s2", 16, 4, 2},
-        {"16/k2/s4", 16, 2, 4},
-        {"16/k4/s4", 16, 4, 4},
-        {"16/k8/s2", 16, 8, 2},
-        {"16/k8/s4", 16, 8, 4},
-    };
-    std::printf("\n=== Apple10 dense_a10 Q8_0 Single-Dispatch Split-K Config Sweep ===\n");
-    for (const auto& sh : shapes) {
-        const int cnt = int(sh.n_outs.size());
-        int total_no = 0;
-        size_t per_copy = 0;
-        std::vector<size_t> w_off(static_cast<size_t>(cnt));
-        std::vector<std::vector<uint8_t>> w_raws(static_cast<size_t>(cnt));
-        for (int j = 0; j < cnt; ++j) {
-            total_no += sh.n_outs[size_t(j)];
-            w_raws[size_t(j)] = make_quant_weights(8, sh.ni, sh.n_outs[size_t(j)], rng);
-            w_off[size_t(j)] = (per_copy + 255ULL) & ~255ULL;
-            per_copy = w_off[size_t(j)] + w_raws[size_t(j)].size();
-        }
-        const size_t stride = (per_copy + 255ULL) & ~255ULL;
-        const int copies = std::clamp<int>(int((128ULL << 20) / std::max<size_t>(stride, 1)), 2, 64);
-        std::vector<uint8_t> one_copy(stride, 0);
-        for (int j = 0; j < cnt; ++j) {
-            std::memcpy(one_copy.data() + w_off[size_t(j)], w_raws[size_t(j)].data(), w_raws[size_t(j)].size());
-        }
-        Buffer dw(stride * size_t(copies));
-        for (int c = 0; c < copies; ++c) {
-            ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + stride * size_t(c),
-                              one_copy.data(), stride, g::kHostToDevice));
-        }
-        auto x_host = values(size_t(16) * size_t(sh.ni), 0.75f);
-        Buffer dx(x_host);
-        std::vector<std::unique_ptr<Buffer>> dy(static_cast<size_t>(cnt));
-        float* ys[8]{};
-        for (int j = 0; j < cnt; ++j) {
-            dy[size_t(j)] = std::make_unique<Buffer>(size_t(16) * size_t(sh.n_outs[size_t(j)]) * sizeof(float));
-            ys[j] = dy[size_t(j)]->as();
-        }
-
-        const size_t w_bytes = k::native_mmvq_weight_bytes(8, sh.ni, total_no);
-        std::printf("\nShape %-8s (Q8_0 %d->%d, mats=%d, %.2f MB, copies=%d)\n",
-                    sh.name, sh.ni, total_no, cnt, double(w_bytes) / (1024.0 * 1024.0), copies);
-        std::printf("%4s | %-10s | %8s | %7s\n", "rows", "cfg", "us", "GB/s");
-        for (int rows : {4, 8, 15}) {
-            void* xh = p::metal_dense_a10_to_half(dx.as(), sh.ni, rows, s, false);
-            ck(g::stream_synchronize(s));
-            const double bytes = double(w_bytes) + 2.0 * double(sh.ni) * rows + 4.0 * double(total_no) * rows;
-            for (const auto& cfg : cfgs) {
-                if ((sh.ni % (32 * cfg.k_sg * cfg.sk)) != 0) continue;
-                auto run_i = [&](int i) {
-                    const uint8_t* base = static_cast<const uint8_t*>(dw.ptr) + stride * size_t(i % copies);
-                    const void* ws[8]{};
-                    for (int j = 0; j < cnt; ++j) ws[j] = base + w_off[size_t(j)];
-                    return md::dense_a10_mul_many_f16_cfg(8, ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, rows,
-                                                          cfg.tn, cfg.k_sg, cfg.sk, s);
-                };
-                if (!run_i(0)) continue;
-                ck(g::stream_synchronize(s));
-                double best_us = 1e30;
-                const int reps = 100;
-                for (int rd = 0; rd < 3; ++rd) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 1; i <= reps; ++i) (void) run_i(i);
-                    ck(g::stream_synchronize(s));
-                    const double us = std::chrono::duration<double, std::micro>(
-                                          std::chrono::steady_clock::now() - t0).count() / reps;
-                    best_us = std::min(best_us, us);
-                }
-                std::printf("%4d | %-10s | %8.1f | %7.1f\n", rows, cfg.label, best_us, bytes / best_us / 1e3);
-            }
-        }
-    }
-    run_apple10_q6k_lmhead_bench(s, rng);
-}
-
 // ---- Phase 1 Track B Parity (Pillar 1: TN32_HOIST + FAST_MATH + subnormal FP16;
 //      Pillar 2: NO_SK2, fused sh_gu_swiglu_h + ICB 3x replay, PAD_ARRIVE=1 1000-iter stress) ----
 
@@ -2059,117 +1829,6 @@ int test_apple10_p1b_pillar2_parity(g::Stream s, std::mt19937& rng) {
         std::printf("PASS Apple10 P1B Pillar 2 parity (NO_SK2=1/2 row-adaptive rows=8..32, PAD_ARRIVE=1 1000-iter stress + ICB 3x)\n");
     }
     return bad;
-}
-
-void run_apple10_p1b_bench(g::Stream s, std::mt19937& rng) {
-    struct BenchGuard {
-        ~BenchGuard() {
-            p::metal_dense_a10_tn32_hoist_set_override(-1);
-            p::metal_dense_a10_fast_math_set_override(-1);
-            p::metal_dense_a10_pad_arrive_set_override(-1);
-            p::metal_dense_a10_no_sk2_set_override(-1);
-        }
-    } guard;
-
-    const int row_cases[] = {4, 8, 12, 16, 17, 28, 32};
-    constexpr int kCopies = 16;
-
-    auto bench_us = [&](auto&& fn) -> double {
-        for (int w = 0; w < kCopies; ++w) (void) fn(w);
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = 64;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) (void) fn(i);
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    // 1) 32_k4_d (2048 -> 12288): baseline vs TN32_HOIST vs +FAST_MATH (>= 70 MiB rotation)
-    {
-        constexpr int ni = 2048, no = 12288;
-        auto w_one = make_quant_weights(8, ni, no, rng);
-        const size_t w_b = w_one.size();
-        const int copies = std::max(kCopies, int((96ULL << 20) / std::max<size_t>(w_b, 1)));
-        std::vector<std::unique_ptr<Buffer>> dw(static_cast<size_t>(copies));
-        for (int c = 0; c < copies; ++c) {
-            dw[size_t(c)] = std::make_unique<Buffer>(w_b);
-            dw[size_t(c)]->put(w_one.data(), w_b);
-        }
-        auto xh_src = values(32ULL * size_t(ni), 0.75f);
-        Buffer dx(xh_src), dy(32ULL * size_t(no) * sizeof(float));
-        std::printf("\n=== P1B Cold-DRAM Bench 1: 32_k4_d (Q8_0 %d->%d, %.2f MiB x %d = %.1f MiB) ===\n",
-                    ni, no, double(w_b) / (1024.0 * 1024.0), copies, double(w_b * size_t(copies)) / (1024.0 * 1024.0));
-        std::printf("%4s | %10s | %10s | %12s | %7s\n", "rows", "base_us", "hoist_us", "hoist+fm_us", "best_GB/s");
-        for (int rows : row_cases) {
-            if (rows > p::metal_a10_max_decode_rows()) continue;
-            void* xh = p::metal_dense_a10_to_half(dx.as(), ni, rows, s, false);
-            ck(g::stream_synchronize(s));
-            auto run_i = [&](int i) {
-                return p::metal_dense_a10_mul_f16(8, dw[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, s);
-            };
-            p::metal_dense_a10_tn32_hoist_set_override(0);
-            p::metal_dense_a10_fast_math_set_override(0);
-            const double base = bench_us(run_i);
-            p::metal_dense_a10_tn32_hoist_set_override(1);
-            const double hoist = bench_us(run_i);
-            p::metal_dense_a10_fast_math_set_override(1);
-            const double hfm = bench_us(run_i);
-            const double best = std::min({base, hoist, hfm});
-            const double bytes = double(w_b) + 2.0 * double(ni) * rows + 4.0 * double(no) * rows;
-            std::printf("%4d | %10.1f | %10.1f | %12.1f | %9.1f\n", rows, base, hoist, hfm, bytes / best / 1e3);
-        }
-        p::metal_dense_a10_tn32_hoist_set_override(-1);
-        p::metal_dense_a10_fast_math_set_override(-1);
-    }
-
-    // 2) B.wo (4096 -> 2048): 16_k8_s2 (4B) vs 16_k8_s2 (128B pad) vs 16_k8_d (NO_SK2=1) vs row-adaptive (NO_SK2=2)
-    {
-        constexpr int ni = 4096, no = 2048;
-        auto w_one = make_quant_weights(8, ni, no, rng);
-        const size_t w_b = w_one.size();
-        const int copies = std::max(kCopies, int((96ULL << 20) / std::max<size_t>(w_b, 1)));
-        std::vector<std::unique_ptr<Buffer>> dw(static_cast<size_t>(copies));
-        for (int c = 0; c < copies; ++c) {
-            dw[size_t(c)] = std::make_unique<Buffer>(w_b);
-            dw[size_t(c)]->put(w_one.data(), w_b);
-        }
-        auto xh_src = values(32ULL * size_t(ni), 0.75f);
-        Buffer dx(xh_src), dy(32ULL * size_t(no) * sizeof(float));
-        std::printf("\n=== P1B Cold-DRAM Bench 2: B.wo (Q8_0 %d->%d, %.2f MiB x %d = %.1f MiB) ===\n",
-                    ni, no, double(w_b) / (1024.0 * 1024.0), copies, double(w_b * size_t(copies)) / (1024.0 * 1024.0));
-        std::printf("%4s | %9s | %10s | %9s | %10s | %9s\n",
-                    "rows", "sk2_4B", "sk2_128B", "no_sk2=1", "no_sk2=m17", "best_GB/s");
-        for (int rows : row_cases) {
-            if (rows > p::metal_a10_max_decode_rows()) continue;
-            void* xh = p::metal_dense_a10_to_half(dx.as(), ni, rows, s, false);
-            ck(g::stream_synchronize(s));
-            auto run_i = [&](int i) {
-                return p::metal_dense_a10_mul_f16(8, dw[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, s);
-            };
-            p::metal_dense_a10_fast_math_set_override(0);
-            p::metal_dense_a10_no_sk2_set_override(0);
-            p::metal_dense_a10_pad_arrive_set_override(0);
-            const double sk4 = bench_us(run_i);
-            p::metal_dense_a10_pad_arrive_set_override(1);
-            const double sk128 = bench_us(run_i);
-            p::metal_dense_a10_no_sk2_set_override(1);
-            const double k8d = bench_us(run_i);
-            p::metal_dense_a10_no_sk2_set_override(2);
-            const double m17 = bench_us(run_i);
-            const double best = std::min({sk4, sk128, k8d, m17});
-            const double bytes = double(w_b) + 2.0 * double(ni) * rows + 4.0 * double(no) * rows;
-            std::printf("%4d | %9.1f | %10.1f | %9.1f | %10.1f | %9.1f\n",
-                        rows, sk4, sk128, k8d, m17, bytes / best / 1e3);
-        }
-        p::metal_dense_a10_no_sk2_set_override(-1);
-        p::metal_dense_a10_pad_arrive_set_override(-1);
-    }
 }
 
 double l25_dense_dot_f64(const uint8_t* w_gguf_row, const uint16_t* x_h_row, int ni) {
@@ -2606,6 +2265,11 @@ int test_l25_dense_simt_k8_parity(g::Stream s) {
     }
     // Apple10 routing check: rows=4,8 route via simt_k8, rows=9 falls through to FMT=6 coop cleanly.
     if (md::is_apple10() && p::metal_dense_a10_enabled()) {
+        // Isolate rows={8,9} from default-ON pro_tail on apple10-64g+ so simt_k8 and FMT=6 coop are actually exercised.
+        struct ProTailOffGuard {
+            ProTailOffGuard() { p::metal_dense_a10_pro_tail_set_override(0); }
+            ~ProTailOffGuard() { p::metal_dense_a10_pro_tail_set_override(-1); }
+        } pro_tail_off_guard;
         constexpr int ni = 512, no = 259;
         auto raw = l25_quant_q8(ni, no, rng, 0.08f);
         Buffer d_w(raw.size());
@@ -2982,76 +2646,6 @@ int test_l31_dense_k8_large_rows_parity(g::Stream s) {
         std::printf("PASS Apple10 l31_dense_k8_large_rows_parity (2048->12288 & +64, rows=12..32, auto+TN16+TN32 tm32=0/1 + ICB)\n");
     }
     return bad;
-}
-
-void run_l31_k8_12k_bench(g::Stream s, std::mt19937& rng) {
-    constexpr int ni = 2048, no = 12288;
-    auto w_one = make_quant_weights(8, ni, no, rng);
-    const size_t w_b = w_one.size();
-    const int copies = std::max(8, int((96ULL << 20) / std::max<size_t>(w_b, 1)));
-    std::vector<std::unique_ptr<Buffer>> dw_raw(static_cast<size_t>(copies));
-    std::vector<std::unique_ptr<Buffer>> dw_k8(static_cast<size_t>(copies));
-    std::vector<std::unique_ptr<ScopedK8Reg>> regs(static_cast<size_t>(copies));
-    for (int c = 0; c < copies; ++c) {
-        dw_raw[size_t(c)] = std::make_unique<Buffer>(w_b);
-        dw_raw[size_t(c)]->put(w_one.data(), w_b);
-        dw_k8[size_t(c)] = std::make_unique<Buffer>(w_b);
-        dw_k8[size_t(c)]->put(w_one.data(), w_b);
-        p::repack_q8_0_to_k8_inplace_gpu(dw_k8[size_t(c)]->ptr, ni, no, s);
-        regs[size_t(c)] = std::make_unique<ScopedK8Reg>(dw_k8[size_t(c)]->ptr, w_b, ni, no);
-    }
-    ck(g::stream_synchronize(s));
-    auto xh_src = values(32ULL * size_t(ni), 0.75f);
-    Buffer dx(xh_src), dy(32ULL * size_t(no) * sizeof(float));
-
-    auto bench_us = [&](auto&& fn) -> double {
-        for (int w = 0; w < copies; ++w) (void) fn(w);
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = 48;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) (void) fn(i);
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    struct L31BenchGuard {
-        ~L31BenchGuard() {
-            p::metal_dense_a10_tm32_large_set_override(-1);
-        }
-    } guard;
-
-    std::printf("\n=== L31B Cold-DRAM Bench: wqkv_gate_12k (2048->12288, %.2f MiB x %d) ===\n",
-                double(w_b) / (1024.0 * 1024.0), copies);
-    std::printf("%4s | %10s | %12s | %12s | %13s\n",
-                "rows", "raw_q8_us", "k8_tn16_gz2", "k8_tn32_gz2", "k8_tn32_tm32");
-    for (int rows : {8, 12, 16, 20, 24, 28, 32}) {
-        if (rows > p::metal_a10_max_decode_rows()) continue;
-        void* xh = p::metal_dense_a10_to_half(dx.as(), ni, rows, s, false);
-        ck(g::stream_synchronize(s));
-        p::metal_dense_a10_tm32_large_set_override(-1);
-        const double us_raw = bench_us([&](int i) {
-            return p::metal_dense_a10_mul_f16(8, dw_raw[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, s);
-        });
-        p::metal_dense_a10_tm32_large_set_override(0);
-        const double us_tn16_gz2 = bench_us([&](int i) {
-            return md::dense_a10_mul_f16_cfg(8, dw_k8[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, 16, 4, 1, s);
-        });
-        const double us_tn32_gz2 = bench_us([&](int i) {
-            return md::dense_a10_mul_f16_cfg(8, dw_k8[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, 32, 4, 1, s);
-        });
-        p::metal_dense_a10_tm32_large_set_override(1);
-        const double us_tn32_tm32 = bench_us([&](int i) {
-            return md::dense_a10_mul_f16_cfg(8, dw_k8[size_t(i % copies)]->ptr, xh, dy.as(), ni, no, rows, 32, 4, 1, s);
-        });
-        std::printf("%4d | %10.1f | %12.1f | %12.1f | %13.1f\n",
-                    rows, us_raw, us_tn16_gz2, us_tn32_gz2, us_tn32_tm32);
-    }
 }
 
 }  // namespace
@@ -4853,7 +4447,6 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
             p::metal_dense_a10_simt_k8_set_override(-1);
             p::metal_dense_a10_fast_math_set_override(-1);
             p::metal_dense_a10_no_sk2_set_override(-1);
-            p::metal_splitk_a10_set_override(-1);
             p::metal_dense_a10_tm32_large_set_override(-1);
         }
     } guard;
@@ -5237,7 +4830,6 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
     {
         p::metal_dense_a10_fast_math_set_override(0);
         p::metal_dense_a10_no_sk2_set_override(0);
-        p::metal_splitk_a10_set_override(1);
         p::metal_dense_a10_tm32_large_set_override(0);
         p::metal_dense_a10_simt_k8_set_override(1);
 
@@ -5614,259 +5206,383 @@ int test_widem_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
-void run_widem_bench(g::Stream s, std::mt19937& rng) {
-    struct WidemBenchGuard {
-        ~WidemBenchGuard() {
-            p::metal_dense_a10_widem_set_override(-1);
-            p::metal_dense_a10_simt_k8_set_override(-1);
+int test_pro_tail_policy(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL pro_tail policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    p::metal_dense_a10_pro_tail_set_override(-1);
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PRO_TAIL");
+    const bool expect_default = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().dense_a10_pro_tail);
+    expect(md::dense_a10_pro_tail_flag_on() == expect_default,
+           "default flag must match explicit env or Apple10 Pro 64G+ non-Muse tier default");
+    if (!expect_default) {
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "default OFF must keep metal_dense_a10_pro_tail_enabled() == false");
+    }
+
+    if (env_tri < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, 16);
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        expect(md::dense_a10_pro_tail_flag_on(), "pro_20c_64g non-Muse autotune=1 must enable pro_tail flag");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_pro_tail_flag_on(), "AUTOTUNE=0 must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "AUTOTUNE=0 must disable pro_tail enabled()");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::dense_a10_pro_tail_flag_on(), "FORCE_M3=1 must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "FORCE_M3=1 must disable pro_tail enabled()");
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_metal_muse_glimmer_override_for_test(1);
+        expect(!md::dense_a10_pro_tail_flag_on(), "MuseGlimmer must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "MuseGlimmer must disable pro_tail enabled()");
+        md::set_metal_muse_glimmer_override_for_test(0);
+
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            expect(!md::dense_a10_pro_tail_flag_on(), "non-Pro tier must keep pro_tail flag OFF");
+            expect(!p::metal_dense_a10_pro_tail_enabled(), "non-Pro tier must keep pro_tail enabled() OFF");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    p::metal_dense_a10_pro_tail_set_override(0);
+    expect(!md::dense_a10_pro_tail_flag_on(), "override(0) -> false");
+    expect(!p::metal_dense_a10_pro_tail_enabled(), "override(0) -> disabled");
+
+    p::metal_dense_a10_pro_tail_set_override(1);
+    expect(md::dense_a10_pro_tail_flag_on(), "override(1) -> true");
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "non-Apple10 must fail closed");
+        expect(md::dense_a10_scratch_allocated_bytes() == 0, "non-Apple10 must allocate 0 scratch bytes");
+        p::metal_dense_a10_set_override(-1);
+    } else {
+        p::metal_dense_a10_set_override(0);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "dense_a10=0 must disable pro_tail");
+        p::metal_dense_a10_set_override(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "FORCE_M3=1 must fail-close pro_tail even with override(1)");
+        md::set_metal_force_m3_override_for_test(-1);
+        g::metal::set_optimize(false);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "optimize=false must fail-close pro_tail even with override(1)");
+        g::metal::set_optimize(true);
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    p::metal_dense_a10_pro_tail_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS dense_a10_pro_tail policy checks (is_a10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
+int test_pro_tail_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    struct ProTailGuard {
+        ProTailGuard() {
+            p::metal_dense_a10_set_override(1);
+            p::metal_dense_a10_widem_set_override(1);
+            p::metal_dense_a10_simt_k8_set_override(1);
+            p::metal_dense_a10_fast_math_set_override(0);
+            p::metal_dense_a10_no_sk2_set_override(0);
+        }
+        ~ProTailGuard() {
+            p::metal_dense_a10_pro_tail_set_override(-1);
             p::metal_dense_a10_no_sk2_set_override(-1);
-            p::metal_dense_a10_tm32_large_set_override(-1);
+            p::metal_dense_a10_fast_math_set_override(-1);
+            p::metal_dense_a10_simt_k8_set_override(-1);
+            p::metal_dense_a10_widem_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
         }
     } guard;
 
-    struct ScopedStridedK8Reg {
-        const void* ptr = nullptr;
-        size_t span_bytes = 0;
-        ScopedStridedK8Reg(const void* p_in, size_t elem_b, size_t stride_b, int64_t n_copies, int ni, int no)
-            : ptr(p_in), span_bytes(stride_b * size_t(n_copies)) {
-            p::metal_planar_pack_register_strided(ptr, elem_b, stride_b, n_copies,
-                                                  p::PlanarPackFormat::Q8_0_K8, ni, no);
-        }
-        ~ScopedStridedK8Reg() {
-            if (ptr && span_bytes) p::metal_planar_pack_unregister_range(ptr, span_bytes);
-        }
-    };
+    p::metal_dense_a10_pro_tail_set_override(1);
+    if (!p::metal_dense_a10_pro_tail_enabled()) {
+        std::printf("FAIL Apple10: metal_dense_a10_pro_tail_enabled() returned false\n");
+        return 1;
+    }
+    p::warm_dense_a10_pipelines();
 
-    struct WidemShape {
+    struct Shape {
         const char* name;
         int ni;
         std::vector<int> n_outs;
-        int calls_per_rd;
+        bool is_shdown;
     };
-    const WidemShape shapes[] = {
-        {"qkvz_gdn", 2048, {12288},    30},
-        {"qkv_attn", 2048, {6144},     10},
-        {"wo",       4096, {2048},     40},
-        {"sh_gu",    2048, {512, 512}, 40},
-        {"sh_down",   512, {2048},     40},
+    const Shape shapes[] = {
+        {"single_1024x2048",  2048, {1024},       false},
+        {"multi_512x2_2048",  2048, {512, 512},   false},
+        {"single_2048x512",    512, {2048},       true},
+        {"multi_1024x2_512",   512, {1024, 1024}, true},
     };
-    constexpr int kNumShapes = 5;
-    constexpr int kMList[5] = {4, 6, 8, 10, 12};
-    constexpr size_t kMinColdBytes = 420ULL * 1024ULL * 1024ULL;
+    const int test_rows[] = {7, 8, 10, 12, 16};
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    float worst_rel = 0.0f;
+    int checks = 0;
 
-    p::metal_dense_a10_simt_k8_set_override(1);
-    p::metal_dense_a10_no_sk2_set_override(0);
-    p::metal_dense_a10_tm32_large_set_override(0);
-    p::metal_dense_a10_widem_set_override(1);
-    p::warm_dense_a10_pipelines();
-    p::metal_dense_a10_widem_set_override(0);
-
-    const auto& topo = md::hw_topo();
-    std::printf("\n=== Apple10 Wide-M TileQ8_0_K8 DRAM-Cold (>= 420 MiB) A/B Benchmark ===\n");
-    std::printf("device=\"%s\" gpu_cores=%d fast_math=%d\n",
-                topo.device_name.c_str(), topo.gpu_cores, int(p::metal_dense_a10_fast_math_enabled()));
-
-    double tot_base_ms[5]{};
-    double tot_widem_ms[5]{};
-    double tot_oracle_ms[5]{};
-    std::string best_lbl[kNumShapes][5];
-    double best_us_mat[kNumShapes][5]{};
-
-    for (int si = 0; si < kNumShapes; ++si) {
-        const auto& sh = shapes[si];
+    for (const auto& sh : shapes) {
         const int cnt = int(sh.n_outs.size());
-        int total_no = 0;
-        size_t copy_w_bytes = 0;
-        std::vector<size_t> elem_b(static_cast<size_t>(cnt)), stride_b(static_cast<size_t>(cnt));
+        std::vector<std::vector<uint8_t>> raws(static_cast<size_t>(cnt));
+        std::vector<std::vector<float>> w_f32(static_cast<size_t>(cnt));
+        std::vector<std::unique_ptr<Buffer>> dw, dy0, dy1, dy_orac;
+        std::vector<std::unique_ptr<ScopedK8Reg>> regs;
+        const void* ws[8]{};
+        float* ys0[8]{};
+        float* ys1[8]{};
+        float* yso[8]{};
+
         for (int j = 0; j < cnt; ++j) {
-            total_no += sh.n_outs[size_t(j)];
-            elem_b[size_t(j)] = size_t(sh.n_outs[size_t(j)]) * size_t(sh.ni / 32) * 34ULL;
-            stride_b[size_t(j)] = (elem_b[size_t(j)] + 255ULL) & ~255ULL;
-            copy_w_bytes += elem_b[size_t(j)];
+            const int no = sh.n_outs[size_t(j)];
+            raws[size_t(j)] = l25_quant_q8(sh.ni, no, rng, 0.08f);
+            w_f32[size_t(j)].resize(size_t(no) * size_t(sh.ni));
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(raws[size_t(j)].data(), w_f32[size_t(j)].data(),
+                                                           size_t(no) * size_t(sh.ni));
+            dw.push_back(std::make_unique<Buffer>(raws[size_t(j)].size()));
+            dw.back()->put(raws[size_t(j)].data(), raws[size_t(j)].size());
+            p::repack_q8_0_to_k8_inplace_gpu(dw.back()->ptr, sh.ni, no, s);
+            const size_t yb = 16ULL * size_t(no) * sizeof(float);
+            dy0.push_back(std::make_unique<Buffer>(yb));
+            dy1.push_back(std::make_unique<Buffer>(yb));
+            dy_orac.push_back(std::make_unique<Buffer>(yb));
+            ws[j] = dw.back()->ptr;
+            ys0[j] = dy0.back()->as();
+            ys1[j] = dy1.back()->as();
+            yso[j] = dy_orac.back()->as();
         }
-        const int copies = std::max(2, int((kMinColdBytes + copy_w_bytes - 1ULL) / copy_w_bytes));
-        const double pool_mib = double(copy_w_bytes) * double(copies) / (1024.0 * 1024.0);
-
-        std::vector<std::unique_ptr<Buffer>> pools(static_cast<size_t>(cnt));
-        std::vector<std::unique_ptr<ScopedStridedK8Reg>> regs(static_cast<size_t>(cnt));
-        std::vector<std::unique_ptr<Buffer>> dy(static_cast<size_t>(cnt));
-        float* ys[8]{};
+        ck(g::stream_synchronize(s));
         for (int j = 0; j < cnt; ++j) {
-            auto w_raw = l25_quant_q8(sh.ni, sh.n_outs[size_t(j)], rng, 0.08f);
-            Buffer d_one(elem_b[size_t(j)]);
-            d_one.put(w_raw.data(), elem_b[size_t(j)]);
-            p::repack_q8_0_to_k8_inplace_gpu(d_one.ptr, sh.ni, sh.n_outs[size_t(j)], s);
-            ck(g::stream_synchronize(s));
-            auto w_k8 = d_one.read<uint8_t>(elem_b[size_t(j)]);
-
-            pools[size_t(j)] = std::make_unique<Buffer>(stride_b[size_t(j)] * size_t(copies));
-            if (auto* hv = static_cast<uint8_t*>(g::host_view(pools[size_t(j)]->ptr))) {
-                for (int c = 0; c < copies; ++c) {
-                    std::memcpy(hv + stride_b[size_t(j)] * size_t(c), w_k8.data(), elem_b[size_t(j)]);
-                }
-            } else {
-                for (int c = 0; c < copies; ++c) {
-                    ck(g::memcpy_sync(static_cast<uint8_t*>(pools[size_t(j)]->ptr) + stride_b[size_t(j)] * size_t(c),
-                                      w_k8.data(), elem_b[size_t(j)], g::kHostToDevice));
-                }
-            }
-            regs[size_t(j)] = std::make_unique<ScopedStridedK8Reg>(
-                pools[size_t(j)]->ptr, elem_b[size_t(j)], stride_b[size_t(j)], copies, sh.ni, sh.n_outs[size_t(j)]);
-            dy[size_t(j)] = std::make_unique<Buffer>(16ULL * size_t(sh.n_outs[size_t(j)]) * sizeof(float));
-            ys[j] = dy[size_t(j)]->as();
+            regs.push_back(std::make_unique<ScopedK8Reg>(dw[size_t(j)]->ptr, raws[size_t(j)].size(),
+                                                         sh.ni, sh.n_outs[size_t(j)]));
         }
 
-        auto x_f32 = values(16ULL * size_t(sh.ni), 0.75f);
-        Buffer dx(x_f32);
-        const int reps = (copy_w_bytes >= (8ULL << 20)) ? 64 : 160;
-        size_t cursor = 0;
+        std::vector<uint16_t> x_h(16ULL * size_t(sh.ni));
+        std::vector<float> x_q(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) {
+            x_h[i] = ggml_fp32_to_fp16(xd(rng));
+            x_q[i] = ggml_fp16_to_fp32(x_h[i]);
+        }
+        Buffer d_x(x_h.size() * sizeof(uint16_t));
+        d_x.put(x_h.data(), x_h.size() * sizeof(uint16_t));
 
-        auto fill_ws = [&](size_t idx, const void* ws_out[8]) {
-            const size_t slot = idx % size_t(copies);
+        for (int rows : test_rows) {
             for (int j = 0; j < cnt; ++j) {
-                ws_out[j] = static_cast<const uint8_t*>(pools[size_t(j)]->ptr) + stride_b[size_t(j)] * slot;
+                const size_t nb = size_t(rows) * size_t(sh.n_outs[size_t(j)]) * sizeof(float);
+                ck(g::memset_async(dy0[size_t(j)]->ptr, 0xFF, nb, s));
+                ck(g::memset_async(dy1[size_t(j)]->ptr, 0xFF, nb, s));
+                ck(g::memset_async(dy_orac[size_t(j)]->ptr, 0xFF, nb, s));
             }
-        };
 
-        // Full-pool warmup pass (touch all copies) to stabilize GPU clocks & TLB before M=4 baseline.
-        {
-            void* xh_w = p::metal_dense_a10_to_half(dx.as(), sh.ni, kMList[0], s, false);
-            p::metal_dense_a10_widem_set_override(0);
-            for (int c = 0; c < copies; ++c) {
-                const void* ws[8]{};
-                fill_ws(cursor++, ws);
-                (void) p::metal_dense_a10_mul_many_f16(8, ws, xh_w, ys, sh.n_outs.data(), cnt, sh.ni, kMList[0], s);
+            // 1) PRO_TAIL=0 must not hit pro_tail counters and stays byte-identical to WIDEM=1 baseline.
+            const uint64_t p0_r8 = md::dense_a10_pro_tail_pipe16_r8_count_for_test();
+            const uint64_t p0_k2 = md::dense_a10_pro_tail_k2_shdown_count_for_test();
+            p::metal_dense_a10_pro_tail_set_override(0);
+            const bool ok0 = p::metal_dense_a10_mul_many_f16(8, ws, d_x.ptr, ys0, sh.n_outs.data(), cnt, sh.ni, rows, s);
+            const bool off_clean = (md::dense_a10_pro_tail_pipe16_r8_count_for_test() == p0_r8 &&
+                                    md::dense_a10_pro_tail_k2_shdown_count_for_test() == p0_k2);
+
+            // 2) PRO_TAIL=1 routing + counter verification + exact oracle kernel match.
+            p::metal_dense_a10_pro_tail_set_override(1);
+            const uint64_t p1_r8_before = md::dense_a10_pro_tail_pipe16_r8_count_for_test();
+            const uint64_t p1_k2_before = md::dense_a10_pro_tail_k2_shdown_count_for_test();
+            const bool ok1 = p::metal_dense_a10_mul_many_f16(8, ws, d_x.ptr, ys1, sh.n_outs.data(), cnt, sh.ni, rows, s);
+            const uint64_t r8_delta = md::dense_a10_pro_tail_pipe16_r8_count_for_test() - p1_r8_before;
+            const uint64_t k2_delta = md::dense_a10_pro_tail_k2_shdown_count_for_test() - p1_k2_before;
+
+            const bool expect_k2 = sh.is_shdown && rows >= 8;
+            const bool expect_r8 = !sh.is_shdown && (rows == 7 || rows == 8);
+            bool ok_orac = true;
+            if (expect_k2) {
+                ok_orac = md::dense_a10_mul_many_f16_cfg(8, ws, d_x.ptr, yso, sh.n_outs.data(), cnt, sh.ni, rows,
+                                                         16, 2, 1, s);
+            } else if (!sh.is_shdown) {
+                ok_orac = md::dense_a10_mul_many_f16_pipe16_k8_d(ws, d_x.ptr, yso, sh.n_outs.data(), cnt, sh.ni, rows, s);
             }
             ck(g::stream_synchronize(s));
-        }
 
-        auto bench_us = [&](auto&& fn) -> double {
-            const int warm = std::min(copies, 16);
-            for (int w = 0; w < warm; ++w) {
-                if (!fn(cursor++)) return -1.0;
+            const uint64_t want_k2 = expect_k2 ? 1ULL : 0ULL;
+            const uint64_t want_r8 = expect_r8 ? 1ULL : 0ULL;
+            if (!ok0 || !ok1 || !ok_orac || !off_clean || r8_delta != want_r8 || k2_delta != want_k2 ||
+                !md::dense_a10_tile_arrive_all_zero()) {
+                std::printf("FAIL pro_tail %s r%d: ok=(%d,%d,%d) off_clean=%d r8=%llu/%llu k2=%llu/%llu arr0=%d\n",
+                            sh.name, rows, int(ok0), int(ok1), int(ok_orac), int(off_clean),
+                            (unsigned long long) r8_delta, (unsigned long long) want_r8,
+                            (unsigned long long) k2_delta, (unsigned long long) want_k2,
+                            int(md::dense_a10_tile_arrive_all_zero()));
+                ++bad;
+                continue;
             }
-            ck(g::stream_synchronize(s));
-            double rds[5]{};
-            for (int rd = 0; rd < 5; ++rd) {
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < reps; ++i) (void) fn(cursor++);
-                ck(g::stream_synchronize(s));
-                rds[rd] = std::chrono::duration<double, std::micro>(
-                              std::chrono::steady_clock::now() - t0).count() / double(reps);
-            }
-            std::sort(rds, rds + 5);
-            return rds[2];  // median of 5 DRAM-cold rounds
-        };
 
-        std::printf("\nShape %-10s (TileQ8_0_K8 %d->%d, cnt=%d, %dx/rd, %.2f MiB x %d = %.1f MiB cold)\n",
-                    sh.name, sh.ni, total_no, cnt, sh.calls_per_rd,
-                    double(copy_w_bytes) / (1024.0 * 1024.0), copies, pool_mib);
-        std::printf("%3s | %-14s | %8s | %7s | %7s\n", "M", "variant", "us/call", "GB/s", "ms/rd");
-
-        for (int mi = 0; mi < 5; ++mi) {
-            const int M = kMList[mi];
-            void* xh = p::metal_dense_a10_to_half(dx.as(), sh.ni, M, s, false);
-            ck(g::stream_synchronize(s));
-            const double bytes = double(copy_w_bytes) + 2.0 * double(sh.ni) * double(M) + 4.0 * double(total_no) * double(M);
-
-            double cur_best_us = 1e30;
-            std::string cur_best_name;
-
-            auto record = [&](const char* label, double us, bool is_candidate) {
-                if (us <= 0.0) return;
-                const double gbs = bytes / (us * 1e3);
-                const double ms_rd = us * double(sh.calls_per_rd) / 1000.0;
-                std::printf("%3d | %-14s | %8.2f | %7.1f | %7.3f\n", M, label, us, gbs, ms_rd);
-                if (is_candidate && us < cur_best_us) {
-                    cur_best_us = us;
-                    cur_best_name = label;
+            for (int j = 0; j < cnt; ++j) {
+                const int no = sh.n_outs[size_t(j)];
+                const size_t nel = size_t(rows) * size_t(no);
+                const auto g0 = dy0[size_t(j)]->read(nel);
+                const auto g1 = dy1[size_t(j)]->read(nel);
+                if (expect_k2 || !sh.is_shdown) {
+                    const auto go = dy_orac[size_t(j)]->read(nel);
+                    if (std::memcmp(g1.data(), go.data(), nel * sizeof(float)) != 0) {
+                        std::printf("FAIL pro_tail %s[%d] r%d: PRO_TAIL=1 not bitwise identical to oracle kernel\n",
+                                    sh.name, j, rows);
+                        ++bad;
+                    }
+                } else {
+                    // rows == 7 on shdown must fall through identically to PRO_TAIL=0
+                    if (std::memcmp(g1.data(), g0.data(), nel * sizeof(float)) != 0) {
+                        std::printf("FAIL pro_tail %s[%d] r%d: fallthrough not bitwise identical to PRO_TAIL=0\n",
+                                    sh.name, j, rows);
+                        ++bad;
+                    }
                 }
-            };
-
-            // 1) baseline_prod (WIDEM=0, SIMT_K8=1)
-            p::metal_dense_a10_widem_set_override(0);
-            const double us_base = bench_us([&](size_t idx) {
-                const void* ws[8]{};
-                fill_ws(idx, ws);
-                return p::metal_dense_a10_mul_many_f16(8, ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, M, s);
-            });
-            record("baseline_prod", us_base, true);
-            tot_base_ms[mi] += us_base * double(sh.calls_per_rd) / 1000.0;
-
-            // 2) Winning pipelined coop kernel: pipe_16_k8_d
-            record("pipe_16_k8_d", bench_us([&](size_t idx) {
-                const void* ws[8]{};
-                fill_ws(idx, ws);
-                return md::dense_a10_mul_many_f16_pipe16_k8_d(ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, M, s);
-            }), true);
-
-            // 3) Active FP16-FMA pure-SIMT kernels (k4_r4, k1/k4_r6, k1_r8)
-            if (M == 6 || M == 8) {
-                record("h16_k1", bench_us([&](size_t idx) {
-                    const void* ws[8]{};
-                    fill_ws(idx, ws);
-                    return md::dense_a10_simt_k8_h16_raw(ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, M, 1, s);
-                }), true);
+                // FP64 reference check
+                double sq_diff = 0.0, sq_ref = 0.0;
+                bool finite = true;
+                for (int r = 0; r < rows; ++r) {
+                    for (int c = 0; c < no; c += 7) {
+                        double acc = 0.0;
+                        const float* wr = w_f32[size_t(j)].data() + size_t(c) * size_t(sh.ni);
+                        const float* xr = x_q.data() + size_t(r) * size_t(sh.ni);
+                        for (int i = 0; i < sh.ni; ++i) acc += double(wr[i]) * double(xr[i]);
+                        const float v = g1[size_t(r) * size_t(no) + size_t(c)];
+                        if (!std::isfinite(v)) { finite = false; break; }
+                        const double d = double(v) - acc;
+                        sq_diff += d * d;
+                        sq_ref += acc * acc;
+                    }
+                }
+                const float rel = float(std::sqrt(sq_diff) / (1e-12 + std::sqrt(sq_ref)));
+                worst_rel = std::max(worst_rel, rel);
+                if (!finite || rel > 1e-2f) {
+                    std::printf("FAIL pro_tail %s[%d] r%d ref: finite=%d rel=%.3e\n", sh.name, j, rows, int(finite), rel);
+                    ++bad;
+                }
             }
-            if (M == 4 || M == 6) {
-                record("h16_k4", bench_us([&](size_t idx) {
-                    const void* ws[8]{};
-                    fill_ws(idx, ws);
-                    return md::dense_a10_simt_k8_h16_raw(ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, M, 4, s);
-                }), true);
-            }
-
-            // 4) widem_prod (WIDEM=1 oracle policy)
-            p::metal_dense_a10_widem_set_override(1);
-            const double us_widem = bench_us([&](size_t idx) {
-                const void* ws[8]{};
-                fill_ws(idx, ws);
-                return p::metal_dense_a10_mul_many_f16(8, ws, xh, ys, sh.n_outs.data(), cnt, sh.ni, M, s);
-            });
-            record("widem_prod", us_widem, false);
-            tot_widem_ms[mi] += us_widem * double(sh.calls_per_rd) / 1000.0;
-
-            tot_oracle_ms[mi] += cur_best_us * double(sh.calls_per_rd) / 1000.0;
-            best_lbl[si][mi] = cur_best_name;
-            best_us_mat[si][mi] = cur_best_us;
+            ++checks;
         }
     }
 
-    std::printf("\n=== Weighted 5-Shape Total (ms/rd: 30*qkvz_gdn + 10*qkv_attn + 40*wo + 40*sh_gu + 40*sh_down) ===\n");
-    std::printf("%3s | %10s | %10s | %9s | %7s | %10s | %9s | %7s\n",
-                "M", "base_ms", "widem_ms", "delta_ms", "delta%", "oracle_ms", "orac_d_ms", "orac%");
-    for (int mi = 0; mi < 5; ++mi) {
-        const double d_ms = tot_widem_ms[mi] - tot_base_ms[mi];
-        const double d_pct = 100.0 * d_ms / tot_base_ms[mi];
-        const double o_ms = tot_oracle_ms[mi] - tot_base_ms[mi];
-        const double o_pct = 100.0 * o_ms / tot_base_ms[mi];
-        std::printf("%3d | %10.3f | %10.3f | %+9.3f | %+6.2f%% | %10.3f | %+9.3f | %+6.2f%%\n",
-                    kMList[mi], tot_base_ms[mi], tot_widem_ms[mi], d_ms, d_pct,
-                    tot_oracle_ms[mi], o_ms, o_pct);
+    // 3x bit-exact Metal ICB Graph capture & replay covering [1024, 2048] r8, [512+512, 2048] r8, [2048, 512] r8 & r12
+    {
+        p::metal_dense_a10_pro_tail_set_override(1);
+        auto w1024_raw = l25_quant_q8(2048, 1024, rng, 0.08f);
+        auto wg_raw = l25_quant_q8(2048, 512, rng, 0.08f);
+        auto wu_raw = l25_quant_q8(2048, 512, rng, 0.08f);
+        auto wd_raw = l25_quant_q8(512, 2048, rng, 0.08f);
+        Buffer dw1024(w1024_raw.size()), dwg(wg_raw.size()), dwu(wu_raw.size()), dwd(wd_raw.size());
+        dw1024.put(w1024_raw.data(), w1024_raw.size());
+        dwg.put(wg_raw.data(), wg_raw.size());
+        dwu.put(wu_raw.data(), wu_raw.size());
+        dwd.put(wd_raw.data(), wd_raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(dw1024.ptr, 2048, 1024, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwg.ptr, 2048, 512, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwu.ptr, 2048, 512, s);
+        p::repack_q8_0_to_k8_inplace_gpu(dwd.ptr, 512, 2048, s);
+        ck(g::stream_synchronize(s));
+        ScopedK8Reg r1024(dw1024.ptr, w1024_raw.size(), 2048, 1024);
+        ScopedK8Reg rg(dwg.ptr, wg_raw.size(), 2048, 512);
+        ScopedK8Reg ru(dwu.ptr, wu_raw.size(), 2048, 512);
+        ScopedK8Reg rd(dwd.ptr, wd_raw.size(), 512, 2048);
+
+        auto x2 = values(12ULL * 2048ULL, 0.75f);
+        auto x5 = values(12ULL * 512ULL, 0.75f);
+        Buffer dx2(x2), dx5(x5);
+        Buffer dy1024(8ULL * 1024ULL * 4ULL), dyg(8ULL * 512ULL * 4ULL), dyu(8ULL * 512ULL * 4ULL);
+        Buffer dyd8(8ULL * 2048ULL * 4ULL), dyd12(12ULL * 2048ULL * 4ULL);
+        const void* ws_gu[2] = {dwg.ptr, dwu.ptr};
+        float* ys_gu[2] = {dyg.as(), dyu.as()};
+        const int nos_gu[2] = {512, 512};
+
+        auto poison = [&]() {
+            ck(g::memset_async(dy1024.ptr, 0xFF, 8ULL * 1024ULL * 4ULL, s));
+            ck(g::memset_async(dyg.ptr,    0xFF, 8ULL * 512ULL * 4ULL, s));
+            ck(g::memset_async(dyu.ptr,    0xFF, 8ULL * 512ULL * 4ULL, s));
+            ck(g::memset_async(dyd8.ptr,   0xFF, 8ULL * 2048ULL * 4ULL, s));
+            ck(g::memset_async(dyd12.ptr,  0xFF, 12ULL * 2048ULL * 4ULL, s));
+        };
+        auto run_seq = [&]() -> bool {
+            void* xh2 = p::metal_dense_a10_to_half(dx2.as(), 2048, 8, s, false);
+            void* xh5 = p::metal_dense_a10_to_half(dx5.as(), 512, 12, s, true);
+            if (!xh2 || !xh5) return false;
+            if (!p::metal_dense_a10_mul_f16(8, dw1024.ptr, xh2, dy1024.as(), 2048, 1024, 8, s)) return false;
+            if (!p::metal_dense_a10_mul_many_f16(8, ws_gu, xh2, ys_gu, nos_gu, 2, 2048, 8, s)) return false;
+            if (!p::metal_dense_a10_mul_f16(8, dwd.ptr, xh5, dyd8.as(), 512, 2048, 8, s)) return false;
+            return p::metal_dense_a10_mul_f16(8, dwd.ptr, xh5, dyd12.as(), 512, 2048, 12, s);
+        };
+
+        poison();
+        const bool ok_e = run_seq();
+        ck(g::stream_synchronize(s));
+        auto r1024_e = dy1024.read(8ULL * 1024ULL);
+        auto rg_e = dyg.read(8ULL * 512ULL);
+        auto ru_e = dyu.read(8ULL * 512ULL);
+        auto rd8_e = dyd8.read(8ULL * 2048ULL);
+        auto rd12_e = dyd12.read(12ULL * 2048ULL);
+
+        ck(g::begin_capture(s));
+        const bool cap_ok = run_seq();
+        g::Graph gr{};
+        ck(g::end_capture(s, &gr));
+        if (!ok_e || !cap_ok) {
+            g::graph_destroy(gr);
+            std::printf("FAIL pro_tail ICB eager=%d capture=%d\n", int(ok_e), int(cap_ok));
+            ++bad;
+        } else {
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            for (int rep = 0; rep < 3; ++rep) {
+                poison();
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                if (!md::dense_a10_tile_arrive_all_zero() ||
+                    std::memcmp(dy1024.read(8ULL * 1024ULL).data(), r1024_e.data(), 8ULL * 1024ULL * 4ULL) != 0 ||
+                    std::memcmp(dyg.read(8ULL * 512ULL).data(), rg_e.data(), 8ULL * 512ULL * 4ULL) != 0 ||
+                    std::memcmp(dyu.read(8ULL * 512ULL).data(), ru_e.data(), 8ULL * 512ULL * 4ULL) != 0 ||
+                    std::memcmp(dyd8.read(8ULL * 2048ULL).data(), rd8_e.data(), 8ULL * 2048ULL * 4ULL) != 0 ||
+                    std::memcmp(dyd12.read(12ULL * 2048ULL).data(), rd12_e.data(), 12ULL * 2048ULL * 4ULL) != 0) {
+                    std::printf("FAIL pro_tail ICB replay rep=%d: diverged from eager\n", rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
     }
 
-    std::printf("\n=== Oracle Winner Per (Shape, M) ===\n");
-    std::printf("%-10s | %-18s | %-18s | %-18s | %-18s | %-18s\n",
-                "shape", "M=4", "M=6", "M=8", "M=10", "M=12");
-    for (int si = 0; si < kNumShapes; ++si) {
-        std::printf("%-10s", shapes[si].name);
-        for (int mi = 0; mi < 5; ++mi) {
-            char cell[32];
-            std::snprintf(cell, sizeof(cell), "%s(%.1f)", best_lbl[si][mi].c_str(), best_us_mat[si][mi]);
-            std::printf(" | %-18s", cell);
-        }
-        std::printf("\n");
+    if (bad == 0) {
+        std::printf("PASS Apple10 dense_a10_pro_tail parity + Default-OFF byte-identity + 3x ICB replay "
+                    "(%d checks, worst_rel=%.3e)\n",
+                    checks, worst_rel);
     }
+    return bad;
 }
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    bool do_bench_widem = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-        else if (std::string_view(argv[i]) == "--bench-widem") do_bench_widem = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -5877,23 +5593,6 @@ int main(int argc, char** argv) {
                 int(is_a10), int(g::metal::optimize()), int(p::metal_dense_a10_enabled()),
                 p::metal_dense_a10_q6k_v2_mode(), int(md::dense_a10_widem_flag_on()));
 
-    if (do_bench_widem && !do_bench) {
-        if (!is_a10) {
-            std::printf("SKIP --bench-widem: requires Apple10\n");
-        } else {
-            if (!p::metal_dense_a10_enabled()) {
-                p::metal_dense_a10_set_override(1);
-            }
-            p::warm_dense_a10_pipelines();
-            std::mt19937 rng(42);
-            run_widem_bench(s, rng);
-        }
-        g::metal::set_optimize(false);
-        ck(g::stream_destroy(s));
-        ggml_quantize_free();
-        return 0;
-    }
-
     if (!is_a10) {
         // Non-Apple10 gate: must stay disabled with 0 GPU bytes allocated even with STRATA_METAL_DENSE_A10=1.
         if (p::metal_dense_a10_enabled() || p::metal_dense_a10_q6k_v2_mode() != 0) {
@@ -5902,6 +5601,7 @@ int main(int argc, char** argv) {
             ++bad;
         }
         p::warm_dense_a10_pipelines();
+        bad += test_pro_tail_policy(false);
         bad += test_widem_zero_compile_policy(false);
         if (md::dense_a10_scratch_allocated_bytes() != 0) {
             std::printf("FAIL non-Apple10: warm_dense_a10_pipelines allocated %zu bytes (expected 0)\n",
@@ -5926,7 +5626,7 @@ int main(int argc, char** argv) {
             ++bad;
         }
         // Utility kernel live parity + compile-check all MSL pipelines on non-Apple10 too.
-        bad += test_splitk_a10_policy(false);
+        bad += test_dense_a10_policy_flags(false);
         bad += test_kquant_min_rows_policy(false);
         bad += test_bf16_policy(false);
         bad += test_bf16_all_policy(false);
@@ -5959,7 +5659,8 @@ int main(int argc, char** argv) {
         }
     } else {
         bad += test_apple10_policy();
-        bad += test_splitk_a10_policy(true);
+        bad += test_pro_tail_policy(true);
+        bad += test_dense_a10_policy_flags(true);
         bad += test_kquant_min_rows_policy(true);
         if (!p::metal_dense_a10_enabled()) {
             std::printf("NOTE: STRATA_METAL_DENSE_A10 not enabled in env; forcing override=1 for Apple10 parity\n");
@@ -5974,12 +5675,12 @@ int main(int argc, char** argv) {
             ++bad;
         }
         const size_t arrive_tile_b = size_t(want_stride) * 256ULL * sizeof(uint32_t);
-        const size_t want_scratch = (p::metal_a10_batch_r32_enabled() ? 2ULL : 1ULL) *
+        const size_t want_scratch = 2ULL *
             (256ULL * 1024ULL + 128ULL * 1024ULL + 1024ULL * 1024ULL + arrive_tile_b);
         if (md::dense_a10_scratch_allocated_bytes() != want_scratch) {
-            std::printf("FAIL Apple10 scratch size: got %zu B, expected %zu B (batch_r32=%d, pad_arrive=%d)\n",
+            std::printf("FAIL Apple10 scratch size: got %zu B, expected %zu B (pad_arrive=%d)\n",
                         md::dense_a10_scratch_allocated_bytes(), want_scratch,
-                        int(p::metal_a10_batch_r32_enabled()), int(p::metal_dense_a10_pad_arrive_enabled()));
+                        int(p::metal_dense_a10_pad_arrive_enabled()));
             ++bad;
         }
         bad += check_compile_all_pipelines();
@@ -6012,15 +5713,10 @@ int main(int argc, char** argv) {
             bad += test_a10_small_n_policy_and_parity(s, true);
             bad += test_l25_fmt6_tn32_hoist_parity(s, rng);
             bad += test_l31_dense_k8_large_rows_parity(s);
+            p::metal_dense_a10_pro_tail_set_override(0);
             bad += test_widem_parity(s, rng);
-            if (do_bench) {
-                run_apple10_bench(s, rng);
-                run_apple10_p1b_bench(s, rng);
-                run_l31_k8_12k_bench(s, rng);
-            }
-            if (do_bench_widem) {
-                run_widem_bench(s, rng);
-            }
+            p::metal_dense_a10_pro_tail_set_override(-1);
+            bad += test_pro_tail_parity(s, rng);
         } else {
             std::printf("FAIL Apple10: metal_dense_a10_enabled() remained false\n");
             ++bad;

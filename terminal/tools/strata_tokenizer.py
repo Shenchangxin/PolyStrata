@@ -21,6 +21,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+import contextlib
 import json
 import os
 import pathlib
@@ -233,7 +234,8 @@ TEKKEN_NUM3_PATTERN = (
 TEKKEN_PATTERNS = {"tekken": TEKKEN_PATTERN, "tekken-num3": TEKKEN_NUM3_PATTERN}
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
-                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN, **TEKKEN_PATTERNS}
+                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN,
+                "llama4": GPT4O_PATTERN, **TEKKEN_PATTERNS}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
 # Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
@@ -827,6 +829,8 @@ class PromptEncoder:
     `max_special_len`.
     """
 
+    _supports_encode_guard = True
+
     def __init__(self, tok, keep: int = 4):
         self.tok, self.keep = tok, keep
         # (text, plain spans, ids, mark ends, mark counts)
@@ -834,7 +838,7 @@ class PromptEncoder:
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+    def encode(self, text: str, plain=(), store: bool = True, *, encode_guard=None) -> list[int]:
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
@@ -850,13 +854,15 @@ class PromptEncoder:
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
-            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            with (encode_guard(len(text)) if encode_guard is not None else contextlib.nullcontext()):
+                ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
-            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+            with (encode_guard(len(text) - c) if encode_guard is not None else contextlib.nullcontext()):
+                tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
             ids = src[2][:n] + tail
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
@@ -870,7 +876,11 @@ class PromptEncoder:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
 
-    def encode_known_prefix(self, text: str, shared_chars: int, plain=(), store: bool = True) -> list[int]:
+    encode._supports_encode_guard = True
+
+    def encode_known_prefix(
+        self, text: str, shared_chars: int, plain=(), store: bool = True, *, encode_guard=None
+    ) -> list[int]:
         """Encode `text` reusing an entry known to share at least `shared_chars` characters and plain spans."""
         plain = tuple(sorted(plain))
         with self.lock:
@@ -888,10 +898,13 @@ class PromptEncoder:
                 if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                     src, cut_k = e, k
         if src is None:
+            if encode_guard is not None:
+                return self.encode(text, plain, store=store, encode_guard=encode_guard)
             return self.encode(text, plain, store=store)
         c, n = src[3][cut_k], src[4][cut_k]
         rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
-        tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+        with (encode_guard(len(text) - c) if encode_guard is not None else contextlib.nullcontext()):
+            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
         ids = src[2][:n] + tail
         ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
         counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
@@ -902,6 +915,8 @@ class PromptEncoder:
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
+
+    encode_known_prefix._supports_encode_guard = True
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
@@ -933,6 +948,8 @@ def extract(gguf_path, out_dir) -> dict:
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM)"
                               if tk.pre_sequence
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O)"
+                              if tk.pre == "llama4"
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O), with tokenizer.json's "
                               "ignore_merges" if tk.pre_pattern == GPT4O_PATTERN
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges)"

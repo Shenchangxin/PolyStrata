@@ -2295,13 +2295,16 @@ int main(int argc, char** argv){
             return mism;
         };
 
-        g::DeviceProp dp{};
-        const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
         const bool autotune = p::metal_detail::metal_autotune_enabled();
         const int iq3s_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
         const bool want_iq3s_k1 = (iq3s_env >= 0) ? (iq3s_env != 0) : autotune;
         const int iq3_mma_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3_MMA");
-        const bool want_iq3_mma = is_a10 && ((iq3_mma_env >= 0) ? (iq3_mma_env != 0) : autotune);
+        const auto& topo = p::metal_detail::hw_topo();
+        const bool want_iq3_mma =
+            (iq3_mma_env >= 0)
+                ? (iq3_mma_env != 0)
+                : (autotune && ((p::metal_detail::is_apple10_gen17(topo) && topo.gpu_cores >= 16) ||
+                                p::metal_detail::metal_tier_defaults_now().iq3_mma));
         const bool want_t21 = want_iq3_mma || want_iq3s_k1;
         const bool want_t16 = want_iq3s_k1;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_t21 ||
@@ -2311,7 +2314,10 @@ int main(int argc, char** argv){
             ++bad;
         }
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
-        const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
+        const bool want_q568 = (q568_env && *q568_env)
+                                   ? (std::string(q568_env) != "0")
+                                   : ((autotune && p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo())) ||
+                                      p::metal_detail::metal_m3_ops_opt_enabled());
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(14) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(8) != want_q568) {
@@ -3350,14 +3356,15 @@ int main(int argc, char** argv){
         p::dq_cache_free(stream);
         // Check power-of-two growth without forcing a full 64 MiB allocation on small Macs.
         const size_t mib = size_t(1) << 20;
+        const size_t max_dq = p::metal_detail::dq_store_max_bytes();
         const size_t cap = p::metal_detail::dq_store_cap_bytes();
         const size_t retired = p::metal_detail::dq_store_retired_bytes();
-        if (!cap || (cap & (cap - 1)) || cap < mib || cap > 64 * mib || retired >= cap ||
-            p::metal_detail::dq_store_ensure(64 * mib + 1) != nullptr ||
+        if (!cap || (cap & (cap - 1)) || cap < mib || cap > max_dq || retired >= cap ||
+            p::metal_detail::dq_store_ensure(max_dq + 1) != nullptr ||
             (cap < 8 * mib && (!p::metal_detail::dq_store_ensure(cap + 1) ||
                               p::metal_detail::dq_store_cap_bytes() != 2 * cap ||
                               p::metal_detail::dq_store_retired_bytes() != retired + cap))) {
-            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu\n", cap, retired);
+            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu max_dq=%zu\n", cap, retired, max_dq);
             ++bad;
         }
         // Verify 8-12 GB Mac tier defaults LayerDqCache arena to 64 MiB (instead of 96/128 MiB)

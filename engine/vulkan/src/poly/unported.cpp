@@ -16,6 +16,7 @@
 #include "poly/qwen4_lm_head_sm120.hpp"
 #include "poly/draft_head_q4.hpp"
 #include "poly/draft_head_screen.hpp"
+#include "poly/swap_accept_accounting.hpp"
 #include "vk_host_extra.hpp"
 
 [[noreturn]] static void strata_poly_vulkan_unported(const char* what) {
@@ -93,3 +94,5 @@ auto strata::poly::ds_fold_q8(float const *,int,int,int,void *,void *) -> void {
 auto strata::poly::ds_head_pick(strata::poly::DsScreen const &,void const *,void const *,float const *,int,void *,int *,strata::poly::Likeliest *,void *) -> void { strata_poly_vulkan_unported("poly::ds_head_pick"); }
 auto strata::kernels::gemm_iq_i8_allow(int,bool) -> void {}
 auto strata::poly::q4_qsa_attend_nvfp4_tc(bool) -> void {}
+auto strata::poly::record_window_picks(int const *,int,int *,void *) -> void { strata_poly_vulkan_unported("poly::record_window_picks"); }
+auto strata::poly::count_window_picks_accepted(int *,int,int,int,int,strata::poly::WinKeepRows,int *,void *) -> void { strata_poly_vulkan_unported("poly::count_window_picks_accepted"); }

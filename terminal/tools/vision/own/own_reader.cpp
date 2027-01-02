@@ -76,17 +76,21 @@ struct SveRec {
 // slices of a row, </slice>\n<slice> at the end of a row), each a row of v.tok_embd_sep.  No token limit applies: the tiling bounds a picture.
 template <class Enc>
 bool encode_tiles_recs(const ImageU8& src, const VitGeometry& g, const std::vector<float>& seps, Enc& encode, std::vector<SveRec>& recs, int& n_all,
-                       int& nx0, int& ny0, std::string& err) {
+                       int& nx0, int& ny0, std::string& err, int* grid_x_out = nullptr, int* grid_y_out = nullptr) {
     TiledImage ti;
     if (!prepare_tiles(src, g, ti, err)) { err = "the image could not be preprocessed (" + err + ")"; return false; }
+    if (grid_x_out) *grid_x_out = ti.grid_x;
+    if (grid_y_out) *grid_y_out = ti.grid_y;
     recs.clear();
     auto sep = [&](const std::vector<int>& idx) {
         for (int i : idx) recs.push_back({1, 1, std::vector<float>(seps.begin() + (ptrdiff_t) i * g.out_dim, seps.begin() + (ptrdiff_t) (i + 1) * g.out_dim)});
     };
     const int tiles = 1 + (int) ti.slices.size();
     for (int k = 0; k < tiles; ++k) {
-        if (k == 1) sep({0, 1});
-        else if (k > 1) sep((k - 2) % ti.grid_x == ti.grid_x - 1 ? std::vector<int>{2, 3, 1} : std::vector<int>{2, 1});
+        if (g.has_sep_tokens) {
+            if (k == 1) sep({0, 1});
+            else if (k > 1) sep((k - 2) % ti.grid_x == ti.grid_x - 1 ? std::vector<int>{2, 3, 1} : std::vector<int>{2, 1});
+        }
         SveRec r;
         if (!encode(k == 0 ? ti.overview : ti.slices[(size_t) k - 1], r.rows, r.nx, r.ny, err)) { err = "the vision encoder failed (" + err + ")"; return false; }
         recs.push_back(std::move(r));
@@ -146,6 +150,8 @@ bool own_reader_inject_failure(const char* point) {
 int own_reader_run(const OwnReaderOptions& o) {
     using clock = std::chrono::steady_clock;
     const auto load_t0 = clock::now();
+    const char* vp_env = std::getenv("STRATA_VIT_PROF");
+    [[maybe_unused]] const bool vit_prof = vp_env && *vp_env && std::strcmp(vp_env, "0") != 0;
     // every return before READY goes through here: an "ERR ..." line (the server then starts the CPU reader where this was the GPU one)
     auto fail = [](const std::string& msg, int code) {
         std::printf("ERR %s\n", msg.c_str());
@@ -159,14 +165,17 @@ int own_reader_run(const OwnReaderOptions& o) {
     Gguf gg;
     VitGeometry geo;
     std::string err;
+    const auto gg_t0 = vit_prof ? clock::now() : clock::time_point{};
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     std::vector<float> seps;   // minicpmv4_7: the separator rows written between a picture's tiles
-    if (geo.minicpmv()) {
+    if (geo.minicpmv() && geo.has_sep_tokens) {
         const GgufTensorInfo* t = gg.tensor("v.tok_embd_sep");
         seps.resize((size_t) t->nelem());
         if (!gg.read_f32(*t, seps.data(), err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     }
+    [[maybe_unused]] const double gg_open_ms =
+        vit_prof ? std::chrono::duration<double, std::milli>(clock::now() - gg_t0).count() : 0.0;
     int threads = o.threads;
     std::unique_ptr<VitRef> cpu;
     std::unique_ptr<VitCpu> fast;
@@ -174,7 +183,7 @@ int own_reader_run(const OwnReaderOptions& o) {
     std::unique_ptr<VitGpu> gpu;
     if (o.gpu) {
         std::string why;
-        const int max_hd = geo.pixtral() ? kVitGpuPixtralMaxHeadDim : kVitGpuMaxHeadDim;
+        const int max_hd = (geo.pixtral() || geo.muse_glimmer()) ? kVitGpuPixtralMaxHeadDim : kVitGpuMaxHeadDim;
         if (geo.head_dim > max_hd)
             return fail("this picture reader file has attention heads of size " + std::to_string(geo.head_dim) + "; the GPU picture reader handles up to " +
                             std::to_string(max_hd) + " (the CPU picture reader reads it)", 1);
@@ -203,6 +212,7 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);
         if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
+    gg.close();
     std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
                  std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
@@ -216,28 +226,56 @@ int own_reader_run(const OwnReaderOptions& o) {
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         const char* fw = std::getenv("STRATA_VIT_FAST_WARMUP");
-        const bool fast_warmup = o.fast_warmup || (fw && *fw && std::strcmp(fw, "0") != 0);
-        ImageU8 gray;
-        const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
-        gray.w = gray.h = side;
-        gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
-        PreparedImage wp;
-        TiledImage wt;
+        const bool fast_warmup = (fw && *fw) ? (std::strcmp(fw, "0") != 0) : o.fast_warmup;
         std::vector<float> rows;
         int nx = 0, ny = 0;
         err.clear();
         if (own_reader_inject_failure("warmup")) err = "out of GPU memory" + injected;
-        const bool prepared = err.empty() && (geo.minicpmv() ? prepare_tiles(gray, geo, wt, err) : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err));
-        if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
-        if (prepared && encode(wp, rows, nx, ny, err))
+        bool warmed = false;
+        bool pso_only_warmup = false;
+        if (err.empty() && fast_warmup && gpu->fast_warmup_psos(geo, err)) {
+            warmed = true;
+            pso_only_warmup = true;
+        }
+        if (err.empty() && !warmed) {
+            ImageU8 gray;
+            const int side = fast_warmup ? std::max(256, geo.align() * 4) : 2048;
+            gray.w = gray.h = side;
+            gray.rgb.assign((size_t) side * (size_t) side * 3, 128);
+#ifdef STRATA_VIT_CUDA
+            if (gpu->supports_fast_u8() && !geo.minicpmv()) {
+                warmed = gpu->encode_u8(gray, o.min_tokens, o.max_tokens, rows, nx, ny, err);
+            } else
+#endif
+            {
+                PreparedImage wp;
+                TiledImage wt;
+                const bool prepared = geo.minicpmv() ? prepare_tiles(gray, geo, wt, err)
+                                                     : prepare_image(gray, geo, o.min_tokens, o.max_tokens, wp, err);
+                if (prepared && geo.minicpmv()) wp = std::move(wt.overview);
+                warmed = prepared && encode(wp, rows, nx, ny, err);
+            }
+        }
+        if (warmed) {
+            const double warmup_s = std::chrono::duration<double>(clock::now() - w0).count();
             std::fprintf(stderr, "strata-vision: warmed up at %d image tokens in %.1f s, %.0f MiB of GPU memory%s\n", nx * ny,
-                         std::chrono::duration<double>(clock::now() - w0).count(), (double) gpu->device_bytes() / 1048576.0,
-                         fast_warmup ? " (fast warmup)" : "");
-        else
+                         warmup_s, (double) gpu->device_bytes() / 1048576.0,
+                         pso_only_warmup ? " (fast warmup, PSOs preloaded)" : (fast_warmup ? " (fast warmup)" : ""));
+            if (vit_prof) {
+                const VitLoadProf& lp = gpu->load_prof();
+                std::fprintf(stderr,
+                             "vit-load-prof: gg_open_ms=%.2f cuda_init_ms=%.2f cublas_create_ms=%.2f "
+                             "weights_upload_ms=%.2f size_buffers_ms=%.2f warmup_ms=%.2f\n",
+                             gg_open_ms, lp.cuda_init_ms, lp.cublas_create_ms,
+                             lp.weights_upload_ms, lp.size_buffers_ms, warmup_s * 1000.0);
+                std::fflush(stderr);
+            }
+        } else {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
+        }
     }
 #endif
-    std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+    std::printf("READY %d own shm=1 overview=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
     std::fflush(stdout);
 
     strata::vision_shm::ShmRegion in_shm;
@@ -271,8 +309,16 @@ int own_reader_run(const OwnReaderOptions& o) {
             continue;
         }
         std::string img, out;
-        const bool is_encs = parse_two_after(line, "ENCS ", img, out);
-        if (!is_encs && !parse_two_after(line, "ENC ", img, out)) {
+        bool is_encs = false;
+        bool overview_only = false;
+        if (parse_two_after(line, "ENCSO ", img, out)) {
+            is_encs = true;
+            overview_only = true;
+        } else if (parse_two_after(line, "ENCS ", img, out)) {
+            is_encs = true;
+        } else if (parse_two_after(line, "ENCO ", img, out)) {
+            overview_only = true;
+        } else if (!parse_two_after(line, "ENC ", img, out)) {
             std::printf("ERR expected: ENC <image> <output> or ENCS <in_spec> <out_spec>\n");
             std::fflush(stdout);
             continue;
@@ -321,8 +367,25 @@ int own_reader_run(const OwnReaderOptions& o) {
         const std::string out_target = out_is_shm ? out.substr(4) : out;
         if (geo.minicpmv()) {
             std::vector<SveRec> recs;
-            int n = 0, nx0 = 0, ny0 = 0;
-            if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err)) {
+            int n = 0, nx0 = 0, ny0 = 0, grid_x = 0, grid_y = 0;
+            if (overview_only) {
+                PreparedImage prep_ov;
+                if (!prepare_overview(src, geo, prep_ov, err)) {
+                    std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                SveRec r;
+                if (!encode(prep_ov, r.rows, r.nx, r.ny, err)) {
+                    std::printf("ERR the vision encoder failed (%s)\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                nx0 = r.nx;
+                ny0 = r.ny;
+                n = r.nx * r.ny;
+                recs.push_back(std::move(r));
+            } else if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err, &grid_x, &grid_y)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -337,8 +400,13 @@ int own_reader_run(const OwnReaderOptions& o) {
                 continue;
             }
             const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
-            if (is_encs) std::printf("OK %d %d %d %.0f %zu\n", n, nx0, ny0, ms, total_bytes);
-            else std::printf("OK %d %d %d %.0f\n", n, nx0, ny0, ms);
+            if (!geo.has_sep_tokens) {
+                if (is_encs) std::printf("OK %d %d %d %.0f %zu grid=%dx%d\n", n, nx0, ny0, ms, total_bytes, grid_x, grid_y);
+                else std::printf("OK %d %d %d %.0f grid=%dx%d\n", n, nx0, ny0, ms, grid_x, grid_y);
+            } else {
+                if (is_encs) std::printf("OK %d %d %d %.0f %zu\n", n, nx0, ny0, ms, total_bytes);
+                else std::printf("OK %d %d %d %.0f\n", n, nx0, ny0, ms);
+            }
             std::fflush(stdout);
             continue;
         }
@@ -419,6 +487,17 @@ int own_reader_run(const OwnReaderOptions& o) {
     }
     held_handles.clear();
     in_shm.close();
+#ifdef STRATA_VIT_GPU
+    if (gpu) {
+        const auto td0 = vit_prof ? clock::now() : clock::time_point{};
+        gpu.reset();
+        if (vit_prof) {
+            const double teardown_ms = std::chrono::duration<double, std::milli>(clock::now() - td0).count();
+            std::fprintf(stderr, "vit-load-prof: teardown_ms=%.2f\n", teardown_ms);
+            std::fflush(stderr);
+        }
+    }
+#endif
     return 0;
 }
 

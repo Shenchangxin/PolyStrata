@@ -1,4 +1,4 @@
-// src/poly/qsa_pair_nvfp4_test.cu - Standalone CUDA SM80+ parity & microbenchmark suite for opt-in
+// src/poly/qsa_pair_nvfp4_test.cu - Standalone CUDA SM80+ parity suite for opt-in
 // 2-query paired NVFP4 QSA prompt attention (STRATA_POLY_QSA_PAIR_NVFP4=1, prompt_attn_pair_nvfp4_kernel).
 //
 // Validates exact parity vs stock 1-query prompt_attn_warp_kernel<KV3_NVFP4, 8> across:
@@ -8,7 +8,6 @@
 //   - edge cases: n0 = 0, n1 = 0, both 0, (n0=1, n1=2051), (n0=2051, n1=1), ring = 1024 modular wrap,
 //     GATE = false and GATE = true (both out + q8_out and out=nullptr + q8_out), and large/small Q magnitude
 //     mismatch between q0 and q1 (independent per-query FP16 prescale exponents).
-//   - optional --bench mode comparing 1-query vs 2-query at rows=1024, kv_len=32768, sel_cap=2051, overlap=83%.
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
@@ -26,7 +25,6 @@
 #include <cstring>
 #include <numeric>
 #include <random>
-#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -82,25 +80,32 @@ std::vector<T> d_download(const T* d, size_t n) {
 struct DiffStats {
     float max_abs = 0.0f;
     double rel_l2 = 0.0;
+    double cos_sim = 1.0;
     int nans = 0;
 };
 
 DiffStats compare_vec(const std::vector<float>& got, const std::vector<float>& ref) {
     DiffStats s{};
     if (got.size() != ref.size()) fail("size mismatch in compare_vec");
-    double diff_sq = 0.0, ref_sq = 0.0;
+    double diff_sq = 0.0, ref_sq = 0.0, got_sq = 0.0, dot = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        if (!std::isfinite(got[i])) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
             ++s.nans;
             continue;
         }
-        const double d = (double) got[i] - (double) ref[i];
+        const double g = (double) got[i];
+        const double r = (double) ref[i];
+        const double d = g - r;
         const float ad = (float) std::fabs(d);
         if (ad > s.max_abs) s.max_abs = ad;
         diff_sq += d * d;
-        ref_sq += (double) ref[i] * (double) ref[i];
+        ref_sq += r * r;
+        got_sq += g * g;
+        dot += g * r;
     }
     s.rel_l2 = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+    const double denom = std::sqrt(ref_sq * got_sq);
+    s.cos_sim = (denom > 0.0) ? (dot / denom) : ((diff_sq == 0.0) ? 1.0 : 0.0);
     return s;
 }
 
@@ -567,98 +572,404 @@ void test_matrix_and_edges(std::mt19937& rng, cudaStream_t st) {
     }
     std::printf("[PASS] edge cases (empty, asymmetric, prescale divergence, ring=1024, sel_sorted=false)\n");
 
+#if defined(STRATA_POLY_HAS_KV_COW)
+    // 5) 2-segment KV CoW (`has_pfx=true`): split prefix + suffix NVFP4 buffers must match single-segment
+    //    concatenated buffer 0-ULP bit-exact across boundary-crossing pfx_len={1,15,16,17,64,464}, odd rows={2,17,33},
+    //    both queries crossing pfx_len at different indices inside merged 16-cell tiles, GATE=false/true,
+    //    q8_out, AND direct q8p_act != nullptr!
+    {
+        constexpr int cow_kv = 2048;
+        constexpr int sel_cap = 256;
+        const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+        const float scale = 1.0f / std::sqrt((float) dim);
+
+        // Reuse the first cow_kv rows of `pool` as the single-segment concatenated ground truth.
+        for (int pfx_len : {1, 15, 16, 17, 64, 464}) {
+            const int sfx_len = cow_kv - pfx_len;
+            uint8_t* d_pk = d_alloc<uint8_t>((size_t) pfx_len * row_b);
+            uint8_t* d_pv = d_alloc<uint8_t>((size_t) pfx_len * row_b);
+            uint8_t* d_sk = d_alloc<uint8_t>((size_t) sfx_len * row_b);
+            uint8_t* d_sv = d_alloc<uint8_t>((size_t) sfx_len * row_b);
+            ck(cudaMemcpyAsync(d_pk, pool.d_k, (size_t) pfx_len * row_b, cudaMemcpyDeviceToDevice, st), "D2D pk");
+            ck(cudaMemcpyAsync(d_pv, pool.d_v, (size_t) pfx_len * row_b, cudaMemcpyDeviceToDevice, st), "D2D pv");
+            ck(cudaMemcpyAsync(d_sk, pool.d_k + (size_t) pfx_len * row_b, (size_t) sfx_len * row_b,
+                               cudaMemcpyDeviceToDevice, st), "D2D sk");
+            ck(cudaMemcpyAsync(d_sv, pool.d_v + (size_t) pfx_len * row_b, (size_t) sfx_len * row_b,
+                               cudaMemcpyDeviceToDevice, st), "D2D sv");
+            QsaKv2Seg pfx{};
+            pfx.k_nvfp4 = d_pk;
+            pfx.v_nvfp4 = d_pv;
+            pfx.pfx_len = pfx_len;
+
+            const std::vector<int> row_cases = (pfx_len == 16 || pfx_len == 464) ? std::vector<int>{2, 17, 33}
+                                                                                 : std::vector<int>{17};
+            for (int rows : row_cases) {
+                const auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.8f);
+                const auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.9f);
+
+                // Force every pair (q0, q1) to cross pfx_len at different positions, explicitly including
+                // adjacent boundary cells (pfx_len - 1) and (pfx_len) inside the merged tile.
+                std::vector<int32_t> h_ids((size_t) rows * sel_cap, 0);
+                std::vector<int32_t> h_cnt(rows, 0);
+                for (int r = 0; r < rows; ++r) {
+                    std::vector<int32_t> s;
+                    s.reserve(sel_cap);
+                    // Always include boundary straddlers so pfx_len - 1 and pfx_len share the same 16-cell tile.
+                    const int lo = std::max(0, pfx_len - 5 - (r % 7));
+                    const int hi = std::min(cow_kv, pfx_len + 6 + ((r * 3) % 9));
+                    for (int c = lo; c < hi; ++c) s.push_back(c);
+                    // Add extra prefix cells (if any) and suffix cells at distinct strides for q0 vs q1.
+                    const int stride = (r & 1) ? 7 : 5;
+                    const int phase = (r * 3) % stride;
+                    for (int c = phase; c < cow_kv && (int) s.size() < sel_cap; c += stride) {
+                        if (c < lo || c >= hi) s.push_back(c);
+                    }
+                    std::sort(s.begin(), s.end());
+                    s.erase(std::unique(s.begin(), s.end()), s.end());
+                    if ((int) s.size() > sel_cap) s.resize(sel_cap);
+                    h_cnt[r] = (int32_t) s.size();
+                    std::memcpy(h_ids.data() + (size_t) r * sel_cap, s.data(), s.size() * sizeof(int32_t));
+                }
+
+                float* d_q = d_upload(h_q);
+                float* d_qg = d_upload(h_qg);
+                int32_t* d_ids = d_upload(h_ids);
+                int32_t* d_cnt = d_upload(h_cnt);
+                const size_t n_out = (size_t) rows * (size_t) n_head * (size_t) dim;
+                const size_t q8_b = (size_t) rows * strata::kernels::native_q8_1_bytes(n_head * dim);
+                const size_t act_b = prefill_q8::act_bytes(rows, n_head * dim);
+                float* d_out_1s = d_alloc<float>(n_out);
+                float* d_out_2s = d_alloc<float>(n_out);
+                uint8_t* d_q8_1s = d_alloc<uint8_t>(q8_b);
+                uint8_t* d_q8_2s = d_alloc<uint8_t>(q8_b);
+                uint8_t* d_act_1s = d_alloc<uint8_t>(act_b);
+                uint8_t* d_act_2s = d_alloc<uint8_t>(act_b);
+
+                q4_qsa_v3_override(1);
+                q4_qsa_union_override(0);
+                q4_qsa_pair_nvfp4_override(1);
+
+                // ep=0: GATE=false; ep=1: GATE=true (out + q8_out); ep=2: GATE=true (q8p_act != nullptr)
+                for (int ep = 0; ep < 3; ++ep) {
+                    const float* qg_p = (ep == 0) ? nullptr : d_qg;
+                    float* out_1s = (ep == 2) ? nullptr : d_out_1s;
+                    float* out_2s = (ep == 2) ? nullptr : d_out_2s;
+                    void* q8_1s = (ep == 1) ? d_q8_1s : nullptr;
+                    void* q8_2s = (ep == 1) ? d_q8_2s : nullptr;
+                    void* act_1s = (ep == 2) ? d_act_1s : nullptr;
+                    void* act_2s = (ep == 2) ? d_act_2s : nullptr;
+
+                    if (out_1s) {
+                        ck(cudaMemsetAsync(d_out_1s, 0x5a, n_out * sizeof(float), st), "z out1s");
+                        ck(cudaMemsetAsync(d_out_2s, 0x5a, n_out * sizeof(float), st), "z out2s");
+                    }
+                    if (q8_1s) {
+                        ck(cudaMemsetAsync(d_q8_1s, 0x5a, q8_b, st), "z q81s");
+                        ck(cudaMemsetAsync(d_q8_2s, 0x5a, q8_b, st), "z q82s");
+                    }
+                    if (act_1s) {
+                        ck(cudaMemsetAsync(d_act_1s, 0x5a, act_b, st), "z act1s");
+                        ck(cudaMemsetAsync(d_act_2s, 0x5a, act_b, st), "z act2s");
+                    }
+
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
+                                          d_ids, sel_cap, d_cnt, out_1s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_1s, 0,
+                                          nullptr, true, act_1s, ep == 2 ? rows : 0, 0)) {
+                        fail("kv_cow_2seg nvfp4 single-seg ref returned false");
+                    }
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, out_2s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_2s, 0,
+                                          &pfx, true, act_2s, ep == 2 ? rows : 0, 0)) {
+                        fail("kv_cow_2seg nvfp4 2-seg returned false");
+                    }
+                    if (ep == 2) {
+                        prefill_q8::zero_act_scale_tail(d_act_1s, rows, (int64_t) n_head * dim, st);
+                        prefill_q8::zero_act_scale_tail(d_act_2s, rows, (int64_t) n_head * dim, st);
+                    }
+                    ck(cudaStreamSynchronize(st), "sync kv_cow_2seg nvfp4");
+
+                    if (out_1s) {
+                        const auto h1 = d_download(d_out_1s, n_out);
+                        const auto h2 = d_download(d_out_2s, n_out);
+                        if (std::memcmp(h1.data(), h2.data(), n_out * sizeof(float)) != 0) {
+                            const auto ds = compare_vec(h2, h1);
+                            std::fprintf(stderr,
+                                         "FAIL kv_cow_2seg nvfp4 out 0-ULP [pfx=%d rows=%d ep=%d]: "
+                                         "nans=%d max_abs=%.6e\n",
+                                         pfx_len, rows, ep, ds.nans, ds.max_abs);
+                            std::exit(1);
+                        }
+                    }
+                    if (q8_1s) {
+                        const auto q1 = d_download(d_q8_1s, q8_b);
+                        const auto q2 = d_download(d_q8_2s, q8_b);
+                        if (std::memcmp(q1.data(), q2.data(), q8_b) != 0) {
+                            std::fprintf(stderr, "FAIL kv_cow_2seg nvfp4 q8_out 0-ULP [pfx=%d rows=%d]\n",
+                                         pfx_len, rows);
+                            std::exit(1);
+                        }
+                    }
+                    if (act_1s) {
+                        const auto a1 = d_download(d_act_1s, act_b);
+                        const auto a2 = d_download(d_act_2s, act_b);
+                        if (std::memcmp(a1.data(), a2.data(), act_b) != 0) {
+                            std::fprintf(stderr, "FAIL kv_cow_2seg nvfp4 q8p_act 0-ULP [pfx=%d rows=%d]\n",
+                                         pfx_len, rows);
+                            std::exit(1);
+                        }
+                    }
+                }
+
+                // Also verify sel_sorted=false under CoW bypasses pair kernel -> 0-ULP match with pair_override(0).
+                if (pfx_len == 464 && rows == 17) {
+                    q4_qsa_pair_nvfp4_override(0);
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, d_out_1s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, d_qg, nullptr, 0, &pfx, false))
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false ref failed");
+                    q4_qsa_pair_nvfp4_override(1);
+                    if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_sk, d_sv,
+                                          d_ids, sel_cap, d_cnt, d_out_2s, nullptr, 0,
+                                          dim, n_head, n_kv, rows, scale, 0, st, d_qg, nullptr, 0, &pfx, false))
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false pair=1 failed");
+                    ck(cudaStreamSynchronize(st), "sync cow unsorted nvfp4");
+                    const auto h1 = d_download(d_out_1s, n_out);
+                    const auto h2 = d_download(d_out_2s, n_out);
+                    if (std::memcmp(h1.data(), h2.data(), n_out * sizeof(float)) != 0)
+                        fail("kv_cow_2seg nvfp4 sel_sorted=false did not bypass pair kernel");
+                }
+
+                q4_qsa_pair_nvfp4_override(-1);
+                q4_qsa_union_override(-1);
+                q4_qsa_v3_override(-1);
+                cudaFree(d_q);
+                cudaFree(d_qg);
+                cudaFree(d_ids);
+                cudaFree(d_cnt);
+                cudaFree(d_out_1s);
+                cudaFree(d_out_2s);
+                cudaFree(d_q8_1s);
+                cudaFree(d_q8_2s);
+                cudaFree(d_act_1s);
+                cudaFree(d_act_2s);
+            }
+            cudaFree(d_pk);
+            cudaFree(d_pv);
+            cudaFree(d_sk);
+            cudaFree(d_sv);
+        }
+        std::printf("[PASS] 2-seg KV CoW 0-ULP parity (pfx_len={1,15,16,17,64,464}, rows={2,17,33}, GATE=0/1, q8_out, q8p_act)\n");
+    }
+#endif
+
     free_nvfp4_pool(pool);
 }
 
-void run_bench(std::mt19937& rng, cudaStream_t st) {
+// Standalone software NVFP4-G16 dequant (pure 16-entry E2M1 LUT + software UE4M3) directly from
+// device-stored bytes, independent of GPU PTX / CUDA headers, to catch silent codegen corruption.
+float ref_ue4m3_to_f32(uint8_t c) {
+    if (c == 0u || c >= 0x7Fu) return 0.0f;
+    if (c < 8u) return static_cast<float>(c) * (1.0f / 512.0f);
+    return std::ldexp(1.0f + static_cast<float>(c & 7u) * 0.125f, static_cast<int>(c >> 3) - 7);
+}
+
+void ref_dequant_nvfp4_pool(const std::vector<uint8_t>& raw, int kv_rows, int n_kv, int dim,
+                            std::vector<float>& out) {
+    static constexpr float kE2M1Lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const size_t head_b = kv_nvfp4_bytes_per_head(dim);
+    const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+    const int packed_b = dim / 2;
+    out.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(n_kv) * static_cast<size_t>(dim));
+    for (int c = 0; c < kv_rows; ++c) {
+        for (int h = 0; h < n_kv; ++h) {
+            const uint8_t* src = raw.data() + static_cast<size_t>(c) * row_b + static_cast<size_t>(h) * head_b;
+            float* dst = out.data() + (static_cast<size_t>(c) * n_kv + h) * dim;
+            for (int d = 0; d < dim; ++d) {
+                const uint8_t byte = src[d >> 1];
+                const uint8_t nib = (d & 1) ? static_cast<uint8_t>(byte >> 4) : static_cast<uint8_t>(byte & 0xFu);
+                const float sf = ref_ue4m3_to_f32(src[packed_b + (d >> 4)]);
+                dst[d] = kE2M1Lut[nib] * sf;
+            }
+        }
+    }
+}
+
+std::vector<float> cpu_ref_qsa_attention(const std::vector<float>& q, const std::vector<float>& k_deq,
+                                         const std::vector<float>& v_deq, const std::vector<int32_t>& sel_ids,
+                                         const std::vector<int32_t>& sel_cnt, int rows, int sel_cap,
+                                         int n_head, int n_kv, int dim, float scale) {
+    const int G = n_head / n_kv;
+    std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(dim), 0.0f);
+    std::vector<double> scores;
+    std::vector<double> acc(static_cast<size_t>(dim), 0.0);
+    for (int r = 0; r < rows; ++r) {
+        const int cnt = sel_cnt[r];
+        if (cnt <= 0) continue;
+        const int32_t* ids = sel_ids.data() + static_cast<size_t>(r) * sel_cap;
+        scores.resize(static_cast<size_t>(cnt));
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / G;
+            const float* qp = q.data() + (static_cast<size_t>(r) * n_head + h) * dim;
+            double m = -1e300;
+            for (int i = 0; i < cnt; ++i) {
+                const float* kp = k_deq.data() + (static_cast<size_t>(ids[i]) * n_kv + kvh) * dim;
+                double dot = 0.0;
+                for (int d = 0; d < dim; ++d) dot += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                const double s = dot * static_cast<double>(scale);
+                scores[i] = s;
+                if (s > m) m = s;
+            }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            double l = 0.0;
+            for (int i = 0; i < cnt; ++i) {
+                const double w = std::exp(scores[i] - m);
+                l += w;
+                const float* vp = v_deq.data() + (static_cast<size_t>(ids[i]) * n_kv + kvh) * dim;
+                for (int d = 0; d < dim; ++d) acc[d] += w * static_cast<double>(vp[d]);
+            }
+            const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+            float* op = out.data() + (static_cast<size_t>(r) * n_head + h) * dim;
+            for (int d = 0; d < dim; ++d) op[d] = static_cast<float>(acc[d] * inv_l);
+        }
+    }
+    return out;
+}
+
+void run_cpu_fp32_reference_checks(std::mt19937& rng, cudaStream_t st) {
     constexpr int dim = 256;
     constexpr int n_kv = 2;
-    constexpr int n_head = n_kv * 8;
-    constexpr int rows = 1024;
-    constexpr int kv_len = 32768;
-    constexpr int sel_cap = 2051;
-    constexpr double overlap = 0.83;
-    const float scale = 1.0f / std::sqrt((float) dim);
+    constexpr int G = 8;
+    constexpr int n_head = n_kv * G;
+    constexpr int rows = 32;
+    constexpr int kv_rows = 256;
+    constexpr int sel_cap = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+    const size_t pool_b = static_cast<size_t>(kv_rows) * row_b;
+    const size_t n_kv_f = static_cast<size_t>(kv_rows) * static_cast<size_t>(n_kv) * static_cast<size_t>(dim);
+    const size_t n_out = static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(dim);
 
-    Nvfp4Pool pool = make_nvfp4_pool(kv_len, n_kv, dim, rng, st);
-    const auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.8f);
-    const auto h_qg = make_randn((size_t) rows * n_head * 2 * dim, rng, 0.9f);
-    std::vector<int32_t> h_ids, h_cnt;
-    build_pair_sel(rows, sel_cap, kv_len, overlap, rng, h_ids, h_cnt);
+    auto verify_case = [&](const char* name, const std::vector<float>& h_q, const std::vector<float>& hk,
+                           const std::vector<float>& hv, const std::vector<int32_t>& h_ids,
+                           const std::vector<int32_t>& h_cnt) {
+        uint8_t* d_k = d_alloc<uint8_t>(pool_b);
+        uint8_t* d_v = d_alloc<uint8_t>(pool_b);
+        float* d_kf = d_upload(hk);
+        float* d_vf = d_upload(hv);
+        q4_kv_store_nvfp4(d_kf, d_vf, d_k, d_v, n_kv, dim, 0, kv_rows, st, 0);
+        ck(cudaStreamSynchronize(st), "sync cpu_ref nvfp4 store");
+        cudaFree(d_kf);
+        cudaFree(d_vf);
 
-    float* d_q = d_upload(h_q);
-    float* d_qg = d_upload(h_qg);
-    int32_t* d_ids = d_upload(h_ids);
-    int32_t* d_cnt = d_upload(h_cnt);
-    const size_t n_out = (size_t) rows * n_head * dim;
-    const size_t q8_b = (size_t) rows * strata::kernels::native_q8_1_bytes(n_head * dim);
-    float* d_out = d_alloc<float>(n_out);
-    uint8_t* d_q8 = d_alloc<uint8_t>(q8_b);
+        // Dequantize the actual device-stored bytes on CPU with the pure software LUT.
+        std::vector<float> k_deq, v_deq;
+        ref_dequant_nvfp4_pool(d_download(d_k, pool_b), kv_rows, n_kv, dim, k_deq);
+        ref_dequant_nvfp4_pool(d_download(d_v, pool_b), kv_rows, n_kv, dim, v_deq);
+        const auto cpu_ref = cpu_ref_qsa_attention(h_q, k_deq, v_deq, h_ids, h_cnt,
+                                                   rows, sel_cap, n_head, n_kv, dim, scale);
 
-    cudaEvent_t e0 = nullptr, e1 = nullptr;
-    ck(cudaEventCreate(&e0), "event e0");
-    ck(cudaEventCreate(&e1), "event e1");
+        float* d_q = d_upload(h_q);
+        int32_t* d_ids = d_upload(h_ids);
+        int32_t* d_cnt = d_upload(h_cnt);
+        float* d_out = d_alloc<float>(n_out);
 
-    q4_qsa_v3_override(1);
-    q4_qsa_union_override(0);
+        struct PathSpec {
+            const char* label;
+            int pair_ov;
+            int f16pv_ov;
+        };
+        const PathSpec paths[] = {
+            {"prompt_attn_warp", 0, 0},
+            {"pair_nvfp4", 1, 0},
+            {"pair_f16pv", 1, 1},
+        };
 
-    auto measure = [&](int pair_mode, bool gated_q8) -> float {
-        q4_qsa_pair_nvfp4_override(pair_mode);
-        const float* qg_p = gated_q8 ? d_qg : nullptr;
-        void* q8_p = gated_q8 ? d_q8 : nullptr;
-        float* out_p = gated_q8 ? nullptr : d_out;
-        constexpr int kWarmup = 5;
-        constexpr int kIters = 20;
-        for (int i = 0; i < kWarmup; ++i) {
-            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
-                                  d_ids, sel_cap, d_cnt, out_p, nullptr, 0,
-                                  dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_p))
-                fail("bench launch failed");
+        q4_qsa_v3_override(1);
+        q4_qsa_union_override(0);
+        for (const auto& p : paths) {
+            ck(cudaMemsetAsync(d_out, 0x5a, n_out * sizeof(float), st), "z cpu_ref out");
+            q4_qsa_pair_nvfp4_override(p.pair_ov);
+            q4_qsa_pair_nvfp4_f16pv_override(p.f16pv_ov);
+            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_k, d_v, d_ids, sel_cap, d_cnt,
+                                  d_out, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, st)) {
+                std::fprintf(stderr, "FAIL cpu_ref [%s/%s]: dispatch returned false\n", name, p.label);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync cpu_ref kernel");
+            const auto ds = compare_vec(d_download(d_out, n_out), cpu_ref);
+            if (ds.nans > 0 || ds.rel_l2 >= 2e-3 || ds.cos_sim <= 0.9999) {
+                std::fprintf(stderr,
+                             "FAIL cpu_ref [%s/%s]: nans=%d rel_l2=%.6e cos=%.8f max_abs=%.6e\n",
+                             name, p.label, ds.nans, ds.rel_l2, ds.cos_sim, ds.max_abs);
+                std::exit(1);
+            }
+            std::printf("  [OK] cpu_ref %-12s %-18s rel_l2=%.3e cos=%.7f max_abs=%.3e\n",
+                        name, p.label, ds.rel_l2, ds.cos_sim, ds.max_abs);
         }
-        ck(cudaStreamSynchronize(st), "bench warmup sync");
-        ck(cudaEventRecord(e0, st), "record e0");
-        for (int i = 0; i < kIters; ++i) {
-            (void) q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, pool.d_k, pool.d_v,
-                                    d_ids, sel_cap, d_cnt, out_p, nullptr, 0,
-                                    dim, n_head, n_kv, rows, scale, 0, st, qg_p, q8_p);
-        }
-        ck(cudaEventRecord(e1, st), "record e1");
-        ck(cudaEventSynchronize(e1), "sync e1");
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-        return ms / kIters;
+
+        q4_qsa_pair_nvfp4_f16pv_override(-1);
+        q4_qsa_pair_nvfp4_override(-1);
+        q4_qsa_union_override(-1);
+        q4_qsa_v3_override(-1);
+        cudaFree(d_k);
+        cudaFree(d_v);
+        cudaFree(d_q);
+        cudaFree(d_ids);
+        cudaFree(d_cnt);
+        cudaFree(d_out);
     };
 
-    const float ms_1q_ung = measure(0, false);
-    const float ms_2q_ung = measure(1, false);
-    const float ms_1q_gq8 = measure(0, true);
-    const float ms_2q_gq8 = measure(1, true);
+    // Case 1: Random Gaussian Q/K/V.
+    {
+        const auto hk = make_randn(n_kv_f, rng, 0.8f);
+        const auto hv = make_randn(n_kv_f, rng, 0.8f);
+        const auto h_q = make_randn(n_out, rng, 0.8f);
+        std::vector<int32_t> h_ids, h_cnt;
+        build_pair_sel(rows, sel_cap, kv_rows, 0.83, rng, h_ids, h_cnt);
+        verify_case("gaussian", h_q, hk, hv, h_ids, h_cnt);
+    }
 
-    std::printf("BENCH (rows=%d, kv_len=%d, sel_cap=%d, overlap=%.0f%%, n_kv=%d, G=8):\n",
-                rows, kv_len, sel_cap, overlap * 100.0, n_kv);
-    std::printf("  ungated:   1-query = %.3f ms | 2-query pair = %.3f ms | speedup = %.2fx\n",
-                ms_1q_ung, ms_2q_ung, ms_1q_ung / ms_2q_ung);
-    std::printf("  gate+q8_1: 1-query = %.3f ms | 2-query pair = %.3f ms | speedup = %.2fx\n",
-                ms_1q_gq8, ms_2q_gq8, ms_1q_gq8 / ms_2q_gq8);
+    // Case 2: Sharp-needle stress case (1 needle key with > +10 logit gap over 127 distractors).
+    {
+        auto hk = make_randn(n_kv_f, rng, 0.25f);
+        const auto hv = make_randn(n_kv_f, rng, 1.0f);
+        std::vector<float> h_q(n_out, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const int needle_c = 2 * r + 1;  // distinct needle cell in [1, 63]
+            for (int kvh = 0; kvh < n_kv; ++kvh) {
+                float* kp = hk.data() + (static_cast<size_t>(needle_c) * n_kv + kvh) * dim;
+                double norm2 = 0.0;
+                for (int d = 0; d < dim; ++d) {
+                    kp[d] = randn(rng, 1.0f);
+                    norm2 += static_cast<double>(kp[d]) * static_cast<double>(kp[d]);
+                }
+                // Target needle logit = +14.0 (distractor max < +3.0 => > +10 logit gap).
+                const float q_gain = static_cast<float>((14.0 / static_cast<double>(scale)) / std::max(norm2, 1.0));
+                for (int gh = 0; gh < G; ++gh) {
+                    float* qp = h_q.data() + (static_cast<size_t>(r) * n_head + kvh * G + gh) * dim;
+                    for (int d = 0; d < dim; ++d) qp[d] = kp[d] * q_gain;
+                }
+            }
+        }
+        std::vector<int32_t> h_ids(static_cast<size_t>(rows) * sel_cap);
+        std::vector<int32_t> h_cnt(rows, sel_cap);
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < sel_cap; ++i) h_ids[static_cast<size_t>(r) * sel_cap + i] = i;
+        }
+        verify_case("sharp_needle", h_q, hk, hv, h_ids, h_cnt);
+    }
 
-    q4_qsa_pair_nvfp4_override(-1);
-    q4_qsa_union_override(-1);
-    q4_qsa_v3_override(-1);
-
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(d_q);
-    cudaFree(d_qg);
-    cudaFree(d_ids);
-    cudaFree(d_cnt);
-    cudaFree(d_out);
-    cudaFree(d_q8);
-    free_nvfp4_pool(pool);
+    std::printf("[PASS] independent CPU FP32 reference parity (gaussian + sharp-needle, rel_l2 < 2e-3, cos > 0.9999)\n");
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
         std::printf("SKIP: no CUDA GPU available\n");
@@ -675,18 +986,13 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench") do_bench = true;
-    }
-
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
     std::mt19937 rng(20261224u);
 
     test_default_off_and_override();
+    run_cpu_fp32_reference_checks(rng, st);
     test_matrix_and_edges(rng, st);
-    if (do_bench) run_bench(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("poly_qsa_pair_nvfp4_test: ALL PASS\n");

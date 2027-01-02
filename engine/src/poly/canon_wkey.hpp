@@ -8,7 +8,9 @@
 #pragma once
 
 #include "cuda_hw_topo.hpp"
+#include "poly_env.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -33,8 +35,8 @@ inline bool cuda_canon_wkey_enabled() noexcept {
     return false;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_CANON_WKEY");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_CANON_WKEY");
+        if (!v) return -1;
         return parse_cuda_canon_wkey_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
@@ -66,8 +68,8 @@ inline int cuda_indirect_graph_env_state() noexcept {
     return 0;
 #else
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_INDIRECT_GRAPH");
-        if (!v || !*v) return -1;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_INDIRECT_GRAPH");
+        if (!v) return -1;
         return parse_cuda_indirect_graph_env(v) ? 1 : 0;
     }();
     return env;
@@ -108,9 +110,8 @@ inline bool cuda_draft_rows_graph_enabled() noexcept {
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
     return resolve_cuda_draft_rows_graph_enabled(
-        (v && *v) ? v : nullptr, cuda_indirect_graph_enabled(),
+        strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH"), cuda_indirect_graph_enabled(),
         cuda_detail::active_cuda_tier_defaults().cuda_draft_rows_graph);
 #endif
 }
@@ -227,6 +228,69 @@ inline void append_canon_win_wkey(std::vector<int>& wkey,
     for (int i = 0; i < n; ++i) {
         wkey.push_back(seqs[i]);
         wkey.push_back(counts[i]);
+    }
+}
+
+/// Parses STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP: active iff the string is exact "1".
+inline constexpr bool parse_cuda_gdn_zero_copy_snap_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_USE_HIP) || \
+    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+inline bool cuda_gdn_zero_copy_snap_enabled() noexcept { return false; }
+inline void cuda_gdn_zero_copy_snap_override(int) noexcept {}
+#else
+namespace detail {
+inline std::atomic<int>& cuda_gdn_zero_copy_snap_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+}  // namespace detail
+
+/// True on CUDA when STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP=1 (strictly opt-in, default false).
+/// Swaps GDN recurrent state pointers on keep_step() rollback instead of copying D2D.
+inline bool cuda_gdn_zero_copy_snap_enabled() noexcept {
+    const int ov = detail::cuda_gdn_zero_copy_snap_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env = []() noexcept {
+        return parse_cuda_gdn_zero_copy_snap_env(strata::poly::env::env_str("STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP"));
+    }();
+    return env;
+}
+
+/// Test override for STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP: -1 = read env, 0 = force OFF, 1 = force ON.
+inline void cuda_gdn_zero_copy_snap_override(int mode) noexcept {
+    detail::cuda_gdn_zero_copy_snap_override_ref().store(mode, std::memory_order_relaxed);
+}
+#endif
+
+/// Pure guard deciding whether `Qwen4::refresh_gdn_ro_ptrs()` should rebuild and re-upload `d_gdn_ro_` now.
+inline constexpr bool gdn_ro_refresh_needed(bool dirty,
+                                            bool has_table,
+                                            int layer_count,
+                                            bool recording,
+                                            bool capturing) noexcept {
+    return dirty && has_table && layer_count > 0 && !recording && !capturing;
+}
+
+/// Rebuilds the `[n_seq, n_layers]` RO-verify layer descriptor table from invariant `state_`-relative offsets
+/// (`offs[i].past_off`, `offs[i].state_off`) and each sequence's current live state base pointer `seq_bases[s]`.
+template <class Layer, class Off>
+inline void rebuild_gdn_ro_table(Layer* dst,
+                                 const Layer* base_layers,
+                                 const Off* offs,
+                                 int n_layers,
+                                 float* const* seq_bases,
+                                 int n_seq) noexcept {
+    for (int s = 0; s < n_seq; ++s) {
+        float* const base = seq_bases[s];
+        for (int i = 0; i < n_layers; ++i) {
+            Layer rl = base_layers[i];
+            rl.past = base + offs[i].past_off;
+            rl.state = base + offs[i].state_off;
+            dst[static_cast<size_t>(s) * static_cast<size_t>(n_layers) + static_cast<size_t>(i)] = rl;
+        }
     }
 }
 

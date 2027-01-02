@@ -5,6 +5,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_mpp.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
@@ -37,8 +38,6 @@ constexpr size_t kArriveTileBytes = size_t(kMaxSkTiles) * sizeof(uint32_t);     
 constexpr uint32_t kArriveStrideU32 = 32u;                                                       // 128B cacheline stride when PAD_ARRIVE=1
 
 std::atomic<int> g_override_dense_a10{-1};
-std::atomic<int> g_override_splitk_a10{-1};
-std::atomic<int> g_override_batch_r32{-1};
 std::atomic<int> g_override_tm32_large{-1};
 std::atomic<int> g_override_q6k_v2{-1};
 std::atomic<int> g_override_tn32_hoist{-1};
@@ -59,24 +58,6 @@ bool dense_a10_flag_on() noexcept {
     return metal_detail::metal_tier_defaults_now().dense_a10;
 }
 
-bool splitk_a10_flag_on_impl() noexcept {
-    const int ov = g_override_splitk_a10.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_SPLITK_A10") != 0;
-    }();
-    return env_on;
-}
-
-bool a10_batch_r32_flag_on_impl() noexcept {
-    const int ov = g_override_batch_r32.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_A10_BATCH_R32") != 0;
-    }();
-    return env_on;
-}
-
 bool dense_a10_tm32_large_flag_on_impl() noexcept {
     const int ov = g_override_tm32_large.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -93,8 +74,8 @@ int dense_a10_q6k_v2_flag_val_impl() noexcept {
     const int ov = g_override_q6k_v2.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_q6k_v2_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_Q6K_V2");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_Q6K_V2");
+        if (!raw) return -1;
         char* end = nullptr;
         const long v = std::strtol(raw, &end, 10);
         if (end == raw || (end && *end != '\0')) return 0;
@@ -145,8 +126,8 @@ int dense_a10_no_sk2_flag_val_impl() noexcept {
     const int ov = g_override_no_sk2.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_no_sk2_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_NO_SK2");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_NO_SK2");
+        if (!raw) return -1;
         return parse_no_sk2_env(raw);
     }();
     if (env_val >= 0) return env_val;
@@ -225,8 +206,8 @@ int a10_small_n_flag_val_impl() noexcept {
     const int ov = g_override_a10_small_n.load(std::memory_order_relaxed);
     if (ov >= 0) return parse_a10_small_n_val(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_A10_SMALL_N");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_A10_SMALL_N");
+        if (!raw) return -1;
         return parse_a10_small_n_env(raw);
     }();
     if (env_val >= 0) return env_val;
@@ -238,6 +219,9 @@ std::atomic<int> g_override_widem_verify{-1};
 std::atomic<int> g_override_step_r64{-1};
 std::atomic<int> g_override_step_r256{-1};
 std::atomic<int> g_override_widem{-1};
+std::atomic<int> g_override_pro_tail{-1};
+std::atomic<uint64_t> g_pro_tail_pipe16_r8_count{0};
+std::atomic<uint64_t> g_pro_tail_k2_shdown_count{0};
 std::atomic<int> g_override_kquant_min_rows{-1};
 std::atomic<bool> g_widem_ready_probed{false};
 std::atomic<bool> g_step_r64_ram_warned{false};
@@ -267,6 +251,15 @@ bool dense_a10_widem_flag_on_impl() noexcept {
     return metal_detail::metal_tier_defaults_now().dense_a10_widem;
 }
 
+bool dense_a10_pro_tail_flag_on_impl() noexcept {
+    const int ov = g_override_pro_tail.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PRO_TAIL");
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::metal_tier_defaults_now().dense_a10_pro_tail;
+}
+
 int clamp_kquant_min_rows(long v) noexcept {
     if (v <= 0) return 0;
     if (v < 4) return 4;
@@ -286,8 +279,8 @@ int dense_a10_kquant_min_rows_impl() noexcept {
     const int ov = g_override_kquant_min_rows.load(std::memory_order_relaxed);
     if (ov >= 0) return clamp_kquant_min_rows(long(ov));
     static const int env_val = [] {
-        const char* raw = std::getenv("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
-        if (!raw || !*raw) return 0;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_DENSE_A10_KQUANT_MIN_ROWS");
+        if (!raw) return 0;
         char* end = nullptr;
         const long v = std::strtol(raw, &end, 10);
         if (end == raw || (end && *end != '\0')) return 0;
@@ -401,6 +394,7 @@ const char* dense_a10_type_tag(int type) noexcept {
     case 12: return "q4_K";
     case 13: return "q5_K";
     case 14: return "q6_K";
+    case 23: return "iq4_xs";
     case 30: return dense_a10_bf16_flag_on_impl() ? "bf16" : nullptr;
     default: return nullptr;
     }
@@ -436,10 +430,10 @@ struct DenseA10Args {
 static_assert(sizeof(DenseA10Args) == 248);
 static_assert(sizeof(DenseA10Args) <= 512);
 
-// Fixed, non-aliasing, process-lifetime device scratch (1409 KiB for 1x16-row tile under A10_BATCH_R32=0,
-// 2818 KiB for 2x16-row tiles under A10_BATCH_R32=1; 0 bytes on non-Apple10 or when disabled).
+// Fixed, non-aliasing, process-lifetime device scratch (2818 KiB for 2x16-row tiles;
+// 0 bytes on non-Apple10 or when disabled).
 // Never calls free_device() during execution or Metal ICB graph capture; any superseded pointers
-// (e.g. if a unit test toggles override 0->1 after warm-up) stay alive in `retired` until process exit.
+// stay alive in `retired` until process exit.
 struct DenseA10Scratch {
     std::mutex mu;
     std::atomic<void*> xh_main{nullptr};
@@ -472,8 +466,8 @@ struct DenseA10Scratch {
     }
 
     bool ensure(uint32_t need_m_tiles = 0u, uint32_t need_arrive_stride = 0u, void* stream = nullptr) {
-        const uint32_t pref = a10_batch_r32_flag_on_impl() ? kMaxMTiles : 1u;
-        const uint32_t target = std::min(kMaxMTiles, std::max(need_m_tiles, pref));
+        (void) need_m_tiles;
+        const uint32_t target = kMaxMTiles;
         const uint32_t pref_stride = dense_a10_pad_arrive_flag_on_impl() ? kArriveStrideU32 : 1u;
         const uint32_t target_stride = std::max(need_arrive_stride, pref_stride);
         if (ready_m_tiles.load(std::memory_order_acquire) >= target &&
@@ -706,7 +700,7 @@ DenseA10Cfg select_cfg(int type, int ni, int total_no, uint32_t total_tiles_16, 
         if (total_no >= 4096 && (ni % (32 * 4)) == 0) {
             return {16, 4, 1};
         }
-        if (splitk_a10_flag_on_impl() && total_tiles_16 <= kMaxSkTiles) {
+        if (total_tiles_16 <= kMaxSkTiles) {
             if (total_no <= 512 && ni >= 4096 && 4u <= kMaxSk && (ni % (32 * 8 * 4)) == 0) {
                 return {16, 8, 4};
             }
@@ -741,7 +735,7 @@ bool valid_instantiation(int type, int tn, int k_sg, bool single_sk) noexcept {
         }
         return tn == 16 && (k_sg == 2 || k_sg == 4 || k_sg == 8);
     }
-    if (type == 12 || type == 13 || type == 14) {
+    if (type == 12 || type == 13 || type == 14 || type == 23) {
         return !single_sk && tn == 16 && (k_sg == 2 || k_sg == 4);
     }
     if (type == 30) {
@@ -758,7 +752,15 @@ bool dispatch_many_cfg(int type, const void* const* ws, const void* x_h, float* 
     if (!tag || !ws || !x_h || !ys || !n_outs || count < 1 || count > 8 || rows < 1 || rows > max_rows || ni <= 0) {
         return false;
     }
+    if (type == 12) {
+        for (int j = 0; j < count; ++j) metal_planar_q4k_n16_guard("dense_a10::dispatch_many_cfg", type, ws[j]);
+    }
     bool all_k8 = false;
+    if (type == 14 && metal_planar_pack_registry_active()) {
+        for (int j = 0; j < count; ++j) {
+            if (!ws[j] || metal_planar_pack_query(ws[j]) != PlanarPackFormat::None) return false;
+        }
+    }
     if (type == 8 && metal_planar_pack_registry_active()) {
         int n_k8 = 0;
         for (int j = 0; j < count; ++j) {
@@ -827,6 +829,9 @@ bool dispatch_many_cfg(int type, const void* const* ws, const void* x_h, float* 
     for (int j = 0; j < count; ++j) {
         if (!ws[j] || !ys[j] || n_outs[j] <= 0) return false;
         if (type == 30 && (reinterpret_cast<uintptr_t>(ws[j]) & 7u) != 0u) return false;
+        if (type == 14 && (reinterpret_cast<uintptr_t>(ws[j]) & 1u) != 0u) return false;
+        if ((type == 12 || type == 13 || type == 23) &&
+            (reinterpret_cast<uintptr_t>(ws[j]) & 3u) != 0u) return false;
         a.w[j] = ws[j];
         a.y[j] = static_cast<void*>(ys[j]);
         a.no[j] = uint32_t(n_outs[j]);
@@ -1048,10 +1053,6 @@ bool dense_a10_mul_f16_q6k_v2_cfg(const void* w, const void* x_h, float* y,
     return dispatch_q6k_v2(w, x_h, y, ni, no, rows, mode, stream);
 }
 
-bool splitk_a10_flag_on() noexcept {
-    return splitk_a10_flag_on_impl();
-}
-
 bool dense_a10_tm32_large_flag_on() noexcept {
     return dense_a10_tm32_large_flag_on_impl();
 }
@@ -1118,6 +1119,18 @@ bool dense_a10_widem_flag_on() noexcept {
 
 bool dense_a10_widem_ready_probed() noexcept {
     return g_widem_ready_probed.load(std::memory_order_acquire);
+}
+
+bool dense_a10_pro_tail_flag_on() noexcept {
+    return dense_a10_pro_tail_flag_on_impl();
+}
+
+uint64_t dense_a10_pro_tail_pipe16_r8_count_for_test() noexcept {
+    return g_pro_tail_pipe16_r8_count.load(std::memory_order_relaxed);
+}
+
+uint64_t dense_a10_pro_tail_k2_shdown_count_for_test() noexcept {
+    return g_pro_tail_k2_shdown_count.load(std::memory_order_relaxed);
 }
 
 int parse_dense_a10_kquant_min_rows_str(const char* raw) noexcept {
@@ -1426,22 +1439,6 @@ void metal_dense_a10_set_override(int v) noexcept {
     g_override_dense_a10.store(v, std::memory_order_relaxed);
 }
 
-bool metal_splitk_a10_enabled() noexcept {
-    return metal_dense_a10_enabled() && splitk_a10_flag_on_impl();
-}
-
-void metal_splitk_a10_set_override(int v) noexcept {
-    g_override_splitk_a10.store(v, std::memory_order_relaxed);
-}
-
-bool metal_a10_batch_r32_enabled() noexcept {
-    return metal_dense_a10_enabled() && a10_batch_r32_flag_on_impl();
-}
-
-void metal_a10_batch_r32_set_override(int v) noexcept {
-    g_override_batch_r32.store(v, std::memory_order_relaxed);
-}
-
 bool metal_dense_a10_tm32_large_enabled() noexcept {
     return metal_dense_a10_enabled() && dense_a10_tm32_large_flag_on_impl();
 }
@@ -1513,7 +1510,7 @@ void metal_dense_a10_bf16_all_set_override(int v) noexcept {
 }
 
 size_t metal_dense_a10_xh_sh_cap_bytes() noexcept {
-    return size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhShTileBytes;
+    return size_t(metal_dense_a10_enabled() ? kMaxMTiles : 1u) * kXhShTileBytes;
 }
 
 bool metal_dense_a10_bf16_k8_r16_enabled() noexcept {
@@ -1544,13 +1541,14 @@ bool metal_dense_simt_k8_standalone_enabled() noexcept {
     if (metal_dense_a10_enabled()) return false;
     if (!gpu::metal::optimize()) return false;
     if (metal_detail::hw_topo().gpu_gen < 16) return false;
-    // Standalone pure-MSL-3.2 SIMT-K8 activates when:
+    // Standalone pure-MSL-3.2 SIMT-K8 activates only when explicitly opted in:
     //  1) Explicitly requested via override or STRATA_METAL_DENSE_A10_SIMT_K8=1, OR
     //  2) On Apple10 where dense_a10, dense_a10_simt_k8, and dense TileQ8_0_K8
-    //     (planar_q8_k8_mode) are enabled (not rolled back via STRATA_METAL_DENSE_A10=0,
-    //     STRATA_METAL_DENSE_A10_SIMT_K8=0, STRATA_METAL_PLANAR_Q8_K8=0/hc, or
-    //     STRATA_METAL_AUTOTUNE=0), and dense_a10 is inactive solely because Metal 4 COOP_K4
-    //     is unavailable (e.g., macOS 15 or STRATA_METAL_MM_BACKEND=m3).
+    //     (planar_q8_k8_mode) are enabled (note: unset STRATA_METAL_PLANAR_Q8_K8 stays OFF
+    //     on Metal 3 / scalar, so this branch activates on Metal 3 only when explicitly opted
+    //     in via STRATA_METAL_PLANAR_Q8_K8=dense|dense_narrow|all and not rolled back via
+    //     STRATA_METAL_DENSE_A10=0, STRATA_METAL_DENSE_A10_SIMT_K8=0, or STRATA_METAL_AUTOTUNE=0),
+    //     and dense_a10 is inactive solely because Metal 4 COOP_K4 is unavailable.
     const bool planar_dense_on =
         (metal_planar_q8_k8_mode() & (kPlanarQ8K8Dense | kPlanarQ8K8DenseNarrow)) != 0;
     const bool m3_tier_fallback =
@@ -1605,7 +1603,7 @@ bool metal_dense_simt_k8_fits(int type, const void* w, int ni, int no, int rows)
     if ((reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL) return false;
     const size_t cap_main = standalone
         ? kSimtXhMainBytes
-        : (size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes);
+        : (size_t(kMaxMTiles) * kXhMainTileBytes);
     if (uint64_t(rows) * uint64_t(ni) * 2ULL > cap_main) return false;
     if (!metal_planar_pack_registry_active()) return false;
     return metal_planar_pack_query(w) == PlanarPackFormat::Q8_0_K8;
@@ -1626,7 +1624,7 @@ bool metal_dense_simt_k8_many_fits(int type, const void* const* ws, int ni, cons
     if (ni < 256 || (ni % 256) != 0) return false;
     const size_t cap_main = standalone
         ? kSimtXhMainBytes
-        : (size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes);
+        : (size_t(kMaxMTiles) * kXhMainTileBytes);
     if (uint64_t(rows) * uint64_t(ni) * 2ULL > cap_main) return false;
     if (!metal_planar_pack_registry_active()) return false;
     for (int j = 0; j < count; ++j) {
@@ -1641,7 +1639,7 @@ bool metal_dense_a10_bf16_fits(int type, int ni, int no, int rows) noexcept {
     if (type != 30 || !metal_dense_a10_bf16_enabled()) return false;
     if (ni < 128 || (ni % 128) != 0 || no < 1) return false;
     if (rows < 1 || rows > metal_a10_max_decode_rows()) return false;
-    const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
+    const size_t cap_main = size_t(kMaxMTiles) * kXhMainTileBytes;
     return uint64_t(rows) * uint64_t(ni) * 2ULL <= cap_main;
 }
 
@@ -1658,7 +1656,7 @@ bool metal_dense_a10_bf16_many_fits(int type, int ni, const int* n_outs, int cou
 }
 
 int metal_a10_max_decode_rows() noexcept {
-    return metal_a10_batch_r32_enabled() ? 32 : 16;
+    return metal_dense_a10_enabled() ? 32 : 16;
 }
 
 bool metal_step_parallel_wave_enabled() noexcept {
@@ -1750,6 +1748,20 @@ void metal_dense_a10_widem_set_override(int v) noexcept {
     g_override_widem.store(v, std::memory_order_relaxed);
 }
 
+bool metal_dense_a10_pro_tail_enabled() noexcept {
+    if (!dense_a10_pro_tail_flag_on_impl()) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17 ||
+        metal_detail::metal_force_m3_enabled() || !gpu::metal::optimize()) {
+        return false;
+    }
+    return metal_dense_a10_enabled();
+}
+
+void metal_dense_a10_pro_tail_set_override(int v) noexcept {
+    g_override_pro_tail.store(v, std::memory_order_relaxed);
+}
+
 int metal_dense_a10_kquant_min_rows() noexcept {
     return dense_a10_kquant_min_rows_impl();
 }
@@ -1790,6 +1802,8 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_q4_K_16_k4_d",
             "poly_a10_ksg_coop_q5_K_16_k2_d",
             "poly_a10_ksg_coop_q5_K_16_k4_d",
+            "poly_a10_ksg_coop_iq4_xs_16_k2_d",
+            "poly_a10_ksg_coop_iq4_xs_16_k4_d",
         };
         for (const char* k : kKernels) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err);
@@ -1823,6 +1837,8 @@ void warm_dense_a10_pipelines() {
             "poly_a10_ksg_coop_q4_K_16_k4_d",
             "poly_a10_ksg_coop_q5_K_16_k2_d",
             "poly_a10_ksg_coop_q5_K_16_k4_d",
+            "poly_a10_ksg_coop_iq4_xs_16_k2_d",
+            "poly_a10_ksg_coop_iq4_xs_16_k4_d",
         };
         for (const char* k : kFmGemmKernels) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
@@ -1834,7 +1850,7 @@ void warm_dense_a10_pipelines() {
         std::string err;
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_32_k4_d_hoist", err, fm);
     }
-    if (dense_a10_tm32_large_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
+    if (dense_a10_tm32_large_flag_on_impl()) {
         const auto& src = metal_detail::dense_a10_source();
         std::string err;
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_32_k4_d", err);
@@ -1895,7 +1911,7 @@ void warm_dense_a10_pipelines() {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
             if (fm) strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/true);
         }
-        if (dense_a10_tm32_large_flag_on_impl() && a10_batch_r32_flag_on_impl()) {
+        if (dense_a10_tm32_large_flag_on_impl()) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_k8_32_k4_d", err, /*fast_math=*/false);
             if (fm) strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_tm32_q8_0_k8_32_k4_d", err, /*fast_math=*/true);
         }
@@ -1905,6 +1921,18 @@ void warm_dense_a10_pipelines() {
         std::string err;
         strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
     }
+    if (metal_dense_a10_pro_tail_enabled()) {
+        const auto& src = metal_detail::dense_a10_source();
+        std::string err;
+        const bool fm = dense_a10_fast_math_flag_on_impl();
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/false);
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_k8_16_k2_d", err, /*fast_math=*/false);
+        if (fm) {
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+            strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_ksg_coop_q8_0_k8_16_k2_d", err, /*fast_math=*/true);
+        }
+    }
+    metal_detail::warm_dense_a10_muse_q4k_pipelines();
 }
 
 namespace {
@@ -1916,15 +1944,18 @@ bool dense_a10_fits_impl(int type, int ni, int no, int rows, bool apply_kq_min) 
         if (!metal_dense_a10_bf16_all_enabled()) return false;
         if (rows < 3 || rows > metal_a10_max_decode_rows()) return false;
         if (ni < 256 || (ni % 256) != 0 || no < 64) return false;
-        const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
+        const size_t cap_main = size_t(kMaxMTiles) * kXhMainTileBytes;
         return uint64_t(rows) * uint64_t(ni) * 2ULL <= cap_main;
     }
     if (!metal_dense_a10_enabled()) return false;
+    if (type == 12) {
+        if (const int r = metal_detail::dense_a10_muse_q4k_fits(ni, no, rows); r >= 0) return r != 0;
+    }
     if (rows < 4 || rows > metal_a10_max_decode_rows()) return false;
     if (!dense_a10_type_tag(type)) return false;
     const int blk_align = dense_a10_blk_align(type);
     if (ni <= 0 || no <= 0 || (ni % (blk_align * 2)) != 0) return false;
-    const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
+    const size_t cap_main = size_t(kMaxMTiles) * kXhMainTileBytes;
     if (uint64_t(rows) * uint64_t(ni) * 2ULL > cap_main) return false;
     if (type == 8) {
         return ni >= 512 && no >= 256;
@@ -1932,7 +1963,7 @@ bool dense_a10_fits_impl(int type, int ni, int no, int rows, bool apply_kq_min) 
     if (type == 14 && no >= 65536) {
         return ni >= 512 && rows >= 9;
     }
-    if (apply_kq_min && no < 65536 && (type == 12 || type == 13 || type == 14)) {
+    if (apply_kq_min && no < 65536 && (type == 12 || type == 13 || type == 14 || type == 23)) {
         const int kq_min = metal_dense_a10_kquant_min_rows();
         if (kq_min > 0 && rows < kq_min) return false;
     }
@@ -1960,6 +1991,9 @@ bool metal_dense_a10_many_fits(int type, int ni, const int* n_outs, int count, i
         return metal_dense_a10_fits(type, ni, int(sum_no), rows);
     }
     if (!metal_dense_a10_enabled()) return false;
+    if (type == 12) {
+        if (const int r = metal_detail::dense_a10_muse_q4k_many_fits(ni, n_outs, count, rows); r >= 0) return r != 0;
+    }
     if (!n_outs || count < 1 || count > 8 || rows < 4 || rows > metal_a10_max_decode_rows()) return false;
     int64_t sum_no = 0;
     for (int j = 0; j < count; ++j) {
@@ -1977,7 +2011,7 @@ bool metal_dense_a10_head_fits(int type, int ni, int no, int rows) noexcept {
         if (!metal_dense_a10_enabled()) return false;
         if (rows < 4 || rows > metal_a10_max_decode_rows()) return false;
         if (ni < 512 || (ni % 512) != 0) return false;
-        const size_t cap_main = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * kXhMainTileBytes;
+        const size_t cap_main = size_t(kMaxMTiles) * kXhMainTileBytes;
         return uint64_t(rows) * uint64_t(ni) * 2ULL <= cap_main;
     }
     return dense_a10_fits_impl(type, ni, no, rows, /*apply_kq_min=*/false);
@@ -1998,11 +2032,20 @@ void* metal_dense_a10_to_half(const float* x, int ni, int rows, void* stream, bo
         metal_detail::dense_a10_f32_to_half_raw(x, dst, rows * ni, stream);
         return dst;
     }
+    bool muse_handled = false;
+    if (void* dst = metal_detail::dense_a10_muse_q4k_m64_xh_buf(ni, rows, use_sh_slot, stream, muse_handled); muse_handled) {
+        if (dst) metal_detail::dense_a10_f32_to_half_raw(x, dst, rows * ni, stream);
+        return dst;
+    }
     if (rows < 1 || rows > metal_a10_max_decode_rows()) return nullptr;
     const size_t need = size_t(rows) * size_t(ni) * 2ULL;
     const size_t tile_b = use_sh_slot ? kXhShTileBytes : kXhMainTileBytes;
-    const size_t cap = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * tile_b;
-    if (need > cap) return nullptr;
+    const size_t cap = size_t(kMaxMTiles) * tile_b;
+    if (need > cap) {
+        void* dst = metal_detail::dense_a10_muse_q4k_wide_xh_buf(ni, rows, use_sh_slot, stream);
+        if (dst) metal_detail::dense_a10_f32_to_half_raw(x, dst, rows * ni, stream);
+        return dst;
+    }
     const uint32_t need_tiles = (need > tile_b) ? 2u : 1u;
     auto& sc = dense_a10_scratch();
     if (!sc.ensure(need_tiles, 0u, stream)) return nullptr;
@@ -2014,11 +2057,16 @@ void* metal_dense_a10_to_half(const float* x, int ni, int rows, void* stream, bo
 }
 
 void* metal_dense_a10_xh_buf(int ni, int rows, bool use_sh_slot, void* stream) {
-    if (!metal_dense_a10_enabled() || ni <= 0 || rows < 1 || rows > 32) return nullptr;
+    if (!metal_dense_a10_enabled() || ni <= 0 || rows < 1 || rows > 64) return nullptr;
+    bool muse_handled = false;
+    if (void* dst = metal_detail::dense_a10_muse_q4k_m64_xh_buf(ni, rows, use_sh_slot, stream, muse_handled); muse_handled) {
+        return dst;
+    }
+    if (rows > metal_a10_max_decode_rows()) return nullptr;
     const size_t need = size_t(rows) * size_t(ni) * 2ULL;
     const size_t tile_b = use_sh_slot ? kXhShTileBytes : kXhMainTileBytes;
-    const size_t cap = size_t(metal_a10_batch_r32_enabled() ? kMaxMTiles : 1u) * tile_b;
-    if (need > cap) return nullptr;
+    const size_t cap = size_t(kMaxMTiles) * tile_b;
+    if (need > cap) return metal_detail::dense_a10_muse_q4k_wide_xh_buf(ni, rows, use_sh_slot, stream);
     const uint32_t need_tiles = (need > tile_b) ? 2u : 1u;
     auto& sc = dense_a10_scratch();
     if (!sc.ensure(need_tiles, 0u, stream)) return nullptr;
@@ -2065,12 +2113,27 @@ bool metal_dense_a10_mul_f16(int type, const void* w, const void* x_h, float* y,
 
 bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x_h, float* const* ys,
                                   const int* n_outs, int count, int ni, int rows, void* stream) {
+    if (type == 12 && ws && count >= 1 && count <= 8) {
+        for (int j = 0; j < count; ++j) metal_planar_q4k_n16_guard("metal_dense_a10_mul_many_f16", type, ws[j]);
+    }
     if (type == 14 && count == 1 && ws && ws[0] && x_h && ys && ys[0] && n_outs &&
         metal_planar_pack_registry_active()) {
         int64_t n_in_reg = 0, n_out_reg = 0;
-        if (metal_planar_pack_query_entry(ws[0], &n_in_reg, &n_out_reg) == PlanarPackFormat::Q6_K_N8) {
+        const auto fmt = metal_planar_pack_query_entry(ws[0], &n_in_reg, &n_out_reg);
+        if (fmt == PlanarPackFormat::Q6_K_N8) {
             if (rows < 1 || rows > 32 || (n_outs[0] & 7) != 0 || (n_out_reg & 7) != 0) return false;
             planar_q6_n8_gemm_f16(ws[0], x_h, ys[0], ni, n_outs[0], rows, stream, metal_fast_math_enabled());
+            return true;
+        }
+        if (fmt == PlanarPackFormat::Q6_K_N16) {
+            if (rows < 1 || n_outs[0] < 16 || (n_outs[0] & 15) != 0 || (n_out_reg & 15) != 0 ||
+                ni < 256 || (ni % 256) != 0 ||
+                (reinterpret_cast<uintptr_t>(ws[0]) & 15ULL) != 0ULL ||
+                (reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL ||
+                !metal_planar_pack_a10_available()) {
+                return false;
+            }
+            planar_q6_n16_gemm_f16(ws[0], x_h, ys[0], ni, n_outs[0], rows, stream, metal_fast_math_enabled());
             return true;
         }
     }
@@ -2084,6 +2147,31 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
             else if (fmt != PlanarPackFormat::None) return false;
         }
         if (n_k8 > 0 && n_k8 < count) return false;
+        if (n_k8 == count && rows >= 7 && rows <= 16 && metal_dense_a10_pro_tail_enabled() &&
+            ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
+            int64_t total_no = 0;
+            bool ok_args = true;
+            for (int j = 0; j < count; ++j) {
+                if (!ys[j] || n_outs[j] <= 0 || (reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) {
+                    ok_args = false;
+                    break;
+                }
+                total_no += int64_t(n_outs[j]);
+            }
+            if (!ok_args) return false;
+            if (rows >= 8 && ni == 512 && total_no <= 2048) {
+                if (dispatch_many_cfg(8, ws, x_h, ys, n_outs, count, ni, rows, {16, 2, 1}, stream,
+                                      /*explicit_cfg=*/true)) {
+                    g_pro_tail_k2_shdown_count.fetch_add(1ULL, std::memory_order_relaxed);
+                    return true;
+                }
+            } else if ((rows == 7 || rows == 8) && total_no <= 1024 && ni >= 1024) {
+                if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, count, ni, rows, stream)) {
+                    g_pro_tail_pipe16_r8_count.fetch_add(1ULL, std::memory_order_relaxed);
+                    return true;
+                }
+            }
+        }
         if (n_k8 == count && rows >= 4 && rows <= 16 && metal_dense_a10_widem_enabled() &&
             ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
             if (rows >= 9) {
@@ -2144,6 +2232,9 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
                 ws, x_h, ys, n_outs, count, ni, rows, nr_out, k_sg, r_cap, stream);
         }
     }
+    if (type == 12 && metal_detail::dense_a10_muse_q4k_try_hoist_many(ws, x_h, ys, n_outs, count, ni, rows, 1.0f, stream)) {
+        return true;
+    }
     if (type == 30 && metal_dense_a10_bf16_all_enabled() &&
         n_outs && count >= 1 && count <= 8 &&
         rows >= 3 && rows <= metal_a10_max_decode_rows() &&
@@ -2184,15 +2275,34 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
 
 bool metal_dense_a10_mul_f16_head(int type, const void* w, const void* x_h, float* y,
                                   int ni, int no, int rows, void* stream) {
+    if (type == 12) {
+        bool matched_n16 = false;
+        const bool ok = metal_detail::dense_a10_muse_q4k_try_head_n16(w, x_h, y, ni, no, rows, stream, matched_n16);
+        if (matched_n16) return ok;
+        metal_planar_q4k_n16_guard("metal_dense_a10_mul_f16_head", type, w);
+    }
     if (type == 14 && w && x_h && y && metal_planar_pack_registry_active()) {
         int64_t n_in_reg = 0, n_out_reg = 0;
-        if (metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg) == PlanarPackFormat::Q6_K_N8) {
+        const auto fmt = metal_planar_pack_query_entry(w, &n_in_reg, &n_out_reg);
+        if (fmt == PlanarPackFormat::Q6_K_N8) {
             if (rows < 1 || rows > 32 || (no & 7) != 0 || (n_out_reg & 7) != 0) return false;
             planar_q6_n8_gemm_f16(w, x_h, y, ni, no, rows, stream, metal_fast_math_enabled());
             return true;
         }
+        if (fmt == PlanarPackFormat::Q6_K_N16) {
+            if (rows < 1 || no < 16 || (no & 15) != 0 || (n_out_reg & 15) != 0 ||
+                ni < 256 || (ni % 256) != 0 ||
+                (reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL ||
+                (reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL ||
+                !metal_planar_pack_a10_available()) {
+                return false;
+            }
+            planar_q6_n16_gemm_f16(w, x_h, y, ni, no, rows, stream, metal_fast_math_enabled());
+            return true;
+        }
     }
     if (!metal_dense_a10_head_fits(type, ni, no, rows)) return false;
+    if (type == 12 && metal_dense_a10_q4k_hoist_mul_f16(w, x_h, y, ni, no, rows, 1.0f, stream)) return true;
     if (type == 30 && metal_dense_a10_bf16_all_enabled() &&
         rows >= 3 && rows <= metal_a10_max_decode_rows() &&
         ni >= 256 && (ni % 256) == 0 && no >= 64) {

@@ -6,6 +6,7 @@
 //       including fused gate + Q8_1, empty queries, and overflow > ULIMIT fallback (#1964)
 //   (e) INT8 KV Finite-Scale Guard (#1999): extreme outlier (1e8, +-inf, NaN) write clamp + corrupted inf/NaN
 //       stored scale read guard across dequant, attend, prompt warp, prompt union, verify_attn & attn_chunk_v2.
+#include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
@@ -1872,6 +1873,482 @@ void test_gr_norm_rs_q8_planes_and_prepared(std::mt19937& rng, cudaStream_t st) 
     std::printf("[PASS] (f) GR Norm -> q8_planes bit-exact + DenseTc::mul_q8_prepared + decode mmvq (256/260 planes & 4 Q8_0, OOB clean)\n");
 }
 
+// Test (g): Block-grouped G128/G256 quantize_f32_grp + gemm_grp_segmented (Store/Add/StoreBF16, 1/2 segs, tail rows).
+void test_grp_gemm_g128_g256(std::mt19937& rng, cudaStream_t st) {
+    // 1. q8_prefill_grp override/env policy (default 32 when unset/0/32).
+    q8::q8_prefill_grp_override(0);
+    if (q8::q8_prefill_grp() != 32) fail("q8_prefill_grp_override(0) must yield 32");
+    q8::q8_prefill_grp_override(32);
+    if (q8::q8_prefill_grp() != 32) fail("q8_prefill_grp_override(32) must yield 32");
+    q8::q8_prefill_grp_override(128);
+    if (q8::q8_prefill_grp() != 128) fail("q8_prefill_grp_override(128) must yield 128");
+    q8::q8_prefill_grp_override(256);
+    if (q8::q8_prefill_grp() != 256) fail("q8_prefill_grp_override(256) must yield 256");
+    q8::q8_prefill_grp_override(-1);
+
+    auto quantize_weight_grp_host = [](const std::vector<float>& wf, int64_t rows, int64_t cols, int gsize,
+                                       std::vector<int8_t>& codes_out, std::vector<uint16_t>& sc_t_out) {
+        const int64_t ng = cols / gsize;
+        const int64_t sc_ld = q8::scale_plane_ld(rows);
+        codes_out.assign(static_cast<size_t>(rows * cols), 0);
+        sc_t_out.assign(static_cast<size_t>(ng * sc_ld), 0u);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t g = 0; g < ng; ++g) {
+                const float* p = &wf[static_cast<size_t>(r * cols + g * gsize)];
+                float amax = 0.0f;
+                for (int i = 0; i < gsize; ++i) amax = std::max(amax, std::fabs(p[i]));
+                const __half dh = __float2half(amax * (1.0f / 127.0f));
+                uint16_t dbits = 0;
+                std::memcpy(&dbits, &dh, 2);
+                const float d = __half2float(dh);
+                const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+                sc_t_out[static_cast<size_t>(g * sc_ld + r)] = dbits;
+                for (int i = 0; i < gsize; ++i) {
+                    const int q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(p[i] * inv))));
+                    codes_out[static_cast<size_t>(r * cols + g * gsize + i)] = static_cast<int8_t>(q);
+                }
+            }
+        }
+    };
+
+    auto spot_check_grp_gemm = [&](const std::vector<int8_t>& aq, const std::vector<float>& asc,
+                                   int64_t m, int64_t k, int gsize,
+                                   const std::vector<int8_t>& wq, const std::vector<uint16_t>& wsc,
+                                   int64_t n, int64_t ld,
+                                   const std::vector<float>& got_f32, const std::vector<uint16_t>& got_bf16,
+                                   const std::vector<float>& init_add, q8::Epilogue epi, float out_scale,
+                                   const char* tag) {
+        const int64_t ng = k / gsize;
+        const int64_t a_sc_ld = q8::act_scale_ld(m);
+        const int64_t w_sc_ld = q8::scale_plane_ld(n);
+        const int64_t cand_t[] = {0, 1, 7, 15, 63, 127, 128, m / 2, m - 2, m - 1};
+        const int64_t cand_r[] = {0, 1, 7, 15, 63, 127, 128, n / 2, n - 2, n - 1};
+        std::vector<int64_t> ts, rs;
+        for (int64_t t : cand_t) if (t >= 0 && t < m) ts.push_back(t);
+        for (int64_t r : cand_r) if (r >= 0 && r < n) rs.push_back(r);
+        std::sort(ts.begin(), ts.end());
+        ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+        std::sort(rs.begin(), rs.end());
+        rs.erase(std::unique(rs.begin(), rs.end()), rs.end());
+
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int64_t t : ts) {
+            for (int64_t r : rs) {
+                double acc = 0.0;
+                for (int64_t g = 0; g < ng; ++g) {
+                    int idot = 0;
+                    for (int i = 0; i < gsize; ++i) {
+                        idot += static_cast<int>(aq[static_cast<size_t>(t * k + g * gsize + i)]) *
+                                static_cast<int>(wq[static_cast<size_t>(r * k + g * gsize + i)]);
+                    }
+                    const float sa = asc[static_cast<size_t>(g * a_sc_ld + t)];
+                    __half sh;
+                    std::memcpy(&sh, &wsc[static_cast<size_t>(g * w_sc_ld + r)], 2);
+                    const float sw = __half2float(sh);
+                    acc += static_cast<double>(idot) * (static_cast<double>(sa) * static_cast<double>(sw));
+                }
+                float expected = static_cast<float>(acc * static_cast<double>(out_scale));
+                if (epi == q8::Epilogue::Add) expected += init_add[static_cast<size_t>(t * ld + r)];
+                float got = 0.0f;
+                if (epi == q8::Epilogue::StoreBF16) {
+                    expected = __bfloat162float(__float2bfloat16_rn(expected));
+                    __nv_bfloat16 gb;
+                    std::memcpy(&gb, &got_bf16[static_cast<size_t>(t * ld + r)], 2);
+                    got = __bfloat162float(gb);
+                } else {
+                    got = got_f32[static_cast<size_t>(t * ld + r)];
+                }
+                if (!std::isfinite(got)) {
+                    std::fprintf(stderr, "FAIL gemm_grp (%s G%d): non-finite at (%lld,%lld)\n",
+                                 tag, gsize, (long long) t, (long long) r);
+                    std::exit(1);
+                }
+                max_abs = std::max(max_abs, static_cast<double>(std::fabs(got - expected)));
+                max_ref = std::max(max_ref, static_cast<double>(std::fabs(expected)));
+            }
+        }
+        const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+        const double tol = (epi == q8::Epilogue::StoreBF16) ? 1.5e-2 : 3e-5;
+        if (rel > tol) {
+            std::fprintf(stderr, "FAIL gemm_grp (%s G%d): rel=%.3e (max_abs=%.3e max_ref=%.3e tol=%.3e)\n",
+                         tag, gsize, rel, max_abs, max_ref, tol);
+            std::exit(1);
+        }
+    };
+
+    // 2. gemm_grp_segmented across G128 & G256: Store / Add / StoreBF16 / non-mult M,N / 2-segment / rejections.
+    for (int gsize : {128, 256}) {
+        if (!q8::gemm_grp_supported(gsize)) fail("gemm_grp_supported must be true on SM80+");
+        struct GrpCase {
+            const char* tag;
+            int64_t m, n1, n2, k, ld_pad;
+            q8::Epilogue epi;
+            float s1, s2;
+        };
+        const GrpCase cases[] = {
+            {"single-group ng==1",   131, 259,   0, gsize, 3, q8::Epilogue::Store,   1.0f,   1.0f},
+            {"aligned 1seg Store",   256, 256,   0, 512, 0, q8::Epilogue::Store,     1.0f,   1.0f},
+            {"tail 1seg Store",      263, 389,   0, 768, 5, q8::Epilogue::Store,     0.75f,  1.0f},
+            {"tail 1seg Add",        131, 259,   0, 512, 3, q8::Epilogue::Add,       0.625f, 1.0f},
+            {"tail 1seg StoreBF16",  137, 271,   0, 512, 3, q8::Epilogue::StoreBF16, 1.25f,  1.0f},
+            {"tail 2seg Store",      261, 259, 387, 768, 4, q8::Epilogue::Store,     0.8f,   1.2f},
+            {"tail 2seg Add",        135, 131, 263, 512, 2, q8::Epilogue::Add,       1.1f,   0.7f},
+        };
+
+        for (const auto& tc : cases) {
+            const int nseg = tc.n2 > 0 ? 2 : 1;
+            const auto hx = make_randn(static_cast<size_t>(tc.m * tc.k), rng, 0.7f);
+            float* d_x = d_upload(hx);
+            const size_t abytes = q8::act_bytes_grp(tc.m, tc.k, gsize);
+            void* d_act = d_alloc<uint8_t>(abytes);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison grp act");
+            q8::quantize_f32_grp(d_x, tc.m, tc.k, tc.k, gsize, d_act, st);
+            ck(cudaStreamSynchronize(st), "sync grp quant");
+
+            const int64_t a_sc_ld = q8::act_scale_ld(tc.m);
+            const int64_t ng = tc.k / gsize;
+            const auto h_aq = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(tc.m * tc.k));
+            const auto h_asc = d_download(q8::act_scales_grp(d_act, tc.m, tc.k), static_cast<size_t>(ng * a_sc_ld));
+            for (int64_t g = 0; g < ng; ++g) {
+                for (int64_t t = tc.m; t < a_sc_ld; ++t) {
+                    if (h_asc[static_cast<size_t>(g * a_sc_ld + t)] != 0.0f) {
+                        fail("quantize_f32_grp did not zero scale tail rows");
+                    }
+                }
+            }
+
+            std::vector<int8_t> hwq[2];
+            std::vector<uint16_t> hwsc[2];
+            int8_t* d_wq[2] = {nullptr, nullptr};
+            uint16_t* d_wsc[2] = {nullptr, nullptr};
+            void* d_y[2] = {nullptr, nullptr};
+            std::vector<float> y_init_f[2];
+            std::vector<uint16_t> y_init_b[2];
+            const int64_t ns[2] = {tc.n1, tc.n2};
+            const float scs[2] = {tc.s1, tc.s2};
+            q8::Segment segs[2]{};
+            constexpr float kSentF = 123.45f;
+            constexpr uint16_t kSent16 = 0x5a5au;
+
+            for (int s = 0; s < nseg; ++s) {
+                const auto hwf = make_randn(static_cast<size_t>(ns[s] * tc.k), rng, 0.5f);
+                quantize_weight_grp_host(hwf, ns[s], tc.k, gsize, hwq[s], hwsc[s]);
+                d_wq[s] = d_upload(hwq[s]);
+                d_wsc[s] = d_upload(hwsc[s]);
+                const int64_t ld = ns[s] + tc.ld_pad;
+                if (tc.epi == q8::Epilogue::StoreBF16) {
+                    y_init_b[s].assign(static_cast<size_t>(tc.m * ld), kSent16);
+                    d_y[s] = d_upload(y_init_b[s]);
+                } else {
+                    y_init_f[s].assign(static_cast<size_t>(tc.m * ld), kSentF);
+                    if (tc.epi == q8::Epilogue::Add) {
+                        const auto hb = make_randn(static_cast<size_t>(tc.m * ns[s]), rng, 1.0f);
+                        for (int64_t t = 0; t < tc.m; ++t)
+                            for (int64_t r = 0; r < ns[s]; ++r)
+                                y_init_f[s][static_cast<size_t>(t * ld + r)] = hb[static_cast<size_t>(t * ns[s] + r)];
+                    }
+                    d_y[s] = d_upload(y_init_f[s]);
+                }
+                segs[s] = {d_wq[s], ns[s], d_wsc[s], static_cast<float*>(d_y[s]), ld, scs[s]};
+            }
+
+            if (!q8::gemm_grp_segmented(segs, nseg, tc.k, d_act, tc.m, gsize, tc.epi, st)) {
+                fail("gemm_grp_segmented returned false on valid case");
+            }
+            ck(cudaStreamSynchronize(st), "sync gemm_grp");
+
+            for (int s = 0; s < nseg; ++s) {
+                const int64_t ld = ns[s] + tc.ld_pad;
+                if (tc.epi == q8::Epilogue::StoreBF16) {
+                    const auto hb = d_download(static_cast<const uint16_t*>(d_y[s]), static_cast<size_t>(tc.m * ld));
+                    for (int64_t t = 0; t < tc.m; ++t)
+                        for (int64_t r = ns[s]; r < ld; ++r)
+                            if (hb[static_cast<size_t>(t * ld + r)] != kSent16) fail("gemm_grp OOB BF16 write");
+                    spot_check_grp_gemm(h_aq, h_asc, tc.m, tc.k, gsize, hwq[s], hwsc[s], ns[s], ld,
+                                        {}, hb, {}, tc.epi, scs[s], tc.tag);
+                } else {
+                    const auto hf = d_download(static_cast<const float*>(d_y[s]), static_cast<size_t>(tc.m * ld));
+                    for (int64_t t = 0; t < tc.m; ++t)
+                        for (int64_t r = ns[s]; r < ld; ++r)
+                            if (hf[static_cast<size_t>(t * ld + r)] != kSentF) fail("gemm_grp OOB F32 write");
+                    spot_check_grp_gemm(h_aq, h_asc, tc.m, tc.k, gsize, hwq[s], hwsc[s], ns[s], ld,
+                                        hf, {}, y_init_f[s], tc.epi, scs[s], tc.tag);
+                }
+                cudaFree(d_wq[s]);
+                cudaFree(d_wsc[s]);
+                cudaFree(d_y[s]);
+            }
+            cudaFree(d_x);
+            cudaFree(d_act);
+        }
+
+        // Precondition rejections must return false cleanly without launching.
+        q8::Segment dummy{};
+        if (q8::gemm_grp_segmented(&dummy, 0, 512, reinterpret_cast<void*>(0x1000), 128, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted nseg=0");
+        if (q8::gemm_grp_segmented(&dummy, 1, 512, reinterpret_cast<void*>(0x1000), 64, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted ntok < 128");
+        if (q8::gemm_grp_segmented(&dummy, 1, gsize + 32, reinterpret_cast<void*>(0x1000), 128, gsize,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted k_cols % gsize != 0");
+    }
+    {
+        q8::Segment dummy{};
+        if (q8::gemm_grp_segmented(&dummy, 1, 512, reinterpret_cast<void*>(0x1000), 128, 64,
+                                   q8::Epilogue::Store, st))
+            fail("gemm_grp_segmented accepted invalid gsize=64");
+    }
+
+    // 3. Fused swiglu_clamp_quantize_q8 (G32/G128/G256, INFINITY + finite clamp, tail scale zeroing).
+    for (int gsize : {32, 128, 256}) {
+        for (float clamp_val : {INFINITY, 2.0f}) {
+            const int64_t rows = 131;
+            const int64_t cols = 512;
+            const auto hg = make_randn(static_cast<size_t>(rows * cols), rng, 2.5f);
+            const auto hu = make_randn(static_cast<size_t>(rows * cols), rng, 2.5f);
+            float* d_g = d_upload(hg);
+            float* d_u = d_upload(hu);
+            const size_t abytes = q8::act_bytes_grp(rows, cols, gsize);
+            void* d_act = d_alloc<uint8_t>(abytes);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison swiglu act");
+            q8::swiglu_clamp_quantize_q8(d_g, d_u, rows, cols, clamp_val, gsize, d_act, st);
+            ck(cudaStreamSynchronize(st), "sync swiglu_q8");
+
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = cols / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * cols));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, cols), static_cast<size_t>(ng * sc_ld));
+
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("swiglu_clamp_quantize_q8 did not zero tail scale rows");
+
+            const bool has_clamp = std::isfinite(clamp_val) && clamp_val > 0.0f;
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    std::vector<float> href(static_cast<size_t>(gsize));
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(r * cols + g * gsize + i);
+                        float gv = hg[idx];
+                        float uv = hu[idx];
+                        if (has_clamp) {
+                            gv = std::min(gv, clamp_val);
+                            uv = std::min(std::max(uv, -clamp_val), clamp_val);
+                        }
+                        const float hv = (gv / (1.0f + std::exp(-gv))) * uv;
+                        href[static_cast<size_t>(i)] = hv;
+                        amax = std::max(amax, std::fabs(hv));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float g_sc = got_sc[static_cast<size_t>(g * sc_ld + r)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(g_sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(r * cols + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(href[static_cast<size_t>(i)] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL swiglu_clamp_quantize_q8 G%d clamp=%g: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, clamp_val, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_g);
+            cudaFree(d_u);
+            cudaFree(d_act);
+        }
+    }
+
+    // 4. Fused post_add_pre_rms_norm_quantize_q8 & add_rms_norm_quantize_q8 (G32/G128/G256, xn_opt null & non-null).
+    for (int gsize : {32, 128, 256}) {
+        const int64_t rows = 131;
+        const int64_t n_embd = 512;
+        const float post_eps = 1e-8f;
+        const float pre_eps = 1e-5f;
+        const auto h_sub = make_randn(static_cast<size_t>(rows * n_embd), rng, 1.2f);
+        const auto h_r0 = make_randn(static_cast<size_t>(rows * n_embd), rng, 0.9f);
+        const auto h_wp = make_randn(static_cast<size_t>(n_embd), rng, 0.5f);
+        const auto h_wr = make_randn(static_cast<size_t>(n_embd), rng, 0.5f);
+
+        // Compute exact FP64 reference for post_add_pre.
+        std::vector<float> ref_r(h_r0.size()), ref_xn(h_r0.size());
+        for (int64_t t = 0; t < rows; ++t) {
+            double ss_sub = 0.0;
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const double v = h_sub[static_cast<size_t>(t * n_embd + c)];
+                ss_sub += v * v;
+            }
+            const double inv_sub = 1.0 / std::sqrt(ss_sub / static_cast<double>(n_embd) + post_eps);
+            double ss_r = 0.0;
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const size_t idx = static_cast<size_t>(t * n_embd + c);
+                const double rv = static_cast<double>(h_r0[idx]) +
+                                  static_cast<double>(h_sub[idx]) * inv_sub * static_cast<double>(h_wp[static_cast<size_t>(c)]);
+                ref_r[idx] = static_cast<float>(rv);
+                ss_r += rv * rv;
+            }
+            const double inv_r = 1.0 / std::sqrt(ss_r / static_cast<double>(n_embd) + pre_eps);
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const size_t idx = static_cast<size_t>(t * n_embd + c);
+                ref_xn[idx] = static_cast<float>(static_cast<double>(ref_r[idx]) * inv_r *
+                                                 static_cast<double>(h_wr[static_cast<size_t>(c)]));
+            }
+        }
+
+        float* d_sub = d_upload(h_sub);
+        float* d_wp = d_upload(h_wp);
+        float* d_wr = d_upload(h_wr);
+        const size_t abytes = q8::act_bytes_grp(rows, n_embd, gsize);
+        void* d_act = d_alloc<uint8_t>(abytes);
+        float* d_xn = d_alloc<float>(ref_xn.size());
+
+        for (bool write_xn : {false, true}) {
+            float* d_r = d_upload(h_r0);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison norm act");
+            q8::post_add_pre_rms_norm_quantize_q8(d_sub, d_wp, post_eps, d_r, d_wr, pre_eps,
+                                                  write_xn ? d_xn : nullptr, d_act,
+                                                  static_cast<int>(n_embd), static_cast<int>(rows), gsize, st);
+            ck(cudaStreamSynchronize(st), "sync post_add_pre_q8");
+
+            const auto got_r = d_download(d_r, ref_r.size());
+            float max_r = 0.0f;
+            for (size_t i = 0; i < ref_r.size(); ++i) max_r = std::max(max_r, std::fabs(got_r[i] - ref_r[i]));
+            if (max_r > 2e-5f) {
+                std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: max_r=%.3e\n", gsize, max_r);
+                std::exit(1);
+            }
+            if (write_xn) {
+                const auto got_xn = d_download(d_xn, ref_xn.size());
+                float max_xn = 0.0f;
+                for (size_t i = 0; i < ref_xn.size(); ++i) max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn[i]));
+                if (max_xn > 2e-5f) {
+                    std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: max_xn=%.3e\n", gsize, max_xn);
+                    std::exit(1);
+                }
+            }
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = n_embd / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * n_embd));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, n_embd), static_cast<size_t>(ng * sc_ld));
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("post_add_pre_rms_norm_quantize_q8 did not zero tail scale rows");
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t t = 0; t < rows; ++t) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        amax = std::max(amax, std::fabs(ref_xn[static_cast<size_t>(t * n_embd + g * gsize + i)]));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float sc = got_sc[static_cast<size_t>(g * sc_ld + t)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(t * n_embd + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(ref_xn[idx] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL post_add_pre_rms_norm_quantize_q8 G%d: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_r);
+        }
+
+        // Also test add_rms_norm_quantize_q8 (both add_opt == nullptr and add_opt != nullptr).
+        for (bool has_add : {false, true}) {
+            std::vector<float> ref_r2(h_r0.size()), ref_xn2(h_r0.size());
+            for (int64_t t = 0; t < rows; ++t) {
+                double ss = 0.0;
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    const size_t idx = static_cast<size_t>(t * n_embd + c);
+                    const double rv = static_cast<double>(h_r0[idx]) + (has_add ? static_cast<double>(h_sub[idx]) : 0.0);
+                    ref_r2[idx] = static_cast<float>(rv);
+                    ss += rv * rv;
+                }
+                const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n_embd) + pre_eps);
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    const size_t idx = static_cast<size_t>(t * n_embd + c);
+                    ref_xn2[idx] = static_cast<float>(static_cast<double>(ref_r2[idx]) * inv *
+                                                      static_cast<double>(h_wr[static_cast<size_t>(c)]));
+                }
+            }
+            float* d_r = d_upload(h_r0);
+            ck(cudaMemsetAsync(d_act, 0x7f, abytes, st), "poison add_rms act");
+            q8::add_rms_norm_quantize_q8(d_r, has_add ? d_sub : nullptr, d_wr, pre_eps, d_xn, d_act,
+                                         static_cast<int>(n_embd), static_cast<int>(rows), gsize, st);
+            ck(cudaStreamSynchronize(st), "sync add_rms_q8");
+            const auto got_r = d_download(d_r, ref_r2.size());
+            const auto got_xn = d_download(d_xn, ref_xn2.size());
+            float max_r = 0.0f, max_xn = 0.0f;
+            for (size_t i = 0; i < ref_r2.size(); ++i) {
+                max_r = std::max(max_r, std::fabs(got_r[i] - ref_r2[i]));
+                max_xn = std::max(max_xn, std::fabs(got_xn[i] - ref_xn2[i]));
+            }
+            if (max_r > 2e-5f || max_xn > 2e-5f) {
+                std::fprintf(stderr, "FAIL add_rms_norm_quantize_q8 G%d add=%d: r=%.3e xn=%.3e\n",
+                             gsize, (int) has_add, max_r, max_xn);
+                std::exit(1);
+            }
+            const int64_t sc_ld = q8::act_scale_ld(rows);
+            const int64_t ng = n_embd / gsize;
+            const auto got_q = d_download(static_cast<const int8_t*>(d_act), static_cast<size_t>(rows * n_embd));
+            const auto got_sc = d_download(q8::act_scales_grp(d_act, rows, n_embd), static_cast<size_t>(ng * sc_ld));
+            for (int64_t g = 0; g < ng; ++g)
+                for (int64_t r = rows; r < sc_ld; ++r)
+                    if (got_sc[static_cast<size_t>(g * sc_ld + r)] != 0.0f)
+                        fail("add_rms_norm_quantize_q8 did not zero tail scale rows");
+            double max_sc_diff = 0.0;
+            int max_code_diff = 0;
+            for (int64_t t = 0; t < rows; ++t) {
+                for (int64_t g = 0; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < gsize; ++i) {
+                        amax = std::max(amax, std::fabs(ref_xn2[static_cast<size_t>(t * n_embd + g * gsize + i)]));
+                    }
+                    const float ref_sc = amax * (1.0f / 127.0f);
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const float sc = got_sc[static_cast<size_t>(g * sc_ld + t)];
+                    max_sc_diff = std::max(max_sc_diff, static_cast<double>(std::fabs(sc - ref_sc)));
+                    for (int i = 0; i < gsize; ++i) {
+                        const size_t idx = static_cast<size_t>(t * n_embd + g * gsize + i);
+                        const int ref_q = std::max(-127, std::min(127, static_cast<int>(std::lrintf(ref_xn2[idx] * inv))));
+                        max_code_diff = std::max(max_code_diff, std::abs(static_cast<int>(got_q[idx]) - ref_q));
+                    }
+                }
+            }
+            if (max_sc_diff > 1e-5 || max_code_diff > 1) {
+                std::fprintf(stderr, "FAIL add_rms_norm_quantize_q8 G%d: sc_diff=%.3e max_code_diff=%d\n",
+                             gsize, max_sc_diff, max_code_diff);
+                std::exit(1);
+            }
+            cudaFree(d_r);
+        }
+
+        cudaFree(d_sub);
+        cudaFree(d_wp);
+        cudaFree(d_wr);
+        cudaFree(d_act);
+        cudaFree(d_xn);
+    }
+
+    std::printf("[PASS] (g) Block-grouped G128/G256 gemm_grp_segmented + fused SwiGLU->q8 & Norm->q8 (G32/G128/G256)\n");
+}
+
 // Optional microbenchmark mode (--bench) for tuning 128x128 vs 64x64 vs i8m_kernel on RTX 4090 D.
 void run_microbench(std::mt19937& rng, cudaStream_t st) {
     struct Shape {
@@ -2095,6 +2572,414 @@ void run_microbench(std::mt19937& rng, cudaStream_t st) {
     cudaEventDestroy(e1);
 }
 
+// Test (h): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 repack + DenseTc dispatch + rollback.
+void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
+    // 1) Pure eligibility policy checks (all platforms / SM80+): strictly G=256, n >= 1024.
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, -1, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted unset GRP=-1 (must default OFF)");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1024, 2048, 1024, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=1024");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=2048");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 4096, 2048, 1024, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=4096");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(false, true, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted non-sm89");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, false, 256, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted autotune=0");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 32, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=32");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 128, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=128");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 1, true, 2048, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted explicit GRP=1");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 512, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n=512 < 1024");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1023, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n=1023 < 1024");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 128, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n_in % 256 != 0");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 512, false))
+        fail("sm89 on-the-fly G256 policy accepted sum_n_out < 1024");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, true))
+        fail("sm89 on-the-fly G256 policy accepted recording=true");
+
+    if (!q8::gemm_grp_supported(256)) {
+        std::printf("[SKIP] (h) sm89 on-the-fly G256 GPU parity (gemm_grp_supported(256) == false)\n");
+        return;
+    }
+
+    constexpr int kCols = 2048;
+    constexpr int kOut0 = 1024;
+    constexpr int kOut1 = 1024;
+    const auto h_w0_f = make_randn(static_cast<size_t>(kOut0) * kCols, rng, 0.05f);
+    const auto h_w1_f = make_randn(static_cast<size_t>(kOut1) * kCols, rng, 0.05f);
+    std::vector<BlockQ8_0> wb0, wb1;
+    make_q8_0(h_w0_f, kOut0, kCols, wb0);
+    make_q8_0(h_w1_f, kOut1, kCols, wb1);
+
+    BlockQ8_0* d_w0_raw = d_upload(wb0);
+    BlockQ8_0* d_w1_raw = d_upload(wb1);
+    uint8_t* d_w0_planes = d_alloc<uint8_t>(q8::q8_planes_bytes(kOut0, kCols));
+    uint8_t* d_w1_planes = d_alloc<uint8_t>(q8::q8_planes_bytes(kOut1, kCols));
+    q8::repack_q8_0_to_planes(d_w0_raw, kOut0, kCols, d_w0_planes, st);
+    q8::repack_q8_0_to_planes(d_w1_raw, kOut1, kCols, d_w1_planes, st);
+    ck(cudaStreamSynchronize(st), "repack planes");
+
+    strata::poly::DenseTc tc(/*keep_scratch=*/false);
+    q8::q8_tc_override(1);
+
+    for (const int n : {1024, 2048, 4096}) {
+        const auto h_x = make_randn(static_cast<size_t>(n) * kCols, rng, 0.5f);
+        const auto h_rg = make_randn(static_cast<size_t>(n), rng, 1.0f);
+        float* d_x = d_upload(h_x);
+        float* d_rg = d_upload(h_rg);
+        float* d_y0_g32 = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_g32 = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        float* d_y0_g256 = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_g256 = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y0_bf16_g32 = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut0);
+        uint16_t* d_y0_bf16_g256 = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut0);
+
+        // A) Direct repack_q8_planes_to_grp_sm80 + repack_act_b32_to_grp_sm80 + gemm_grp_segmented (runs on all SM80+).
+        uint8_t* d_act32 = d_alloc<uint8_t>(q8::act_bytes(n, kCols));
+        uint8_t* d_act256 = d_alloc<uint8_t>(q8::act_bytes_grp(n, kCols, 256));
+        int8_t* d_wc0 = d_alloc<int8_t>(static_cast<size_t>(kOut0) * kCols);
+        uint16_t* d_ws0 = d_alloc<uint16_t>(q8::scale_plane_bytes_grp(kOut0, kCols, 256) / sizeof(uint16_t));
+        uint16_t* d_ws0_32 = d_alloc<uint16_t>(q8::scale_plane_bytes(kOut0, kCols) / sizeof(uint16_t));
+        q8::quantize_f32(d_x, n, kCols, kCols, d_act32, st);
+        q8::transpose_scales(q8::q8_planes_scales(d_w0_planes, kOut0, kCols), kOut0, kCols, d_ws0_32, st);
+        if (!q8::repack_act_b32_to_grp_sm80(d_act32, n, kCols, 256, d_act256, st))
+            fail("repack_act_b32_to_grp_sm80 failed");
+        if (!q8::repack_q8_planes_to_grp_sm80(d_w0_planes, kOut0, kCols, 256, d_wc0, d_ws0, st))
+            fail("repack_q8_planes_to_grp_sm80 failed");
+        const q8::Segment s32{reinterpret_cast<const int8_t*>(d_w0_planes), kOut0, d_ws0_32, d_y0_g32, kOut0, 1.0f, d_rg};
+        const q8::Segment s256{d_wc0, kOut0, d_ws0, d_y0_g256, kOut0, 1.0f, d_rg};
+        if (!q8::gemm_segmented(&s32, 1, kCols, d_act32, n, q8::Epilogue::Store, st))
+            fail("g32 ref gemm_segmented failed");
+        if (!q8::gemm_grp_segmented(&s256, 1, kCols, d_act256, n, 256, q8::Epilogue::Store, st))
+            fail("g256 gemm_grp_segmented failed");
+        // StoreBF16 parity
+        const q8::Segment s32_b{reinterpret_cast<const int8_t*>(d_w0_planes), kOut0, d_ws0_32,
+                                reinterpret_cast<float*>(d_y0_bf16_g32), kOut0, 1.0f, nullptr};
+        const q8::Segment s256_b{d_wc0, kOut0, d_ws0, reinterpret_cast<float*>(d_y0_bf16_g256), kOut0, 1.0f, nullptr};
+        if (!q8::gemm_segmented(&s32_b, 1, kCols, d_act32, n, q8::Epilogue::StoreBF16, st))
+            fail("g32 ref StoreBF16 failed");
+        if (!q8::gemm_grp_segmented(&s256_b, 1, kCols, d_act256, n, 256, q8::Epilogue::StoreBF16, st))
+            fail("g256 StoreBF16 failed");
+        ck(cudaStreamSynchronize(st), "sync direct g256");
+
+        auto check_rel_l2 = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* tag) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    std::fprintf(stderr, "FAIL %s n=%d: non-finite output\n", tag, n);
+                    std::exit(1);
+                }
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                num += d * d;
+                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            if (rel >= 1e-2) {
+                std::fprintf(stderr, "FAIL %s n=%d: rel_l2=%.4e >= 1e-2\n", tag, n, rel);
+                std::exit(1);
+            }
+        };
+        check_rel_l2(d_download(d_y0_g256, static_cast<size_t>(n) * kOut0),
+                     d_download(d_y0_g32, static_cast<size_t>(n) * kOut0), "direct_g256_store_rowgate");
+        {
+            const auto b32 = d_download(d_y0_bf16_g32, static_cast<size_t>(n) * kOut0);
+            const auto b256 = d_download(d_y0_bf16_g256, static_cast<size_t>(n) * kOut0);
+            std::vector<float> f32(b32.size()), f256(b256.size());
+            for (size_t i = 0; i < b32.size(); ++i) {
+                uint32_t u0 = static_cast<uint32_t>(b32[i]) << 16;
+                uint32_t u1 = static_cast<uint32_t>(b256[i]) << 16;
+                std::memcpy(&f32[i], &u0, 4);
+                std::memcpy(&f256[i], &u1, 4);
+            }
+            check_rel_l2(f256, f32, "direct_g256_store_bf16");
+        }
+
+        // B) DenseTc::mul_q8_planes_multi_prepared: default unset (-1) runs G32, explicit GRP=256 opts into
+        //    on-the-fly G256 (2 segments + epoch reuse + StoreBF16) + release() 0 B Decode VRAM.
+        const void* ws[2] = {d_w0_planes, d_w1_planes};
+        const float scs[2] = {1.0f, 1.0f};
+        const int outs[2] = {kOut0, kOut1};
+        float* ys32[2] = {d_y0_g32, d_y1_g32};
+        float* ys256[2] = {d_y0_g256, d_y1_g256};
+
+        q8::q8_prefill_grp_override(-1);  // default unset stays G32
+        void* act_p = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!act_p) fail("tc.prepare_q8_act failed");
+        q8::quantize_f32(d_x, n, kCols, kCols, act_p, st);
+        if (!tc.mul_q8_planes_multi_prepared(ws, scs, outs, ys32, 2, kCols, n, st))
+            fail("DenseTc mul_q8_planes_multi_prepared default G32 failed");
+        ck(cudaStreamSynchronize(st), "sync tc g32");
+
+        q8::q8_prefill_grp_override(256);  // explicit opt-in on-the-fly G256 on sm_89
+        if (!tc.mul_q8_planes_multi_prepared(ws, scs, outs, ys256, 2, kCols, n, st))
+            fail("DenseTc mul_q8_planes_multi_prepared opt-in GRP=256 failed");
+        // Second call sharing same q8_act_epoch_ exercises epoch-cached q8_act_grp_ reuse.
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 1.0f, kCols, kOut0,
+                                reinterpret_cast<float*>(d_y0_bf16_g256), n, st, nullptr, true))
+            fail("DenseTc mul_q8_prepared StoreBF16 failed");
+        ck(cudaStreamSynchronize(st), "sync tc opt-in g256");
+
+        check_rel_l2(d_download(d_y0_g256, static_cast<size_t>(n) * kOut0),
+                     d_download(d_y0_g32, static_cast<size_t>(n) * kOut0), "dense_tc_prepared_seg0");
+        check_rel_l2(d_download(d_y1_g256, static_cast<size_t>(n) * kOut1),
+                     d_download(d_y1_g32, static_cast<size_t>(n) * kOut1), "dense_tc_prepared_seg1");
+
+        tc.release();
+        if (tc.has_scratch()) fail("DenseTc::release() left transient scratch allocated (must be 0 B Decode VRAM)");
+
+        cudaFree(d_act32); cudaFree(d_act256); cudaFree(d_wc0); cudaFree(d_ws0); cudaFree(d_ws0_32);
+        cudaFree(d_x); cudaFree(d_rg); cudaFree(d_y0_g32); cudaFree(d_y1_g32);
+        cudaFree(d_y0_g256); cudaFree(d_y1_g256); cudaFree(d_y0_bf16_g32); cudaFree(d_y0_bf16_g256);
+    }
+
+    // C) Multi-entry bump-arena cache coverage at n=1024:
+    //    (1) Repeat cache HIT with varied x, scales, row_gate, and seg_bf16
+    //    (2) Arena wrap-around / overflow reset (>8 entries)
+    //    (3) Tier default activation (override=-1 + partial q8_prefill_grp=256) + override(32)/autotune=0 rollback
+    //        + effective_q8_requant_grp non-creep on partial-cache tiers
+    //    (4) clear_pretransposed_scales() invalidation on reused buffer + cross-stream fail-closed behavior
+    {
+        constexpr int n = 1024;
+        auto check_rel_l2_c = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* tag) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    std::fprintf(stderr, "FAIL %s: non-finite output\n", tag);
+                    std::exit(1);
+                }
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                num += d * d;
+                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            if (rel >= 1.5e-2) {
+                std::fprintf(stderr, "FAIL %s: rel_l2=%.4e >= 1.5e-2\n", tag, rel);
+                std::exit(1);
+            }
+            return rel;
+        };
+        auto bf16_to_f32 = [](const std::vector<uint16_t>& b) {
+            std::vector<float> f(b.size());
+            for (size_t i = 0; i < b.size(); ++i) {
+                uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+                std::memcpy(&f[i], &u, 4);
+            }
+            return f;
+        };
+
+        const auto h_x1 = make_randn(static_cast<size_t>(n) * kCols, rng, 0.5f);
+        const auto h_x2 = make_randn(static_cast<size_t>(n) * kCols, rng, 0.4f);
+        const auto h_rg = make_randn(static_cast<size_t>(n), rng, 1.0f);
+        float* d_x1 = d_upload(h_x1);
+        float* d_x2 = d_upload(h_x2);
+        float* d_rg = d_upload(h_rg);
+        float* d_y0_ref = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_ref = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y1_bf16_ref = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut1);
+        float* d_y0_got = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_got = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y1_bf16_got = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut1);
+
+        const void* ws2[2] = {d_w0_planes, d_w1_planes};
+        const int outs2[2] = {kOut0, kOut1};
+        const float sc_a[2] = {1.0f, 1.0f};
+        const float sc_b[2] = {0.75f, 1.25f};
+        const bool bf16_mix[2] = {false, true};
+
+        // C1: Repeat cache HIT with varied x, scales, seg_bf16, and row_gate
+        q8::q8_prefill_grp_override(32);
+        float* ys_ref_mix[2] = {d_y0_ref, reinterpret_cast<float*>(d_y1_bf16_ref)};
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_ref_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 ref G32 multi mixed failed");
+        void* ap = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!ap) fail("C1 prepare_q8_act failed");
+        q8::quantize_f32(d_x2, n, kCols, kCols, ap, st);
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 0.6f, kCols, kOut0,
+                                d_y1_ref, n, st, d_rg, false))
+            fail("C1 ref G32 row_gate failed");
+        ck(cudaStreamSynchronize(st), "C1 ref sync");
+
+        q8::q8_prefill_grp_override(256);
+        float* ys_got_a[2] = {d_y0_got, d_y1_got};
+        float* ys_got_mix[2] = {d_y0_got, reinterpret_cast<float*>(d_y1_bf16_got)};
+        if (!tc.mul_q8_planes_multi(ws2, sc_a, outs2, ys_got_a, 2, kCols, d_x1, n, st))
+            fail("C1 G256 miss call failed");
+        // Cache HIT on same (ws2, outs2) with different x2, scales, and seg_bf16
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_got_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 G256 hit call failed");
+        // Single-segment miss (no row_gate) then cache HIT with row_gate + different scale
+        ap = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!ap) fail("C1 prepare_q8_act 2 failed");
+        q8::quantize_f32(d_x2, n, kCols, kCols, ap, st);
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 1.0f, kCols, kOut0,
+                                d_y1_got, n, st, nullptr, false))
+            fail("C1 G256 single miss failed");
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 0.6f, kCols, kOut0,
+                                d_y1_got, n, st, d_rg, false))
+            fail("C1 G256 single hit row_gate failed");
+        ck(cudaStreamSynchronize(st), "C1 got sync");
+
+        const auto h_c1_hit_y0 = d_download(d_y0_got, static_cast<size_t>(n) * kOut0);
+        const auto h_c1_hit_y1_bf16 = d_download(d_y1_bf16_got, static_cast<size_t>(n) * kOut1);
+        check_rel_l2_c(h_c1_hit_y0,
+                       d_download(d_y0_ref, static_cast<size_t>(n) * kOut0), "C1_hit_varied_x_scale_fp32");
+        check_rel_l2_c(bf16_to_f32(h_c1_hit_y1_bf16),
+                       bf16_to_f32(d_download(d_y1_bf16_ref, static_cast<size_t>(n) * kOut1)),
+                       "C1_hit_varied_x_scale_bf16");
+        check_rel_l2_c(d_download(d_y1_got, static_cast<size_t>(n) * kOut0),
+                       d_download(d_y1_ref, static_cast<size_t>(n) * kOut0), "C1_hit_single_row_gate");
+        // Verify cache HIT is 0-ULP bit-exact with a fresh post-release cache MISS
+        tc.release();
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_got_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 fresh post-release G256 call failed");
+        ck(cudaStreamSynchronize(st), "C1 fresh sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_c1_hit_y0 ||
+            d_download(d_y1_bf16_got, static_cast<size_t>(n) * kOut1) != h_c1_hit_y1_bf16)
+            fail("C1 cache HIT output diverged from fresh G256 cache MISS");
+
+        // C2: Arena wrap-around (>8 entries forces reset back to offset 0 with exact numerical parity)
+        constexpr int kNumWrap = 10;
+        const size_t pbytes = q8::q8_planes_bytes(kOut0, kCols);
+        std::vector<uint8_t*> wrap_ws(kNumWrap, nullptr);
+        for (int e = 0; e < kNumWrap; ++e) {
+            wrap_ws[e] = d_alloc<uint8_t>(pbytes);
+            ck(cudaMemcpyAsync(wrap_ws[e], (e & 1) ? d_w1_planes : d_w0_planes, pbytes, cudaMemcpyDeviceToDevice, st),
+               "C2 copy wrap weight");
+        }
+        q8::q8_prefill_grp_override(32);
+        const float sc1 = 1.0f;
+        const void* pw0 = d_w0_planes;
+        const void* pw1 = d_w1_planes;
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_ref, 1, kCols, d_x1, n, st) ||
+            !tc.mul_q8_planes_multi(&pw1, &sc1, &kOut1, &d_y1_ref, 1, kCols, d_x1, n, st))
+            fail("C2 G32 ref failed");
+        ck(cudaStreamSynchronize(st), "C2 ref sync");
+        const auto h_ref_w0 = d_download(d_y0_ref, static_cast<size_t>(n) * kOut0);
+        const auto h_ref_w1 = d_download(d_y1_ref, static_cast<size_t>(n) * kOut1);
+
+        tc.release();
+        q8::q8_prefill_grp_override(256);
+        for (int e = 0; e < kNumWrap; ++e) {
+            const void* pwe = wrap_ws[e];
+            if (!tc.mul_q8_planes_multi(&pwe, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+                fail("C2 wrap entry failed");
+            if (e == 0 || e == 8 || e == 9) {
+                ck(cudaStreamSynchronize(st), "C2 wrap sync");
+                check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0),
+                               (e & 1) ? h_ref_w1 : h_ref_w0, "C2_wrap_entry");
+            }
+        }
+        // Re-hit entry 9 (resident after wrap) and re-load entry 0 (evicted by wrap)
+        for (int e : {9, 0}) {
+            const void* pwe = wrap_ws[e];
+            if (!tc.mul_q8_planes_multi(&pwe, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+                fail("C2 post-wrap check failed");
+            ck(cudaStreamSynchronize(st), "C2 post-wrap sync");
+            check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0),
+                           (e & 1) ? h_ref_w1 : h_ref_w0, "C2_post_wrap");
+        }
+        for (uint8_t* p : wrap_ws) cudaFree(p);
+
+        // C3: Tier default activation (override=-1 + partial tier q8_prefill_grp=256) + rollbacks + requant non-creep
+        tc.release();
+        const auto saved_td = strata::poly::cuda_detail::active_cuda_tier_defaults();
+        strata::poly::cuda_detail::CudaTierDefaults td_part{};
+        td_part.cuda_moe_agg = true;
+        td_part.dense_q8_requant = true;
+        td_part.q8_prefill_grp = 256;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(td_part);
+        q8::q8_prefill_grp_override(-1);
+        DenseTc::q8_requant_override(1);
+        if (DenseTc::effective_q8_requant_grp(12 /*GGML_TYPE_Q4_K*/, kCols, n) != 32)
+            fail("C3 partial-cache tier q8_prefill_grp=256 must NOT creep into effective_q8_requant_grp");
+        DenseTc::q8_requant_override(-1);
+
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 tier default G256 failed");
+        ck(cudaStreamSynchronize(st), "C3 tier default sync");
+        check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0), h_ref_w0, "C3_tier_default_g256");
+
+        // Rollback via explicit override(32) -> bit-exact G32
+        q8::q8_prefill_grp_override(32);
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 override(32) rollback failed");
+        ck(cudaStreamSynchronize(st), "C3 ov32 sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_ref_w0)
+            fail("C3 override(32) did not roll back bit-exact to G32");
+
+        // Rollback via STRATA_CUDA_AUTOTUNE=0 -> bit-exact G32
+        q8::q8_prefill_grp_override(-1);
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(0);
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 autotune=0 rollback failed");
+        ck(cudaStreamSynchronize(st), "C3 at0 sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_ref_w0)
+            fail("C3 autotune=0 did not roll back bit-exact to G32");
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(-1);
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(saved_td);
+
+        // C4: clear_pretransposed_scales() invalidates reused GPU address + cross-stream fail-closed to G32
+        tc.release();
+        uint8_t* d_w_reuse = d_alloc<uint8_t>(pbytes);
+        ck(cudaMemcpyAsync(d_w_reuse, d_w0_planes, pbytes, cudaMemcpyDeviceToDevice, st), "C4 init w0");
+        q8::q8_prefill_grp_override(256);
+        const void* preuse = d_w_reuse;
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C4 initial w0 call failed");
+        ck(cudaStreamSynchronize(st), "C4 w0 sync");
+        check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0), h_ref_w0, "C4_reuse_w0");
+
+        // Overwrite same GPU address with w1 and invalidate via clear_pretransposed_scales()
+        ck(cudaMemcpyAsync(d_w_reuse, d_w1_planes, pbytes, cudaMemcpyDeviceToDevice, st), "C4 overwrite w1");
+        tc.clear_pretransposed_scales();
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C4 post-invalidate w1 call failed");
+        ck(cudaStreamSynchronize(st), "C4 w1 sync");
+        const auto h_got_w1 = d_download(d_y0_got, static_cast<size_t>(n) * kOut0);
+        check_rel_l2_c(h_got_w1, h_ref_w1, "C4_reuse_w1_after_invalidate");
+        {
+            double diff_old = 0.0, den_old = 0.0;
+            for (size_t i = 0; i < h_got_w1.size(); ++i) {
+                const double d = static_cast<double>(h_got_w1[i]) - static_cast<double>(h_ref_w0[i]);
+                diff_old += d * d;
+                den_old += static_cast<double>(h_ref_w0[i]) * static_cast<double>(h_ref_w0[i]);
+            }
+            if (std::sqrt(diff_old / std::max(den_old, 1e-12)) < 0.5)
+                fail("C4 clear_pretransposed_scales() served stale w0 cache entry");
+        }
+
+        // Cross-stream fail-closed: cache is owned by `st`; calling on `st2 != st` must fall back to G32 cleanly.
+        cudaStream_t st2 = nullptr;
+        ck(cudaStreamCreate(&st2), "C4 create st2");
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y1_got, 1, kCols, d_x1, n, st2))
+            fail("C4 cross-stream fallback call failed");
+        ck(cudaStreamSynchronize(st2), "C4 st2 sync");
+        ck(cudaStreamSynchronize(st), "C4 st sync");
+        if (d_download(d_y1_got, static_cast<size_t>(n) * kOut0) != h_ref_w1)
+            fail("C4 cross-stream call did not fail closed to G32");
+        ck(cudaStreamDestroy(st2), "C4 destroy st2");
+
+        tc.release();
+        if (tc.has_scratch()) fail("C4 release() left transient scratch allocated");
+        cudaFree(d_w_reuse);
+        cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_rg);
+        cudaFree(d_y0_ref); cudaFree(d_y1_ref); cudaFree(d_y1_bf16_ref);
+        cudaFree(d_y0_got); cudaFree(d_y1_got); cudaFree(d_y1_bf16_got);
+    }
+
+    q8::q8_prefill_grp_override(-1);
+    q8::q8_tc_override(-1);
+    cudaFree(d_w0_raw); cudaFree(d_w1_raw); cudaFree(d_w0_planes); cudaFree(d_w1_planes);
+    std::printf("[PASS] (h) sm89 on-the-fly q8_planes -> G256 (n=1024/2048/4096, multi-entry arena HIT/wrap/invalidate/cross-stream, tier default+rollbacks, 0 B release)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2123,6 +3008,8 @@ int main(int argc, char** argv) {
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);
     test_gr_norm_rs_q8_planes_and_prepared(rng, st);
+    test_grp_gemm_g128_g256(rng, st);
+    test_sm89_onthefly_g256(rng, st);
     if (do_bench) run_microbench(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");

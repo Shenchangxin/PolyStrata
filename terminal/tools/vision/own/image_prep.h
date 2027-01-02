@@ -34,12 +34,25 @@ struct Size2 {
     bool operator==(const Size2& o) const { return w == o.w && h == o.h; }
 };
 
-// stb_image to RGB8.  False and `err` when the bytes are not a picture stb_image reads.
+// Return byte length of the primary JPEG frame (for multi-frame MPO files, stops after Frame 0's EOI
+// or before an unexpected Frame 1 SOI, skipping embedded thumbnails inside APPx marker payloads).
+// Returns `n` unchanged for non-JPEG inputs or malformed/truncated streams without an EOI marker.
+size_t jpeg_primary_frame_len(const uint8_t* data, size_t n);
+
+// Parse EXIF Orientation (IFD0 tag 0x0112) from a JPEG/MPO byte buffer.
+// Returns 1..8 (1 when missing, non-JPEG, malformed, or out of range).
+int jpeg_exif_orientation(const uint8_t* data, size_t n);
+
+// stb_image to RGB8 (with MPO primary-frame slicing and EXIF Orientation 1..8 applied for JPEGs).
+// False and `err` when the bytes are not a picture stb_image reads.
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err);
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 
 // mtmd's calc_size_preserved_ratio (HF smart_resize): sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
 Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
+
+// Muse Glimmer target pixel size {best_npw * patch_hw, best_nph * patch_hw} (llama.cpp mtmd-image.cpp / HF image_processing_muse_glimmer.py)
+Size2 muse_glimmer_grid_size(int img_w, int img_h, int patch_hw, int min_tokens, int max_tokens);
 
 // Pillow-compatible bicubic (a = -0.5) 22-bit fixed-point filter coefficients for one dimension:
 // bounds[2 * i] is the first input pixel and bounds[2 * i + 1] is the tap count; weights[i * ksize + tap] is in Q22; returns ksize.
@@ -47,6 +60,9 @@ int precompute_bicubic_weights(int in_size, int out_size, std::vector<int>& boun
 
 // Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8, as mtmd's resize_pillow
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h);
+
+// Pillow-compatible separable Lanczos3 (a = 3), 22-bit fixed point on uint8
+void resize_lanczos(const ImageU8& src, ImageU8& dst, int target_w, int target_h);
 
 // mtmd's img_tool::resize with PAD_CEIL and a black canvas: aspect kept, centred, padded
 void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);
@@ -71,6 +87,10 @@ struct TiledImage {
     int grid_x = 0, grid_y = 0;
 };
 bool prepare_tiles(const ImageU8& src, const VitGeometry& g, TiledImage& out, std::string& err);
+
+// MiniCPM-V overview-only preparation: produces the exact same overview tensor as prepare_tiles().overview
+// without resizing the refined high-res image or cropping slices.
+bool prepare_overview(const ImageU8& src, const VitGeometry& g, PreparedImage& out, std::string& err);
 
 // the sizes prepare_tiles would give: the overview's, then one slice's (0 x 0 without slices) and the grid
 void tile_sizes(int w, int h, const VitGeometry& g, Size2& overview, Size2& slice, int& grid_x, int& grid_y);

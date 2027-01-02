@@ -1,12 +1,15 @@
-// metal/poly_tests/gdn_a10_parity.cpp - Unit parity, coherence stress, ICB Graph replay,
-// and 30-layer SLC-cold A/B benchmark for Apple10 fused GDN decode + direct FP16 (STRATA_METAL_GDN_A10).
+// metal/poly_tests/gdn_a10_parity.cpp - Unit parity, coherence stress, and ICB Graph replay
+// for Apple10 fused GDN decode + direct FP16 (STRATA_METAL_GDN_A10).
 //
 // Runs live GPU parity on BOTH non-Apple10 (e.g. M4) and Apple10 via metal_detail raw launchers
 // (keeping GdnA10Scratch & DenseA10Scratch at 0 bytes on non-Apple10 or when disabled).
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gdn_a10.hpp"
+#include "../src/poly/gdn_a10_fused.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/poly_env.hpp"
+#include "../src/poly/quantized.hpp"
 #include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
@@ -14,7 +17,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +25,6 @@
 #include <limits>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -2876,386 +2877,548 @@ int test_adjoint_tree16_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
-void run_bench_adjoint(g::Stream s, std::mt19937& rng) {
-    constexpr int kLayers = 30;
-    constexpr int s_dim = 128;
-    constexpr int v_heads = 32;
-    constexpr int k_heads = 16;
-    constexpr int max_rows = 16;
-    const int conv_dim = (2 * k_heads + v_heads) * s_dim;
-    const int d_inner = v_heads * s_dim;
-    const size_t qkv_b = 4ULL * size_t(max_rows) * size_t(conv_dim);
-    const size_t ab_b = 4ULL * size_t(max_rows) * size_t(v_heads);
-
-    GdnTestCase proto(v_heads, k_heads, max_rows, rng);
-    struct LayerBuf {
-        std::unique_ptr<Buffer> qg, ba, cw, past, raw, qkv, al, be, dt, a, state, onorm;
+int test_adjoint_nax_f32_policy(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL gdn_nax_f32 policy: %s\n", msg);
+            ++bad;
+        }
     };
-    std::vector<LayerBuf> layers(kLayers);
-    for (int l = 0; l < kLayers; ++l) {
-        auto& lb = layers[size_t(l)];
-        lb.qg = std::make_unique<Buffer>(proto.qkv_gate);
-        lb.ba = std::make_unique<Buffer>(proto.beta_alpha);
-        lb.cw = std::make_unique<Buffer>(proto.conv_w);
-        lb.past = std::make_unique<Buffer>(proto.past);
-        lb.raw = std::make_unique<Buffer>(qkv_b);
-        lb.qkv = std::make_unique<Buffer>(qkv_b);
-        lb.al = std::make_unique<Buffer>(ab_b);
-        lb.be = std::make_unique<Buffer>(ab_b);
-        lb.dt = std::make_unique<Buffer>(proto.dt);
-        lb.a = std::make_unique<Buffer>(proto.a_vec);
-        lb.state = std::make_unique<Buffer>(proto.state);
-        lb.onorm = std::make_unique<Buffer>(proto.o_norm);
+
+    p::metal_gdn_a10_nax_f32_set_override(-1);
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_GDN_A10_NAX_F32");
+    const bool expect_default = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().gdn_a10_nax_f32);
+    expect(md::gdn_a10_nax_f32_flag_on() == expect_default,
+           "default flag must match explicit env or Apple10 Pro 64G+ non-Muse tier default");
+    if (!expect_default) {
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "default OFF must keep metal_gdn_a10_nax_f32_enabled() == false");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "default OFF must compile 0 poly_gdn_a10_nax pipelines");
     }
 
-    Buffer d_gated(4ULL * size_t(max_rows) * size_t(d_inner));
-    Buffer d_xh(2ULL * size_t(max_rows) * size_t(d_inner));
-    Buffer d_hd(size_t(v_heads) * sizeof(uint32_t));
-    ck(g::memset_async(d_hd.ptr, 0, size_t(v_heads) * sizeof(uint32_t), s));
-    ck(g::stream_synchronize(s));
+    if (env_tri < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, 16);
 
-    auto measure_l = [&](auto&& run_l) -> double {
-        for (int l = 0; l < kLayers; ++l) run_l(layers[size_t(l)]);
-        ck(g::stream_synchronize(s));
-        double best_ms = 1e30;
-        constexpr int kRounds = 5;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < kRounds; ++r) {
-                for (int l = 0; l < kLayers; ++l) run_l(layers[size_t(l)]);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        expect(md::gdn_a10_nax_f32_flag_on(), "pro_20c_64g non-Muse autotune=1 must enable nax_f32 flag");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "AUTOTUNE=0 must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "AUTOTUNE=0 must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "AUTOTUNE=0 must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "FORCE_M3=1 must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "FORCE_M3=1 must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "FORCE_M3=1 must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_metal_muse_glimmer_override_for_test(1);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "MuseGlimmer must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "MuseGlimmer must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "MuseGlimmer must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_muse_glimmer_override_for_test(0);
+
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            expect(!md::gdn_a10_nax_f32_flag_on(), "non-Pro tier must keep nax_f32 flag OFF");
+            expect(!p::metal_gdn_a10_nax_f32_enabled(), "non-Pro tier must keep nax_f32 enabled() OFF");
+            expect(!md::gdn_a10_nax_f32_ready_probed(), "non-Pro tier must compile 0 poly_gdn_a10_nax pipelines");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    p::metal_gdn_a10_nax_f32_set_override(0);
+    expect(!md::gdn_a10_nax_f32_flag_on(), "override(0) -> false");
+    expect(!p::metal_gdn_a10_nax_f32_enabled(), "override(0) -> disabled");
+    expect(!md::gdn_a10_nax_f32_ready_probed(), "override(0) must not compile poly_gdn_a10_nax");
+
+    p::metal_gdn_a10_nax_f32_set_override(1);
+    expect(md::gdn_a10_nax_f32_flag_on(), "override(1) -> true");
+
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_gdn_a10_set_override(1);
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "non-Apple10 must fail closed");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "non-Apple10 must not compile poly_gdn_a10_nax");
+        p::warm_gdn_a10_pipelines();
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "non-Apple10 warm must not compile poly_gdn_a10_nax");
+        expect(md::gdn_a10_scratch_allocated_bytes() == 0, "non-Apple10 must allocate 0 scratch bytes");
+        p::metal_gdn_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    } else {
+        p::metal_dense_a10_set_override(1);
+        p::metal_gdn_a10_set_override(0);
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "gdn_a10=0 must disable nax_f32");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "gdn_a10=0 must not compile poly_gdn_a10_nax");
+
+        p::metal_gdn_a10_set_override(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "force_m3=1 must disable nax_f32");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "force_m3=1 must not compile poly_gdn_a10_nax");
+        md::set_metal_force_m3_override_for_test(-1);
+
+        md::set_mm_backend_for_test(int(md::MmBackend::Metal3Simdgroup));
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "Metal3Simdgroup must disable nax_f32");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "Metal3Simdgroup must not compile poly_gdn_a10_nax");
+        md::set_mm_backend_for_test(-1);
+
+        p::metal_gdn_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    p::metal_gdn_a10_nax_f32_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS gdn_a10_nax_f32 policy & zero-compile checks (is_a10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
+void run_cpu_gdn_stage2_ref(const std::vector<float>& ro_qkv, const std::vector<float>& ro_alpha,
+                            const std::vector<float>& ro_beta, const std::vector<float>& state,
+                            const std::vector<float>& o_norm, const std::vector<float>& qkv_gate,
+                            const int8_t* parent_or_null, int v_heads, int k_heads, int rows, int n_valid,
+                            float eps, std::vector<float>& ref_gated, std::vector<uint16_t>& ref_xh) {
+    constexpr int DIM = 128;
+    const size_t keys = size_t(DIM) * size_t(k_heads);
+    const size_t d_inner = size_t(DIM) * size_t(v_heads);
+    const size_t conv_dim = 2ULL * keys + d_inner;
+    const size_t qg_stride = conv_dim + d_inner;
+
+    ref_gated.assign(size_t(rows) * d_inner, 0.0f);
+    ref_xh.assign(size_t(rows) * d_inner, 0u);
+
+    std::vector<double> cur_s(size_t(DIM) * size_t(DIM));
+    std::vector<int> path;
+    path.reserve(16);
+
+    for (int h = 0; h < v_heads; ++h) {
+        const int hk = h % k_heads;
+        const float* s0 = state.data() + size_t(h) * size_t(DIM) * size_t(DIM);
+        for (int m = 0; m < n_valid; ++m) {
+            path.clear();
+            int cur = m;
+            for (int steps = 0; cur >= 0 && cur < n_valid && steps < n_valid; ++steps) {
+                path.push_back(cur);
+                cur = parent_or_null ? int(parent_or_null[cur]) : (cur - 1);
             }
-            ck(g::stream_synchronize(s));
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count() / kRounds;
-            best_ms = std::min(best_ms, ms);
+            for (size_t i = 0; i < cur_s.size(); ++i) cur_s[i] = double(s0[i]);
+
+            for (int pi = int(path.size()) - 1; pi >= 0; --pi) {
+                const int t = path[size_t(pi)];
+                const float* k = ro_qkv.data() + size_t(t) * conv_dim + keys + size_t(hk) * size_t(DIM);
+                const float* v = ro_qkv.data() + size_t(t) * conv_dim + 2ULL * keys + size_t(h) * size_t(DIM);
+                const double al = double(ro_alpha[size_t(t) * size_t(v_heads) + size_t(h)]);
+                const double be = double(ro_beta[size_t(t) * size_t(v_heads) + size_t(h)]);
+                for (int j = 0; j < DIM; ++j) {
+                    double* srow = cur_s.data() + size_t(j) * size_t(DIM);
+                    double kv = 0.0;
+                    for (int i = 0; i < DIM; ++i) {
+                        srow[i] *= al;
+                        kv += srow[i] * double(k[i]);
+                    }
+                    const double delta = (double(v[j]) - kv) * be;
+                    for (int i = 0; i < DIM; ++i) {
+                        srow[i] += delta * double(k[i]);
+                    }
+                }
+            }
+
+            const float* q = ro_qkv.data() + size_t(m) * conv_dim + size_t(hk) * size_t(DIM);
+            double ss = 0.0;
+            double o_vec[DIM];
+            for (int j = 0; j < DIM; ++j) {
+                const double* srow = cur_s.data() + size_t(j) * size_t(DIM);
+                double o = 0.0;
+                for (int i = 0; i < DIM; ++i) o += srow[i] * double(q[i]);
+                o_vec[j] = o;
+                ref_gated[size_t(m) * d_inner + size_t(h) * size_t(DIM) + size_t(j)] = float(o);
+                ss += o * o;
+            }
+            const double inv_rms = 1.0 / std::sqrt(ss / double(DIM) + double(eps));
+            for (int j = 0; j < DIM; ++j) {
+                const double z = double(qkv_gate[size_t(m) * qg_stride + conv_dim + size_t(h) * size_t(DIM) + size_t(j)]);
+                const double sig = 1.0 / (1.0 + std::exp(-z));
+                const float y = std::clamp(float(o_vec[j] * inv_rms * double(o_norm[size_t(j)]) * sig),
+                                           -65504.0f, 65504.0f);
+                ref_xh[size_t(m) * d_inner + size_t(h) * size_t(DIM) + size_t(j)] = ggml_fp32_to_fp16(y);
+            }
         }
-        return best_ms;
-    };
-
-    std::printf("\n=== 30-Layer SLC-Cold Adjoint Tree16 Champion Benchmark (vh=%d, kh=%d, dim=%d) ===\n",
-                v_heads, k_heads, s_dim);
-    std::printf("%4s | %-22s | %9s | %9s | %12s | %12s\n",
-                "rows", "variant", "us/layer", "30L ms/rd", "vs_base_tree", "vs_base_lin6");
-
-    const double base_lin6_ms = measure_l([&](LayerBuf& lb) {
-        md::q4_gdn_conv_l2_gates_ro_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                           lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                           lb.dt->as(), lb.a->as(), s_dim, v_heads, k_heads, 6, 1e-6f, s);
-        (void) md::gdn_a10_state_out_h_raw(true, lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                           lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                           d_hd.as<uint32_t>(), s_dim, v_heads, k_heads, 6, 1e-6f, s, 1u);
-    });
-    auto print_row = [&](int rows, const char* name, double ms, double base_tree_ms) {
-        if (base_tree_ms > 0.0) {
-            std::printf("%4d | %-22s | %9.1f | %9.3f | %11.2fx | %11.2fx\n",
-                        rows, name, (ms * 1000.0) / kLayers, ms, base_tree_ms / ms, base_lin6_ms / ms);
-        } else {
-            std::printf("%4d | %-22s | %9.1f | %9.3f | %12s | %11.2fx\n",
-                        rows, name, (ms * 1000.0) / kLayers, ms, "-", base_lin6_ms / ms);
-        }
-    };
-    print_row(6, "base_linear_p16", base_lin6_ms, 0.0);
-    std::printf("-----+------------------------+-----------+-----------+--------------+-------------\n");
-
-    std::vector<int8_t> bin16_par(16, -1);
-    for (int i = 1; i < 15; ++i) bin16_par[size_t(i)] = int8_t((i - 1) / 2);
-    bin16_par[15] = 7;
-
-    struct BenchTopo { int rows; p::PolyTreeSpec16 tree; };
-    const BenchTopo topos[] = {
-        { 6, make_test_tree16({-1, 0, 0, 1, 1, 2})},
-        { 8, make_test_tree16({-1, 0, 1, 2, 3, 4, 0, 1})},
-        {10, make_test_tree16({-1, 0, 1, 2, 3, 4, 0, 1, 2, 3})},
-        {12, make_test_tree16({-1, 0, 1, 2, 3, 0, 5, 1, 7, 2, 5, 6})},
-        {16, make_test_tree16(bin16_par)},
-    };
-    Buffer d_tree(sizeof(p::PolyTreeSpec16));
-
-    for (const auto& bt : topos) {
-        const int rows = bt.rows;
-        d_tree.put(&bt.tree, sizeof(p::PolyTreeSpec16));
-        const p::PolyTreeSpec16* tree_p = d_tree.as<p::PolyTreeSpec16>();
-
-        const double base_tree_ms = measure_l([&](LayerBuf& lb) {
-            md::q4_gdn_conv_l2_gates_ro_tree16_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                                      lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                      lb.dt->as(), lb.a->as(), tree_p,
-                                                      s_dim, v_heads, k_heads, rows, 1e-6f, s);
-            (void) md::gdn_a10_state_out_h_ro_tree16_raw(
-                lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                d_hd.as<uint32_t>(), tree_p, s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
-        });
-        const double adj_ms = measure_l([&](LayerBuf& lb) {
-            (void) md::gdn_a10_adjoint_tree16_raw(
-                lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                lb.dt->as(), lb.a->as(), lb.state->as(), lb.onorm->as(),
-                d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(), tree_p,
-                s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
-        });
-        print_row(rows, "base_tree16", base_tree_ms, base_tree_ms);
-        print_row(rows, "adjoint_tree16", adj_ms, base_tree_ms);
-        std::printf("-----+------------------------+-----------+-----------+--------------+-------------\n");
     }
 }
 
-void run_bench(g::Stream s, std::mt19937& rng) {
-    constexpr int kLayers = 30;
-    constexpr int s_dim = 128;
-    constexpr int v_heads = 32;
-    constexpr int k_heads = 16;
-    constexpr int max_rows = 32;
-    const int conv_dim = (2 * k_heads + v_heads) * s_dim;
-    const int d_inner = v_heads * s_dim;
-    const size_t qg_b = 4ULL * size_t(max_rows) * size_t(conv_dim + d_inner);
-    const size_t ba_b = 4ULL * size_t(max_rows) * size_t(2 * v_heads);
-    const size_t cw_b = 4ULL * size_t(conv_dim) * 4ULL;
-    const size_t past_b = 4ULL * size_t(conv_dim) * 3ULL;
-    const size_t qkv_b = 4ULL * size_t(max_rows) * size_t(conv_dim);
-    const size_t ab_b = 4ULL * size_t(max_rows) * size_t(v_heads);
-    const size_t vh_b = 4ULL * size_t(v_heads);
-    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
-    const size_t on_b = 4ULL * size_t(s_dim);
-
-    // 30 distinct layer slabs (60 MiB of state alone -> SLC-cold rotating 30-layer round).
-    GdnTestCase proto(v_heads, k_heads, max_rows, rng);
-    struct LayerBuf {
-        std::unique_ptr<Buffer> qg, ba, cw, past, raw, qkv, al, be, dt, a, state, onorm;
-    };
-    std::vector<LayerBuf> layers(kLayers);
-    for (int l = 0; l < kLayers; ++l) {
-        auto& lb = layers[size_t(l)];
-        lb.qg = std::make_unique<Buffer>(proto.qkv_gate);
-        lb.ba = std::make_unique<Buffer>(proto.beta_alpha);
-        lb.cw = std::make_unique<Buffer>(proto.conv_w);
-        lb.past = std::make_unique<Buffer>(proto.past);
-        lb.raw = std::make_unique<Buffer>(qkv_b);
-        lb.qkv = std::make_unique<Buffer>(qkv_b);
-        lb.al = std::make_unique<Buffer>(ab_b);
-        lb.be = std::make_unique<Buffer>(ab_b);
-        lb.dt = std::make_unique<Buffer>(proto.dt);
-        lb.a = std::make_unique<Buffer>(proto.a_vec);
-        lb.state = std::make_unique<Buffer>(proto.state);
-        lb.onorm = std::make_unique<Buffer>(proto.o_norm);
+int test_adjoint_nax_f32_parity_and_icb(g::Stream s, std::mt19937& rng, bool is_a10) {
+    if (md::mm_backend() != md::MmBackend::Metal4Mpp) {
+        std::printf("SKIP gdn_a10_nax compile-check & parity: Metal 4 MPP unavailable (mm_backend=%s)\n",
+                    md::mm_backend_name());
+        return 0;
     }
-    (void) qg_b; (void) ba_b; (void) cw_b; (void) past_b; (void) vh_b; (void) st_b; (void) on_b;
-
-    Buffer d_gated(4ULL * size_t(max_rows) * size_t(d_inner));
-    Buffer d_xh(2ULL * size_t(max_rows) * size_t(d_inner));
-    Buffer d_hd(size_t(v_heads) * sizeof(uint32_t));
-    ck(g::memset_async(d_hd.ptr, 0, size_t(v_heads) * sizeof(uint32_t), s));
-    ck(g::stream_synchronize(s));
-
-    std::printf("\n=== 30-Layer SLC-Cold Rotating GDN Decode A/B Benchmark (vh=%d, kh=%d, dim=%d) ===\n",
-                v_heads, k_heads, s_dim);
-    std::printf("%4s | %-10s | %9s | %9s | %7s\n", "rows", "variant", "us/layer", "30L ms/rd", "speedup");
-
-    for (int rows : {4, 8, 12, 15, 16, 32}) {
-        auto measure = [&](auto&& run_layer) -> double {
-            // Warmup 1 full 30-layer round.
-            for (int l = 0; l < kLayers; ++l) run_layer(layers[size_t(l)]);
-            ck(g::stream_synchronize(s));
-
-            double best_ms = 1e30;
-            constexpr int kRounds = 5;
-            for (int rd = 0; rd < 3; ++rd) {
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int r = 0; r < kRounds; ++r) {
-                    for (int l = 0; l < kLayers; ++l) run_layer(layers[size_t(l)]);
-                }
-                ck(g::stream_synchronize(s));
-                const double ms = std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - t0).count() / kRounds;
-                best_ms = std::min(best_ms, ms);
-            }
-            return best_ms;
-        };
-
-        const double base_ms = measure([&](LayerBuf& lb) {
-            p::q4_gdn_decode_fused_ro(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                      lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                      lb.dt->as(), lb.a->as(), lb.state->as(), lb.onorm->as(),
-                                      d_gated.as(), nullptr, s_dim, v_heads, k_heads, rows, 1e-6f, s);
-            md::dense_a10_f32_to_half_raw(d_gated.as(), d_xh.ptr, rows * d_inner, s);
-        });
-        const double a2_ms = measure([&](LayerBuf& lb) {
-            md::q4_gdn_conv_l2_gates_ro_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                               lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                               lb.dt->as(), lb.a->as(), s_dim, v_heads, k_heads, rows, 1e-6f, s);
-            (void) md::gdn_a10_state_out_h_raw(true, lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                               lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                               d_hd.as<uint32_t>(), s_dim, v_heads, k_heads, rows, 1e-6f, s);
-        });
-        const double b1_p16_ms = measure([&](LayerBuf& lb) {
-            (void) md::gdn_a10_fused_ro_raw(16, lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                            lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                            lb.dt->as(), lb.a->as(), lb.state->as(), lb.onorm->as(),
-                                            d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
-                                            s_dim, v_heads, k_heads, rows, 1e-6f, s);
-        });
-        const double b1_p8_ms = measure([&](LayerBuf& lb) {
-            (void) md::gdn_a10_fused_ro_raw(8, lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                            lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                            lb.dt->as(), lb.a->as(), lb.state->as(), lb.onorm->as(),
-                                            d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
-                                            s_dim, v_heads, k_heads, rows, 1e-6f, s);
-        });
-
-        auto print_row = [&](const char* name, double ms) {
-            std::printf("%4d | %-10s | %9.1f | %9.3f | %6.2fx\n",
-                        rows, name, (ms * 1000.0) / kLayers, ms, base_ms / ms);
-        };
-        print_row("baseline", base_ms);
-        print_row("A2_p16", a2_ms);
-        print_row("B1_p16", b1_p16_ms);
-        print_row("B1_p8", b1_p8_ms);
-        std::printf("-----+------------+-----------+-----------+--------\n");
-    }
-
-    // 30-Layer SLC-Cold PAD_HEAD_DONE=0 (stride=1) vs PAD_HEAD_DONE=1 (stride=32) A/B Benchmark
+    int bad = 0;
+    // Compile-check dedicated lazy gdn_a10_nax.metal on all Metal 4-capable Macs.
     {
-        constexpr uint32_t kPadStride = 32u;
-        Buffer d_hd_pad(size_t(v_heads) * size_t(kPadStride) * sizeof(uint32_t));
-        ck(g::memset_async(d_hd_pad.ptr, 0, size_t(v_heads) * size_t(kPadStride) * sizeof(uint32_t), s));
-        ck(g::stream_synchronize(s));
-
-        std::vector<int8_t> bin_par(16, -1);
-        for (int i = 1; i < 15; ++i) bin_par[size_t(i)] = int8_t((i - 1) / 2);
-        bin_par[15] = 7;
-        Buffer d_tree16(sizeof(p::PolyTreeSpec16));
-
-        auto measure_l = [&](auto&& run_l) -> double {
-            for (int l = 0; l < kLayers; ++l) run_l(l);
-            ck(g::stream_synchronize(s));
-            double best_ms = 1e30;
-            constexpr int kRounds = 5;
-            for (int rd = 0; rd < 3; ++rd) {
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int r = 0; r < kRounds; ++r) {
-                    for (int l = 0; l < kLayers; ++l) run_l(l);
-                }
-                ck(g::stream_synchronize(s));
-                const double ms = std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - t0).count() / kRounds;
-                best_ms = std::min(best_ms, ms);
-            }
-            return best_ms;
-        };
-
-        std::printf("\n=== 30-Layer SLC-Cold PAD_HEAD_DONE=0 (stride=1) vs =1 (stride=32) A/B Benchmark ===\n");
-        std::printf("%4s | %-20s | %9s | %9s | %7s\n", "rows", "variant", "us/layer", "30L ms/rd", "speedup");
-        for (int rows : {4, 6, 8, 12, 16}) {
-            std::vector<int8_t> sub_par(bin_par.begin(), bin_par.begin() + rows);
-            const p::PolyTreeSpec16 ts = make_test_tree16(sub_par);
-            d_tree16.put(&ts, sizeof(p::PolyTreeSpec16));
-
-            const double t32_s1 = measure_l([&](int l) {
-                auto& lb = layers[size_t(l)];
-                md::q4_gdn_conv_l2_gates_ro_tree16_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                                          lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                          lb.dt->as(), lb.a->as(), d_tree16.as<p::PolyTreeSpec16>(),
-                                                          s_dim, v_heads, k_heads, rows, 1e-6f, s);
-                (void) md::gdn_a10_state_out_h_ro_tree16_raw(lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                             lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                                             d_hd.as<uint32_t>(), d_tree16.as<p::PolyTreeSpec16>(),
-                                                             s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
-            });
-            const double t32_s32 = measure_l([&](int l) {
-                auto& lb = layers[size_t(l)];
-                md::q4_gdn_conv_l2_gates_ro_tree16_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                                          lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                          lb.dt->as(), lb.a->as(), d_tree16.as<p::PolyTreeSpec16>(),
-                                                          s_dim, v_heads, k_heads, rows, 1e-6f, s);
-                (void) md::gdn_a10_state_out_h_ro_tree16_raw(lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                             lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                                             d_hd_pad.as<uint32_t>(), d_tree16.as<p::PolyTreeSpec16>(),
-                                                             s_dim, v_heads, k_heads, rows, 1e-6f, s, kPadStride);
-            });
-            std::printf("%4d | %-20s | %9.1f | %9.3f | %6.2fx\n",
-                        rows, "tree16_p32_s1", (t32_s1 * 1000.0) / kLayers, t32_s1, 1.0);
-            std::printf("%4d | %-20s | %9.1f | %9.3f | %6.2fx\n",
-                        rows, "tree16_p32_s32", (t32_s32 * 1000.0) / kLayers, t32_s32, t32_s1 / t32_s32);
-            if (rows == 8 || rows == 12 || rows == 16) {
-                const double a2_s1 = measure_l([&](int l) {
-                    auto& lb = layers[size_t(l)];
-                    md::q4_gdn_conv_l2_gates_ro_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                                       lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                       lb.dt->as(), lb.a->as(), s_dim, v_heads, k_heads, rows, 1e-6f, s);
-                    (void) md::gdn_a10_state_out_h_raw(true, lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                       lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                                       d_hd.as<uint32_t>(), s_dim, v_heads, k_heads, rows, 1e-6f, s, 1u);
-                });
-                const double a2_s32 = measure_l([&](int l) {
-                    auto& lb = layers[size_t(l)];
-                    md::q4_gdn_conv_l2_gates_ro_launch(lb.qg->as(), lb.ba->as(), lb.cw->as(), lb.past->as(),
-                                                       lb.raw->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                       lb.dt->as(), lb.a->as(), s_dim, v_heads, k_heads, rows, 1e-6f, s);
-                    (void) md::gdn_a10_state_out_h_raw(true, lb.qg->as(), lb.qkv->as(), lb.al->as(), lb.be->as(),
-                                                       lb.state->as(), lb.onorm->as(), d_gated.as(), d_xh.ptr,
-                                                       d_hd_pad.as<uint32_t>(), s_dim, v_heads, k_heads, rows, 1e-6f, s, kPadStride);
-                });
-                std::printf("%4d | %-20s | %9.1f | %9.3f | %6.2fx\n",
-                            rows, "state_out_h_ro_p16_s1", (a2_s1 * 1000.0) / kLayers, a2_s1, 1.0);
-                std::printf("%4d | %-20s | %9.1f | %9.3f | %6.2fx\n",
-                            rows, "state_out_h_ro_p16_s32", (a2_s32 * 1000.0) / kLayers, a2_s32, a2_s1 / a2_s32);
-            }
-            std::printf("-----+----------------------+-----------+-----------+--------\n");
-        }
-
-        // 30-Layer GDN Commit A/B: v1 vs v2
-        std::vector<p::Q4GdnRoLayer> h_tbl(kLayers);
-        for (int l = 0; l < kLayers; ++l) {
-            auto& lb = layers[size_t(l)];
-            h_tbl[size_t(l)] = {lb.past->as(), lb.state->as(), lb.raw->as(),
-                                lb.qkv->as(), lb.al->as(), lb.be->as()};
-        }
-        Buffer d_tbl(size_t(kLayers) * sizeof(p::Q4GdnRoLayer));
-        d_tbl.put(h_tbl.data(), size_t(kLayers) * sizeof(p::Q4GdnRoLayer));
-        std::printf("\n=== 30-Layer GDN Commit A/B Benchmark (v1 vs v2, vh=%d, kh=%d, dim=%d) ===\n",
-                    v_heads, k_heads, s_dim);
-        std::printf("%6s | %-10s | %9s | %7s\n", "n_keep", "variant", "30L ms", "vs_v1");
-        for (int nk : {1, 2, 4, 7, 8, 12, 16}) {
-            auto measure_c = [&](auto&& fn) -> double {
-                fn();
-                ck(g::stream_synchronize(s));
-                double best_ms = 1e30;
-                constexpr int kR = 5;
-                for (int rd = 0; rd < 3; ++rd) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int r = 0; r < kR; ++r) fn();
-                    ck(g::stream_synchronize(s));
-                    const double ms = std::chrono::duration<double, std::milli>(
-                                          std::chrono::steady_clock::now() - t0).count() / kR;
-                    best_ms = std::min(best_ms, ms);
-                }
-                return best_ms;
-            };
-            p::metal_gdn_commit_v2_set_override(0);
-            const double c1 = measure_c([&] {
-                p::q4_gdn_commit_all_layers(d_tbl.as<p::Q4GdnRoLayer>(), kLayers, s_dim, v_heads, k_heads, nk, nullptr, s);
-            });
-            const double c2 = measure_c([&] {
-                md::q4_gdn_commit_all_layers_v2_raw(d_tbl.as<p::Q4GdnRoLayer>(), kLayers, s_dim, v_heads, k_heads, nk, nullptr, s);
-            });
-            p::metal_gdn_commit_v2_set_override(-1);
-            std::printf("%6d | %-10s | %9.3f | %6.2fx\n", nk, "commit_v1", c1, 1.0);
-            std::printf("%6d | %-10s | %9.3f | %6.2fx\n", nk, "commit_v2", c2, c1 / c2);
-            std::printf("-------+------------+-----------+--------\n");
+        const auto& src = md::gdn_a10_nax_source();
+        std::string err;
+        auto* pso = g::metal::pipeline("poly_gdn_a10_nax", src.c_str(),
+                                       "poly_a10_gdn_adjoint_s2_nax_p4", err, /*fast_math=*/true);
+        if (!pso) {
+            std::printf("FAIL compile poly_gdn_a10_nax::poly_a10_gdn_adjoint_s2_nax_p4: %s\n", err.c_str());
+            ++bad;
+        } else if (g::metal::max_threads(pso) < 128u) {
+            std::printf("FAIL max_threads poly_a10_gdn_adjoint_s2_nax_p4: %u < 128\n", g::metal::max_threads(pso));
+            ++bad;
         }
     }
+    if (!is_a10) {
+        if (bad == 0) {
+            std::printf("PASS compile-check: 1/1 gdn_a10_nax.metal pipeline compiled (max_threads>=128)\n");
+        }
+        return bad;
+    }
+
+    struct NaxGuard {
+        NaxGuard() {
+            p::metal_dense_a10_set_override(1);
+            p::metal_gdn_a10_set_override(1);
+            p::metal_gdn_a10_set_tree_adjoint_override(1);
+            p::metal_gdn_a10_nax_f32_set_override(1);
+        }
+        ~NaxGuard() {
+            p::metal_gdn_a10_nax_f32_set_override(-1);
+            p::metal_gdn_a10_set_tree_adjoint_override(-1);
+            p::metal_gdn_a10_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    if (!p::metal_gdn_a10_nax_f32_enabled()) {
+        std::printf("FAIL Apple10: metal_gdn_a10_nax_f32_enabled() returned false\n");
+        return bad + 1;
+    }
+    p::warm_gdn_a10_pipelines();
+
+    constexpr int s_dim = 128;
+    constexpr uint32_t kPadStride = 32u;
+    constexpr uint32_t kCanary = 0xDEADBEEFu;
+
+    // Non-monotonic parent tree: root is node 3; parent[0]=3 > 0, parent[1]=5 > 1, parent[2]=0, parent[4]=1,
+    // parent[5]=3, parent[6]=2, parent[7]=4 (acyclic 8-node tree where ancestor indices > child indices!).
+    p::PolyTreeSpec16 non_mono8{};
+    non_mono8.n = 8;
+    non_mono8.is_linear = 0;
+    const int8_t nm_par[8] = {3, 5, 0, -1, 1, 3, 2, 4};
+    for (int i = 0; i < 8; ++i) non_mono8.parent[i] = nm_par[i];
+    // Populate gdn_anc[i][0..2] (3 nearest ancestors along parent chain) for Stage-1 conv4!
+    for (int i = 0; i < 8; ++i) {
+        int a0 = non_mono8.parent[i];
+        int a1 = (a0 >= 0) ? non_mono8.parent[a0] : -1;
+        int a2 = (a1 >= 0) ? non_mono8.parent[a1] : -1;
+        non_mono8.gdn_anc[i][0] = int8_t(a0);
+        non_mono8.gdn_anc[i][1] = int8_t(a1);
+        non_mono8.gdn_anc[i][2] = int8_t(a2);
+    }
+
+    struct NaxCase {
+        const char* name;
+        int vh, kh, rows;
+        bool has_tree;
+        p::PolyTreeSpec16 tree;
+    };
+    const std::vector<NaxCase> cases = {
+        {"lin_r4",       32, 16,  4, false, {}},
+        {"lin_r5",       32, 16,  5, false, {}},
+        {"lin_r8",       32, 16,  8, false, {}},
+        {"lin_r10",      32, 16, 10, false, {}},
+        {"lin_r12",      32, 16, 12, false, {}},
+        {"lin_r16",      32, 16, 16, false, {}},
+        {"tree_r8",      32, 16,  8, true,  make_test_tree16({-1, 0, 1, 0, 3, 1, 5, 2})},
+        {"tree_r12",     32, 16, 12, true,  make_test_tree16({-1, 0, 1, 2, 3, 0, 5, 1, 7, 2, 5, 6})},
+        {"tree_r16",     32, 16, 16, true,  make_test_tree16({-1, 0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 10, 11, 2, 13, 8})},
+        {"trunc_r12_n8", 32, 16, 12, true,  make_test_tree16({-1, 0, 1, 2, 0, 4, 1, 6})},
+        {"non_mono_r8",  16,  8,  8, true,  non_mono8},
+    };
+
+    float max_gated_abs = 0.0f;
+    float max_gated_rel = 0.0f;
+    float max_xh_rel = 0.0f;
+    int checks = 0;
+
+    for (const auto& nc : cases) {
+        GdnTestCase tc(nc.vh, nc.kh, nc.rows, rng);
+        const int n_valid = nc.has_tree ? std::min(nc.rows, int(nc.tree.n)) : nc.rows;
+        const size_t qkv_elems = size_t(nc.rows) * size_t(tc.conv_dim);
+        const size_t ab_elems = size_t(nc.rows) * size_t(nc.vh);
+        const size_t out_elems = size_t(nc.rows) * size_t(tc.d_inner);
+        const size_t state_elems = size_t(nc.vh) * 128ULL * 128ULL;
+        const size_t past_elems = size_t(tc.conv_dim) * 3ULL;
+
+        Buffer d_qg(tc.qkv_gate), d_ba(tc.beta_alpha), d_cw(tc.conv_w), d_past(tc.past);
+        Buffer d_dt(tc.dt), d_a(tc.a_vec), d_state(tc.state), d_onorm(tc.o_norm);
+        Buffer d_tree(sizeof(p::PolyTreeSpec16));
+        if (nc.has_tree) d_tree.put(&nc.tree, sizeof(p::PolyTreeSpec16));
+        const p::PolyTreeSpec16* tree_p = nc.has_tree ? d_tree.as<p::PolyTreeSpec16>() : nullptr;
+
+        Buffer d_raw(qkv_elems * 4ULL), d_qkv(qkv_elems * 4ULL);
+        Buffer d_al(ab_elems * 4ULL), d_be(ab_elems * 4ULL);
+        Buffer d_gated(out_elems * 4ULL), d_xh(out_elems * 2ULL);
+        Buffer d_hd1(size_t(nc.vh) * sizeof(uint32_t));
+        Buffer d_hd32(size_t(nc.vh) * size_t(kPadStride) * sizeof(uint32_t));
+        std::vector<uint32_t> hd32_init(size_t(nc.vh) * size_t(kPadStride), kCanary);
+        for (int h = 0; h < nc.vh; ++h) hd32_init[size_t(h) * size_t(kPadStride)] = 0u;
+
+        for (uint32_t hd_stride : {1u, kPadStride}) {
+            ck(g::memset_async(d_raw.ptr, 0xFF, qkv_elems * 4ULL, s));
+            ck(g::memset_async(d_qkv.ptr, 0xFF, qkv_elems * 4ULL, s));
+            ck(g::memset_async(d_al.ptr, 0xFF, ab_elems * 4ULL, s));
+            ck(g::memset_async(d_be.ptr, 0xFF, ab_elems * 4ULL, s));
+            ck(g::memset_async(d_gated.ptr, 0xFF, out_elems * 4ULL, s));
+            ck(g::memset_async(d_xh.ptr, 0xFF, out_elems * 2ULL, s));
+            uint32_t* hd_ptr = nullptr;
+            if (hd_stride == 1u) {
+                ck(g::memset_async(d_hd1.ptr, 0, size_t(nc.vh) * sizeof(uint32_t), s));
+                hd_ptr = d_hd1.as<uint32_t>();
+            } else {
+                d_hd32.put(hd32_init.data(), hd32_init.size() * sizeof(uint32_t));
+                hd_ptr = d_hd32.as<uint32_t>();
+            }
+
+            const uint64_t nax_c0 = md::gdn_a10_nax_f32_dispatch_count_for_test();
+            const bool ok = md::gdn_a10_adjoint_tree16_raw(
+                d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(),
+                d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(),
+                d_gated.as(), d_xh.ptr, hd_ptr, tree_p,
+                s_dim, nc.vh, nc.kh, nc.rows, tc.eps, s, hd_stride, /*state_bf16=*/false);
+            ck(g::stream_synchronize(s));
+            const uint64_t nax_c1 = md::gdn_a10_nax_f32_dispatch_count_for_test();
+
+            if (!ok || nax_c1 != nax_c0 + 1ULL) {
+                std::printf("FAIL gdn_nax_f32(%s, st=%u): ok=%d nax_cnt=%llu->%llu\n",
+                            nc.name, hd_stride, int(ok), (unsigned long long) nax_c0, (unsigned long long) nax_c1);
+                ++bad;
+                continue;
+            }
+            const bool hd_ok = (hd_stride == 1u)
+                                   ? check_head_done_zero(d_hd1, nc.vh, nc.name)
+                                   : check_head_done_padded_canary(d_hd32, nc.vh, kPadStride, kCanary, nc.name);
+
+            const auto got_qkv = d_qkv.read(qkv_elems);
+            const auto got_al = d_al.read(ab_elems);
+            const auto got_be = d_be.read(ab_elems);
+            const auto got_gated = d_gated.read(out_elems);
+            const auto got_xh = d_xh.read<uint16_t>(out_elems);
+
+            std::vector<float> ref_gated;
+            std::vector<uint16_t> ref_xh;
+            run_cpu_gdn_stage2_ref(got_qkv, got_al, got_be, tc.state, tc.o_norm, tc.qkv_gate,
+                                   nc.has_tree ? nc.tree.parent : nullptr,
+                                   nc.vh, nc.kh, nc.rows, n_valid, tc.eps, ref_gated, ref_xh);
+
+            const auto sg = check_f32(got_gated, ref_gated, 1e-4f);
+            const auto sxh = check_f16(got_xh, ref_xh, 1e-3f, 2);
+            max_gated_abs = std::max(max_gated_abs, sg.max_abs);
+            max_gated_rel = std::max(max_gated_rel, sg.rel_err);
+            max_xh_rel = std::max(max_xh_rel, sxh.rel_err);
+
+            // Verify zero-fill of [n_valid, rows) padding rows in both gated_io and out_xh.
+            bool pad_zero_ok = true;
+            for (int mz = n_valid; mz < nc.rows; ++mz) {
+                const size_t base = size_t(mz) * size_t(tc.d_inner);
+                for (size_t i = 0; i < size_t(tc.d_inner); ++i) {
+                    if (got_gated[base + i] != 0.0f || got_xh[base + i] != 0u) {
+                        pad_zero_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!sg.ok || sg.max_abs > 1e-4f || !std::isfinite(sxh.max_abs) || sxh.rel_err > 1e-3f ||
+                !hd_ok || !pad_zero_ok) {
+                std::printf("FAIL gdn_nax_f32(%s, st=%u): g_abs=%g g_rel=%g xh_rel=%g hd=%d pad0=%d\n",
+                            nc.name, hd_stride, sg.max_abs, sg.rel_err, sxh.rel_err, int(hd_ok), int(pad_zero_ok));
+                ++bad;
+            }
+            ++checks;
+        }
+
+        const auto state_after = d_state.read(state_elems);
+        const auto past_after = d_past.read(past_elems);
+        if (std::memcmp(state_after.data(), tc.state.data(), state_elems * 4ULL) != 0 ||
+            std::memcmp(past_after.data(), tc.past.data(), past_elems * 4ULL) != 0) {
+            std::printf("FAIL gdn_nax_f32(%s): read-only state or past mutated!\n", nc.name);
+            ++bad;
+        }
+    }
+
+    // Fallthrough checks: rows=3 (< 4) and state_bf16=true must NOT dispatch nax_f32.
+    {
+        constexpr int vh = 16, kh = 8;
+        // (a) rows = 3
+        {
+            GdnTestCase tc(vh, kh, 3, rng);
+            const size_t qkv_el = 3ULL * size_t(tc.conv_dim);
+            const size_t ab_el = 3ULL * size_t(vh);
+            const size_t out_el = 3ULL * size_t(tc.d_inner);
+            Buffer d_qg(tc.qkv_gate), d_ba(tc.beta_alpha), d_cw(tc.conv_w), d_past(tc.past);
+            Buffer d_dt(tc.dt), d_a(tc.a_vec), d_state(tc.state), d_onorm(tc.o_norm);
+            Buffer d_raw(qkv_el * 4ULL), d_qkv(qkv_el * 4ULL), d_al(ab_el * 4ULL), d_be(ab_el * 4ULL);
+            Buffer d_gated(out_el * 4ULL), d_xh(out_el * 2ULL), d_hd(size_t(vh) * sizeof(uint32_t));
+            ck(g::memset_async(d_hd.ptr, 0, size_t(vh) * sizeof(uint32_t), s));
+            const uint64_t c0 = md::gdn_a10_nax_f32_dispatch_count_for_test();
+            const bool ok = md::gdn_a10_adjoint_tree16_raw(
+                d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(), d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
+                nullptr, s_dim, vh, kh, 3, tc.eps, s, 1u, false);
+            ck(g::stream_synchronize(s));
+            if (!ok || md::gdn_a10_nax_f32_dispatch_count_for_test() != c0) {
+                std::printf("FAIL gdn_nax_f32 rows=3 fallthrough: ok=%d cnt_delta=%llu\n",
+                            int(ok), (unsigned long long)(md::gdn_a10_nax_f32_dispatch_count_for_test() - c0));
+                ++bad;
+            }
+        }
+        // (b) state_bf16 = true at rows = 8
+        {
+            GdnTestCase tc(vh, kh, 8, rng);
+            std::vector<uint16_t> st_bf16(tc.state.size());
+            for (size_t i = 0; i < tc.state.size(); ++i) {
+                uint32_t u;
+                std::memcpy(&u, &tc.state[i], 4);
+                st_bf16[i] = uint16_t((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+            }
+            const size_t qkv_el = 8ULL * size_t(tc.conv_dim);
+            const size_t ab_el = 8ULL * size_t(vh);
+            const size_t out_el = 8ULL * size_t(tc.d_inner);
+            Buffer d_qg(tc.qkv_gate), d_ba(tc.beta_alpha), d_cw(tc.conv_w), d_past(tc.past);
+            Buffer d_dt(tc.dt), d_a(tc.a_vec), d_onorm(tc.o_norm);
+            Buffer d_st_bf16(st_bf16.size() * sizeof(uint16_t));
+            d_st_bf16.put(st_bf16.data(), st_bf16.size() * sizeof(uint16_t));
+            Buffer d_raw(qkv_el * 4ULL), d_qkv(qkv_el * 4ULL), d_al(ab_el * 4ULL), d_be(ab_el * 4ULL);
+            Buffer d_gated(out_el * 4ULL), d_xh(out_el * 2ULL), d_hd(size_t(vh) * sizeof(uint32_t));
+            ck(g::memset_async(d_hd.ptr, 0, size_t(vh) * sizeof(uint32_t), s));
+            const uint64_t c0 = md::gdn_a10_nax_f32_dispatch_count_for_test();
+            const bool ok = md::gdn_a10_adjoint_tree16_raw(
+                d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                d_dt.as(), d_a.as(), reinterpret_cast<const float*>(d_st_bf16.ptr), d_onorm.as(),
+                d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
+                nullptr, s_dim, vh, kh, 8, tc.eps, s, 1u, /*state_bf16=*/true);
+            ck(g::stream_synchronize(s));
+            if (!ok || md::gdn_a10_nax_f32_dispatch_count_for_test() != c0 ||
+                !check_head_done_zero(d_hd, vh, "nax_bf16_fallthrough")) {
+                std::printf("FAIL gdn_nax_f32 BF16 fallthrough: ok=%d cnt_delta=%llu\n",
+                            int(ok), (unsigned long long)(md::gdn_a10_nax_f32_dispatch_count_for_test() - c0));
+                ++bad;
+            }
+        }
+    }
+
+    // 3x bit-exact Metal ICB Graph capture & replay (tree12 with dynamic tree swap + linear r8)
+    {
+        auto run_nax_icb = [&](const char* tag, int rows, bool use_tree,
+                               const p::PolyTreeSpec16& t0, const p::PolyTreeSpec16& t1, const p::PolyTreeSpec16& t2) {
+            constexpr int vh = 32, kh = 16;
+            GdnTestCase tc(vh, kh, rows, rng);
+            const size_t qkv_el = size_t(rows) * size_t(tc.conv_dim);
+            const size_t ab_el = size_t(rows) * size_t(vh);
+            const size_t out_el = size_t(rows) * size_t(tc.d_inner);
+            Buffer d_qg(tc.qkv_gate), d_ba(tc.beta_alpha), d_cw(tc.conv_w), d_past(tc.past);
+            Buffer d_dt(tc.dt), d_a(tc.a_vec), d_state(tc.state), d_onorm(tc.o_norm);
+            Buffer d_raw(qkv_el * 4ULL), d_qkv(qkv_el * 4ULL), d_al(ab_el * 4ULL), d_be(ab_el * 4ULL);
+            Buffer d_gated(out_el * 4ULL), d_xh(out_el * 2ULL);
+            Buffer d_hd(size_t(vh) * size_t(kPadStride) * sizeof(uint32_t));
+            std::vector<uint32_t> hd_init(size_t(vh) * size_t(kPadStride), kCanary);
+            for (int h = 0; h < vh; ++h) hd_init[size_t(h) * size_t(kPadStride)] = 0u;
+            d_hd.put(hd_init.data(), hd_init.size() * sizeof(uint32_t));
+            Buffer d_tree(sizeof(p::PolyTreeSpec16));
+            const p::PolyTreeSpec16* tree_p = use_tree ? d_tree.as<p::PolyTreeSpec16>() : nullptr;
+            if (use_tree) d_tree.put(&t0, sizeof(p::PolyTreeSpec16));
+
+            auto poison = [&](uint8_t pat) {
+                ck(g::memset_async(d_raw.ptr, pat, qkv_el * 4ULL, s));
+                ck(g::memset_async(d_qkv.ptr, pat, qkv_el * 4ULL, s));
+                ck(g::memset_async(d_al.ptr, pat, ab_el * 4ULL, s));
+                ck(g::memset_async(d_be.ptr, pat, ab_el * 4ULL, s));
+                ck(g::memset_async(d_gated.ptr, pat, out_el * 4ULL, s));
+                ck(g::memset_async(d_xh.ptr, pat, out_el * 2ULL, s));
+            };
+
+            g::Graph gr{};
+            g::GraphExec ex{};
+            ck(g::begin_capture(s));
+            const bool cap_ok = md::gdn_a10_adjoint_tree16_raw(
+                d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(), d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
+                tree_p, s_dim, vh, kh, rows, tc.eps, s, kPadStride, false);
+            ck(g::end_capture(s, &gr));
+            if (!cap_ok) {
+                std::printf("FAIL %s ICB capture returned false\n", tag);
+                ++bad;
+            }
+            ck(g::graph_instantiate(&ex, gr));
+
+            const p::PolyTreeSpec16* reps[3] = {&t0, &t1, &t2};
+            for (int rep = 0; rep < 3; ++rep) {
+                if (use_tree) d_tree.put(reps[rep], sizeof(p::PolyTreeSpec16));
+                poison(0xA5);
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                if (!check_head_done_padded_canary(d_hd, vh, kPadStride, kCanary, tag)) ++bad;
+                const auto gg = d_gated.read<uint32_t>(out_el);
+                const auto gxh = d_xh.read<uint16_t>(out_el);
+
+                poison(0x7F);
+                const bool eok = md::gdn_a10_adjoint_tree16_raw(
+                    d_qg.as(), d_ba.as(), d_cw.as(), d_past.as(), d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                    d_dt.as(), d_a.as(), d_state.as(), d_onorm.as(), d_gated.as(), d_xh.ptr, d_hd.as<uint32_t>(),
+                    tree_p, s_dim, vh, kh, rows, tc.eps, s, kPadStride, false);
+                ck(g::stream_synchronize(s));
+                const auto eg = d_gated.read<uint32_t>(out_el);
+                const auto exh = d_xh.read<uint16_t>(out_el);
+                if (!eok || gg != eg || gxh != exh) {
+                    std::printf("FAIL %s ICB replay rep=%d: diverged from eager\n", tag, rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        };
+        const p::PolyTreeSpec16 t12_a = make_test_tree16({-1, 0, 1, 2, 3, 0, 5, 1, 7, 2, 5, 6});
+        const p::PolyTreeSpec16 t12_b = make_test_tree16({-1, 0, 1, 0, 3, 4, 1, 6, 7, 8, 9, 10});
+        const p::PolyTreeSpec16 t12_c = make_test_tree16({-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        run_nax_icb("icb_nax_tree12", 12, true, t12_a, t12_b, t12_c);
+        run_nax_icb("icb_nax_lin8", 8, false, t12_c, t12_c, t12_c);
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 gdn_a10_nax_f32 parity + non-monotonic tree + BF16/r3 fallthrough + 3x ICB replay "
+                    "(%d checks, max_gated_abs=%.3e max_gated_rel=%.3e max_xh_rel=%.3e)\n",
+                    checks, max_gated_abs, max_gated_rel, max_xh_rel);
+    }
+    return bad;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    bool do_bench_adjoint = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-        if (std::string_view(argv[i]) == "--bench-adjoint") do_bench_adjoint = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -3267,6 +3430,7 @@ int main(int argc, char** argv) {
                 int(p::metal_gdn_a10_pad_head_done_enabled()));
 
     int bad = 0;
+    bad += test_adjoint_nax_f32_policy(is_a10);
     bad += test_policy_and_zero_vram(s, is_a10);
     bad += check_compile_all_pipelines();
 
@@ -3278,7 +3442,12 @@ int main(int argc, char** argv) {
     bad += test_graph_replay(s, rng);
     bad += test_live_ro_seqs_parity_and_graph(s, rng);
     bad += test_tree16_and_pad_head_done_parity(s, rng);
+    p::metal_gdn_a10_nax_f32_set_override(0);
+    p::metal_gdn_a10_fused_set_override(0);
     bad += test_adjoint_tree16_parity(s, rng);
+    p::metal_gdn_a10_fused_set_override(-1);
+    p::metal_gdn_a10_nax_f32_set_override(-1);
+    bad += test_adjoint_nax_f32_parity_and_icb(s, rng, is_a10);
 
     if (is_a10) {
         p::metal_dense_a10_set_override(1);
@@ -3295,13 +3464,6 @@ int main(int argc, char** argv) {
                         md::gdn_a10_scratch_allocated_bytes(), md::dense_a10_scratch_allocated_bytes());
             ++bad;
         }
-    }
-
-    if (do_bench) {
-        run_bench(s, rng);
-    }
-    if (do_bench_adjoint) {
-        run_bench_adjoint(s, rng);
     }
 
     g::metal::set_optimize(false);

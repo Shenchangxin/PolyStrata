@@ -1,9 +1,12 @@
 // metal/src/poly/gdn_a10.cpp - Opt-in Apple10 fused GDN decode + direct FP16 output for dense_a10 B.wo.
 #include "gdn_a10.hpp"
+#include "gdn_a10_fused.hpp"
 #include "dense_a10.hpp"
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_mpp.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "poly_tree.hpp"
 #include "quantized.hpp"
@@ -27,10 +30,12 @@ constexpr const char* kLibNameCommitV2 = "poly_gdn_commit_v2";
 constexpr const char* kLibNameCommitV2Bf16 = "poly_gdn_commit_v2_bf16";
 constexpr const char* kLibNameAdjoint = "poly_gdn_adjoint";
 constexpr const char* kLibNameAdjointBf16 = "poly_gdn_adjoint_bf16";
+constexpr const char* kLibNameNax = "poly_gdn_a10_nax";
 constexpr const char* kLibNameAdjointSeqs = "poly_gdn_adjoint_seqs";
 constexpr const char* kLibNameAdjointSeqsBf16 = "poly_gdn_adjoint_seqs_bf16";
 constexpr const char* kLibNameRoSeqsP8 = "poly_gdn_ro_seqs_p8";
 constexpr const char* kKernelNameRoSeqsP8 = "q4_gdn_state_reg_ro_128_seqs_p8_f4";
+constexpr const char* kKernelNameRoSeqsP8Lazy = "q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy";
 constexpr const char* kLibNameRoSeqsHalf = "poly_gdn_ro_seqs_half";
 constexpr const char* kKernelNameRoSeqsS1 = "q4_gdn_conv_l2_gates_ro_seqs_s1";
 constexpr const char* kKernelNameRoSeqsS3 = "q4_gdn_out_sigmoid_half_s3";
@@ -48,10 +53,14 @@ std::atomic<int> g_override_gdn_a10_seqs{-1};
 std::atomic<int> g_override_gdn_commit_v2{-1};
 std::atomic<int> g_override_gdn_a10_pad_head_done{-1};
 std::atomic<int> g_override_gdn_a10_tree_adjoint{-1};
+std::atomic<int> g_override_gdn_a10_nax_f32{-1};
+std::atomic<bool> g_nax_f32_ready_probed{false};
 std::atomic<int> g_override_gdn_a10_seqs_adjoint{-1};
 std::atomic<int> g_override_gdn_state_bf16{-1};
 std::atomic<int> g_override_gdn_ro_seqs_p8{-1};
+std::atomic<int> g_override_gdn_lazy_commit{-1};
 std::atomic<uint64_t> g_adjoint_dispatch_count{0};
+std::atomic<uint64_t> g_nax_f32_dispatch_count{0};
 std::atomic<uint64_t> g_adjoint_seqs_dispatch_count{0};
 std::atomic<uint64_t> g_ro_seqs_p8_dispatch_count{0};
 std::atomic<uint64_t> g_ro_seqs_to_half_dispatch_count{0};
@@ -206,6 +215,39 @@ static_assert(offsetof(GdnRoSeqsP8Args, first) == 544);
 static_assert(offsetof(GdnRoSeqsP8Args, rows) == 800);
 static_assert(offsetof(GdnRoSeqsP8Args, v_heads) == 1056);
 
+struct GdnRoSeqsP8LazyArgs {
+    const float* ro_qkv = nullptr;
+    const float* ro_alpha = nullptr;
+    const float* ro_beta = nullptr;
+    float* out = nullptr;
+    const float* prev_qkv = nullptr;
+    const float* prev_alpha = nullptr;
+    const float* prev_beta = nullptr;
+    void* state[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t rows[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t prev_first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t prev_keep[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t v_heads = 0;
+    int32_t k_heads = 0;
+    int32_t n_seqs = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(GdnRoSeqsP8LazyArgs) == 1608);
+static_assert(sizeof(GdnRoSeqsP8LazyArgs) < 4096);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, state) == 56);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, first) == 568);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, rows) == 824);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, prev_first) == 1080);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, prev_keep) == 1336);
+static_assert(offsetof(GdnRoSeqsP8LazyArgs, v_heads) == 1592);
+
+inline void* map_metal_dev_ptr_or_self(const void* ptr) noexcept {
+    if (!ptr) return nullptr;
+    if (void* mp = gpu::metal_host_ptr(const_cast<void*>(ptr), 1)) return mp;
+    return const_cast<void*>(ptr);
+}
+
 struct GdnRoSeqsS1Args {
     const float* qkv_gate = nullptr;
     const float* beta_alpha = nullptr;
@@ -247,8 +289,9 @@ struct GdnRoSeqsS3Args {
 };
 static_assert(sizeof(GdnRoSeqsS3Args) == 48);
 
-// Lazy process-lifetime 2.0 MiB FP16 scratch shared by Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096).
-// Strictly 0 bytes allocated when STRATA_METAL_A10_SERIAL_FUSE is OFF or on non-Apple10; never allocates inside capture.
+// Lazy process-lifetime 2.0 MiB FP16 scratch shared by Apple10 serial B.wo fusions (QSA & GDN, up to 256 x 4096)
+// and multi-sequence RO adjoint GDN decode at total_rows in 33..64. Strictly 0 bytes allocated when both
+// STRATA_METAL_A10_SERIAL_FUSE and R=33..64 adjoint paths are unused or on non-Apple10; never allocates inside capture.
 struct GdnSerialXhScratch {
     static constexpr uint64_t kMaxElems = 1048576ULL;
     static constexpr size_t kBytes = 2097152ULL;
@@ -472,15 +515,19 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
             const char* lib = bf16 ? kLibNameAdjointSeqsBf16 : kLibNameAdjointSeqs;
             const auto& src = bf16 ? metal_detail::gdn_a10_adjoint_seqs_bf16_source()
                                    : metal_detail::gdn_a10_adjoint_seqs_source();
+            const char* k1 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p1_bf16"
+                                  : "poly_a10_gdn_adjoint_seqs_s2_p1";
             const char* k16 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p16_bf16"
                                    : "poly_a10_gdn_adjoint_seqs_s2_p16";
             const char* k8 = bf16 ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
                                   : "poly_a10_gdn_adjoint_seqs_s2_p8";
-            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
+            auto* ps1 = strata::poly::metal_detail::pipeline(lib, src.c_str(),
                                             "poly_a10_gdn_conv_l2_gates_ro_seqs_tree_tgsm", err, /*fast_math=*/true);
+            auto* p1 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k1, err, /*fast_math=*/true);
             auto* p16 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k16, err, /*fast_math=*/true);
             auto* p8 = strata::poly::metal_detail::pipeline(lib, src.c_str(), k8, err, /*fast_math=*/true);
-            return p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
+            return ps1 != nullptr && gpu::metal::max_threads(ps1) >= 128u &&
+                   p1 != nullptr && gpu::metal::max_threads(p1) >= 128u &&
                    p16 != nullptr && gpu::metal::max_threads(p16) >= 128u &&
                    p8 != nullptr && gpu::metal::max_threads(p8) >= 128u;
         } catch (...) {
@@ -492,6 +539,22 @@ bool gdn_a10_adjoint_seqs_ready(bool state_bf16 = false) noexcept {
         return ok_bf16;
     }
     static const bool ok = compile(false);
+    return ok;
+}
+
+bool gdn_a10_nax_f32_ready() noexcept {
+    static const bool ok = [] {
+        g_nax_f32_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& src = metal_detail::gdn_a10_nax_source();
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibNameNax, src.c_str(), "poly_a10_gdn_adjoint_s2_nax_p4", err, /*fast_math=*/true);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
     return ok;
 }
 
@@ -663,6 +726,11 @@ const std::string& gdn_a10_adjoint_source() {
     return src;
 }
 
+const std::string& gdn_a10_nax_source() {
+    static const std::string src = read_source(STRATA_POLY_GDN_A10_NAX_SOURCE);
+    return src;
+}
+
 const std::string& gdn_a10_bf16_source() {
     static const std::string src = std::string("#define STRATA_GDN_BF16 1\n") + gdn_a10_source();
     return src;
@@ -728,6 +796,19 @@ bool gdn_a10_tree_adjoint_flag_on() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_TREE_ADJOINT");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gdn_a10_tree_adjoint;
+}
+
+bool gdn_a10_nax_f32_flag_on() noexcept {
+    const int ov = g_override_gdn_a10_nax_f32.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_NAX_F32");
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::metal_tier_defaults_now().gdn_a10_nax_f32;
+}
+
+bool gdn_a10_nax_f32_ready_probed() noexcept {
+    return g_nax_f32_ready_probed.load(std::memory_order_acquire);
 }
 
 bool gdn_a10_seqs_adjoint_flag_on() noexcept {
@@ -810,6 +891,129 @@ kernel void q4_gdn_state_reg_ro_128_seqs_p8_f4(
     const ulong k_off = keys + ulong(hk) * 128ul + ulong(lane) * 4ul;
     const ulong v_off = 2ul * keys + ulong(h) * 128ul + ulong(j0);
     const ulong out_h_j0 = ulong(h) * 128ul + ulong(j0);
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        device const float* x = qkv + ulong(row) * row_n;
+        const float4 q4 = *reinterpret_cast<device const float4*>(x + q_off);
+        const float4 k4 = *reinterpret_cast<device const float4*>(x + k_off);
+        const float4 v4 = *reinterpret_cast<device const float4*>(x + v_off);
+        const float dc = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sh = share[ulong(row) * ulong(n_head) + ulong(h)];
+
+        float out_r[4];
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const float sk = simd_sum(dot(c[r], k4)) * dc;
+            const float dl = (v4[r] - sk) * sh;
+            c[r] = fma(float4(dc), c[r], k4 * dl);
+            out_r[r] = simd_sum(dot(c[r], q4));
+        }
+        if (lane == 0u) {
+            *reinterpret_cast<device float4*>(out + ulong(row) * d_inner + out_h_j0) =
+                float4(out_r[0], out_r[1], out_r[2], out_r[3]);
+        }
+    }
+}
+
+struct GdnRoSeqsP8LazyArgs {
+    device const float* ro_qkv;
+    device const float* ro_alpha;
+    device const float* ro_beta;
+    device float* out;
+    device const float* prev_qkv;
+    device const float* prev_alpha;
+    device const float* prev_beta;
+    device float* state[64];
+    int first[64];
+    int rows[64];
+    int prev_first[64];
+    int prev_keep[64];
+    int v_heads;
+    int k_heads;
+    int n_seqs;
+    int pad;
+};
+static_assert(sizeof(GdnRoSeqsP8LazyArgs) == 1608, "GdnRoSeqsP8LazyArgs size mismatch");
+static_assert(sizeof(GdnRoSeqsP8LazyArgs) < 4096, "GdnRoSeqsP8LazyArgs exceeds Metal setBytes limit");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, state) == 56, "state offset mismatch");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, first) == 568, "first offset mismatch");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, rows) == 824, "rows offset mismatch");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, prev_first) == 1080, "prev_first offset mismatch");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, prev_keep) == 1336, "prev_keep offset mismatch");
+static_assert(__builtin_offsetof(GdnRoSeqsP8LazyArgs, v_heads) == 1592, "v_heads offset mismatch");
+
+// Apple10 vectorized P=8 (RPSG=4) float4 multi-sequence RO GDN kernel with fused lossless FP32 lazy commit.
+// Compiled strictly with fast_math=false (MTL::MathModeSafe); stores committed S once before running RO scan.
+kernel void q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy(
+    constant GdnRoSeqsP8LazyArgs& a [[buffer(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int si = int(group.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    if (m <= 0) return;
+
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int tg = int(group.x);
+    const int h = tg >> 3;
+    if (h >= n_head) return;
+    const int p = tg & 7;
+    const int hk = h % k_heads;
+    const int j0 = p * 16 + int(sg) * 4;
+
+    device const float* qkv = a.ro_qkv;
+    device const float* decay = a.ro_alpha;
+    device const float* share = a.ro_beta;
+    device float* s = a.state[si];
+    device float* out = a.out;
+
+    const ulong keys = 128ul * ulong(k_heads);
+    const ulong d_inner = 128ul * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+
+    float4 c[4];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+        const ulong mine = (ulong(h) * 128ul + ulong(j0 + r)) * 128ul;
+        c[r] = reinterpret_cast<device const float4*>(s + mine)[lane];
+    }
+
+    const ulong q_off = ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong k_off = keys + ulong(hk) * 128ul + ulong(lane) * 4ul;
+    const ulong v_off = 2ul * keys + ulong(h) * 128ul + ulong(j0);
+    const ulong out_h_j0 = ulong(h) * 128ul + ulong(j0);
+
+    const int n_keep = a.prev_keep[si];
+    if (n_keep > 0) {
+        const int pfirst = a.prev_first[si];
+        device const float* pqkv = a.prev_qkv;
+        device const float* pdecay = a.prev_alpha;
+        device const float* pshare = a.prev_beta;
+        for (int step = 0; step < n_keep; ++step) {
+            const int prow = pfirst + step;
+            device const float* px = pqkv + ulong(prow) * row_n;
+            const float4 pk4 = *reinterpret_cast<device const float4*>(px + k_off);
+            const float4 pv4 = *reinterpret_cast<device const float4*>(px + v_off);
+            const float pdc = pdecay[ulong(prow) * ulong(n_head) + ulong(h)];
+            const float psh = pshare[ulong(prow) * ulong(n_head) + ulong(h)];
+
+#pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+                const float sk = simd_sum(dot(c[r], pk4)) * pdc;
+                const float dl = (pv4[r] - sk) * psh;
+                c[r] = fma(float4(pdc), c[r], pk4 * dl);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+            const ulong mine = (ulong(h) * 128ul + ulong(j0 + r)) * 128ul;
+            reinterpret_cast<device float4*>(s + mine)[lane] = c[r];
+        }
+    }
 
     for (int t = 0; t < m; ++t) {
         const int row = first + t;
@@ -1454,6 +1658,16 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
         !is_aligned16(o_norm) || !is_aligned16(gated_io) || !is_aligned16(out_xh)) {
         return false;
     }
+    const bool use_nax_f32 =
+        !state_bf16 && rows >= 4 && rows <= 16 && metal_gdn_a10_nax_f32_enabled();
+    if (!use_nax_f32 && rows <= 8 &&
+        gdn_a10_fused_solo_try(qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv,
+                               ro_alpha, ro_beta, dt, a_vec, state, o_norm, gated_io,
+                               out_xh, head_done, d_tree, s_dim, v_heads, k_heads,
+                               rows, eps, stream, head_done_stride, state_bf16)) {
+        g_adjoint_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
     if (!gdn_a10_adjoint_ready(state_bf16)) return false;
     g_adjoint_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
 
@@ -1523,8 +1737,13 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
              {uint32_t(conv_heads), 1u, 1u}, 128u,
              {s1_ptrs, d_tree ? 11u : 10u, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
-    // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue (P=16, MAX_M=16).
-    constexpr int kP = 16;
+    // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
+    // FP32 NAX matmul2d<16,16,32> P=4 path (STRATA_METAL_GDN_A10_NAX_F32; default ON on Apple10 Pro 64G+
+    // non-Muse, opt-in elsewhere; takes precedence over fused solo for FP32 rows in [4, 8], rows in [4, 16] total).
+    const int kP = use_nax_f32 ? 4 : 16;
+    if (use_nax_f32) {
+        g_nax_f32_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    }
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = st_b + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b + xh_b +
                                (d_tree ? tree_b : 0ULL);
@@ -1539,7 +1758,10 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
         gpu::metal::Access::RW, gpu::metal::Access::R,
     };
     const size_t s2_sizes[10] = {qg_b, qkv_b, ab_b, ab_b, st_b, on_b, gated_b, xh_b, hd_b, tree_b};
-    dispatch(lib, src, s2_name, a, stream,
+    const char* s2_lib = use_nax_f32 ? kLibNameNax : lib;
+    const auto& s2_src = use_nax_f32 ? gdn_a10_nax_source() : src;
+    const char* s2_kname = use_nax_f32 ? "poly_a10_gdn_adjoint_s2_nax_p4" : s2_name;
+    dispatch(s2_lib, s2_src, s2_kname, a, stream,
              {uint32_t(v_heads * kP), 1u, 1u}, 128u,
              {s2_ptrs, d_tree ? 10u : 9u, true, nullptr, s2_modes, s2_sizes}, 0u, /*fast_math=*/true);
     return true;
@@ -1553,18 +1775,19 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
                               void* out_xh, uint32_t* head_done,
                               const PolyTreeSpec* d_trees, const int* seq_ids,
                               int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream) {
-    if (p_tiles != 8 && p_tiles != 16) return false;
+    if (p_tiles != 1 && p_tiles != 8 && p_tiles != 16) return false;
     if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows)) return false;
     if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return false;
-    if (size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return false;
+    if (p_tiles != 1 && size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return false;
     if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
-        !dt || !a_vec || !o_norm || !gated_io || !out_xh || !head_done) {
+        !dt || !a_vec || !o_norm || !out_xh) {
         return false;
     }
-    if (!is_aligned16(qkv_gate) || !is_aligned16(ro_qkv) || !is_aligned16(o_norm) ||
-        !is_aligned16(gated_io) || !is_aligned16(out_xh)) {
+    if (p_tiles != 1 && (!gated_io || !head_done)) return false;
+    if (!is_aligned16(qkv_gate) || !is_aligned16(ro_qkv) || !is_aligned16(o_norm) || !is_aligned16(out_xh)) {
         return false;
     }
+    if (p_tiles != 1 && !is_aligned16(gated_io)) return false;
 
     void* dp_trees = nullptr;
     if (d_trees != nullptr) {
@@ -1636,6 +1859,7 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
     if (!gdn_a10_adjoint_seqs_ready(state_bf16)) return false;
     g_adjoint_seqs_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+    dense_i8_clear_prequant_for_x(out_xh);
 
     const size_t qg_b = 4ULL * size_t(total_rows) * size_t(conv_dim + d_inner);
     const size_t ba_b = 4ULL * size_t(total_rows) * size_t(2 * v_heads);
@@ -1654,10 +1878,12 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
     const char* lib = state_bf16 ? kLibNameAdjointSeqsBf16 : kLibNameAdjointSeqs;
     const auto& src = state_bf16 ? gdn_a10_adjoint_seqs_bf16_source() : gdn_a10_adjoint_seqs_source();
     const char* s2_name = state_bf16
-                              ? ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
-                                                : "poly_a10_gdn_adjoint_seqs_s2_p16_bf16")
-                              : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8"
-                                                : "poly_a10_gdn_adjoint_seqs_s2_p16");
+                              ? ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_s2_p1_bf16"
+                                                : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8_bf16"
+                                                                  : "poly_a10_gdn_adjoint_seqs_s2_p16_bf16"))
+                              : ((p_tiles == 1) ? "poly_a10_gdn_adjoint_seqs_s2_p1"
+                                                : ((p_tiles == 8) ? "poly_a10_gdn_adjoint_seqs_s2_p8"
+                                                                  : "poly_a10_gdn_adjoint_seqs_s2_p16"));
 
     // Dispatch 1: Stage-1 TGSM conv4 + SiLU + L2 + gates across all sequences.
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -1690,10 +1916,10 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
              {uint32_t(conv_heads), uint32_t(segs.n), 1u}, 128u,
              {s1_ptrs, s1_nr, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
-    // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
+    // Dispatch 2: Stage-2 multi-sequence adjoint query back-propagation + register (P=1) or vec4 (P=8/16) epilogue.
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b + 2ULL * gated_b +
-                               xh_b + (d_trees ? trees_b : 0ULL);
+        const uint64_t bytes = st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + qg_b + on_b +
+                               (p_tiles == 1 ? 0ULL : 2ULL * gated_b) + xh_b + (d_trees ? trees_b : 0ULL);
         const uint64_t flops = 4ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim) +
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
@@ -1708,9 +1934,11 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
     s2_ptrs[s2_nr] = ro_alpha;  s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
     s2_ptrs[s2_nr] = ro_beta;   s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = ab_b;
     s2_ptrs[s2_nr] = o_norm;    s2_modes[s2_nr] = gpu::metal::Access::R;  s2_sizes[s2_nr++] = on_b;
-    s2_ptrs[s2_nr] = gated_io;  s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = gated_b;
     s2_ptrs[s2_nr] = out_xh;    s2_modes[s2_nr] = gpu::metal::Access::W;  s2_sizes[s2_nr++] = xh_b;
-    s2_ptrs[s2_nr] = head_done; s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = hd_b;
+    if (p_tiles != 1) {
+        s2_ptrs[s2_nr] = gated_io;  s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = gated_b;
+        s2_ptrs[s2_nr] = head_done; s2_modes[s2_nr] = gpu::metal::Access::RW; s2_sizes[s2_nr++] = hd_b;
+    }
     if (d_trees) {
         s2_ptrs[s2_nr] = d_trees; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = trees_b;
     }
@@ -1725,6 +1953,10 @@ bool gdn_a10_adjoint_seqs_raw(int p_tiles, bool state_bf16,
 
 uint64_t gdn_a10_adjoint_dispatch_count_for_test() noexcept {
     return g_adjoint_dispatch_count.load(std::memory_order_relaxed);
+}
+
+uint64_t gdn_a10_nax_f32_dispatch_count_for_test() noexcept {
+    return g_nax_f32_dispatch_count.load(std::memory_order_relaxed);
 }
 
 uint64_t gdn_a10_adjoint_seqs_dispatch_count_for_test() noexcept {
@@ -1766,6 +1998,133 @@ bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const f
     return true;
 }
 
+bool gdn_ro_seqs_p8_lazy_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = gdn_ro_seqs_p8_source();
+            // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory for IEEE-safe FP32 state writes
+            // and Apple10 throughput.
+            auto* p = strata::poly::metal_detail::pipeline(
+                kLibNameRoSeqsP8, src.c_str(), kKernelNameRoSeqsP8Lazy, err, /*fast_math=*/false);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool gdn_ro_seqs_p8_lazy_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                                  const Q4GdnLazyPrev& prev,
+                                  float* const* states, const int* first, const int* rows,
+                                  float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                                  int total_rows, void* stream) {
+    if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 ||
+        n_seqs < 1 || n_seqs > Q4GdnRoSeqs::kMaxSeqs || total_rows < 1 || total_rows > 512) {
+        return false;
+    }
+    if (!ro_qkv || !ro_alpha || !ro_beta || !states || !first || !rows || !out) return false;
+    if (!is_aligned16(ro_qkv) || !is_aligned16(out)) return false;
+
+    GdnRoSeqsP8LazyArgs a{};
+    a.ro_qkv = static_cast<const float*>(map_metal_dev_ptr_or_self(ro_qkv));
+    a.ro_alpha = static_cast<const float*>(map_metal_dev_ptr_or_self(ro_alpha));
+    a.ro_beta = static_cast<const float*>(map_metal_dev_ptr_or_self(ro_beta));
+    a.out = static_cast<float*>(map_metal_dev_ptr_or_self(out));
+    a.v_heads = v_heads;
+    a.k_heads = k_heads;
+    a.n_seqs = n_seqs;
+    if (!is_aligned16(a.ro_qkv) || !is_aligned16(a.out)) return false;
+
+    int max_prev_row = 0;
+    bool any_keep = false;
+    for (int si = 0; si < n_seqs; ++si) {
+        if (!states[si] || first[si] < 0 || rows[si] < 1 ||
+            int64_t(first[si]) + int64_t(rows[si]) > int64_t(total_rows)) {
+            return false;
+        }
+        const int pfirst = prev.first[si];
+        const int pkeep = prev.keep[si];
+        if (pfirst < 0 || pkeep < 0) return false;
+        if (pkeep > 0) {
+            any_keep = true;
+            const int64_t pend = int64_t(pfirst) + int64_t(pkeep);
+            if (pend > int64_t(INT32_MAX)) return false;
+            if (int(pend) > max_prev_row) max_prev_row = int(pend);
+        }
+        void* ds = nullptr;
+        if (gpu::host_device_pointer_raw(&ds, const_cast<float*>(states[si])) != gpu::kSuccess || !ds) {
+            return false;
+        }
+        if (!is_aligned16(states[si]) || !is_aligned16(ds)) return false;
+        for (int sj = 0; sj < si; ++sj) {
+            const int end_i = first[si] + rows[si];
+            const int end_j = first[sj] + rows[sj];
+            if (!(end_i <= first[sj] || end_j <= first[si])) return false;
+            if ((pkeep > 0 || prev.keep[sj] > 0) &&
+                (states[si] == states[sj] || ds == a.state[sj])) {
+                return false;
+            }
+        }
+        a.state[si] = ds;
+        a.first[si] = first[si];
+        a.rows[si] = rows[si];
+        a.prev_first[si] = pfirst;
+        a.prev_keep[si] = pkeep;
+    }
+
+    if (any_keep) {
+        if (!prev.qkv || !prev.alpha || !prev.beta) return false;
+        if (prev.qkv == ro_qkv || prev.alpha == ro_alpha || prev.beta == ro_beta) return false;
+        if (!is_aligned16(prev.qkv)) return false;
+        a.prev_qkv = static_cast<const float*>(map_metal_dev_ptr_or_self(prev.qkv));
+        a.prev_alpha = static_cast<const float*>(map_metal_dev_ptr_or_self(prev.alpha));
+        a.prev_beta = static_cast<const float*>(map_metal_dev_ptr_or_self(prev.beta));
+        if (!a.prev_qkv || !a.prev_alpha || !a.prev_beta || !is_aligned16(a.prev_qkv)) return false;
+        if (a.prev_qkv == a.ro_qkv || a.prev_alpha == a.ro_alpha || a.prev_beta == a.ro_beta) return false;
+    }
+
+    if (!gdn_ro_seqs_p8_lazy_ready()) return false;
+    g_ro_seqs_p8_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+
+    const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const size_t qkv_b = 4ULL * size_t(total_rows) * size_t(conv_dim);
+    const size_t ab_b = 4ULL * size_t(total_rows) * size_t(v_heads);
+    const size_t out_b = 4ULL * size_t(total_rows) * size_t(d_inner);
+    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t prev_qkv_b = 4ULL * size_t(max_prev_row) * size_t(conv_dim);
+    const size_t prev_ab_b = 4ULL * size_t(max_prev_row) * size_t(v_heads);
+
+    constexpr size_t kMaxRes = 7 + Q4GdnRoSeqs::kMaxSeqs;
+    const void* r2[kMaxRes]{};
+    gpu::metal::Access m2[kMaxRes]{};
+    size_t s2[kMaxRes]{};
+    size_t nr = 0;
+    r2[nr] = ro_qkv;   m2[nr] = gpu::metal::Access::R; s2[nr++] = qkv_b;
+    r2[nr] = ro_alpha; m2[nr] = gpu::metal::Access::R; s2[nr++] = ab_b;
+    r2[nr] = ro_beta;  m2[nr] = gpu::metal::Access::R; s2[nr++] = ab_b;
+    r2[nr] = out;      m2[nr] = gpu::metal::Access::W; s2[nr++] = out_b;
+    if (any_keep) {
+        r2[nr] = prev.qkv;   m2[nr] = gpu::metal::Access::R; s2[nr++] = prev_qkv_b;
+        r2[nr] = prev.alpha; m2[nr] = gpu::metal::Access::R; s2[nr++] = prev_ab_b;
+        r2[nr] = prev.beta;  m2[nr] = gpu::metal::Access::R; s2[nr++] = prev_ab_b;
+    }
+    for (int si = 0; si < n_seqs; ++si) {
+        r2[nr] = states[si];
+        m2[nr] = (prev.keep[si] > 0) ? gpu::metal::Access::RW : gpu::metal::Access::R;
+        s2[nr++] = st_b;
+    }
+
+    // CRITICAL: fast_math=false (MTL::MathModeSafe) is mandatory for IEEE-safe FP32 state writes.
+    dispatch(kLibNameRoSeqsP8, gdn_ro_seqs_p8_source(), kKernelNameRoSeqsP8Lazy, a, stream,
+             {uint32_t(v_heads * 8), uint32_t(n_seqs), 1u}, 128u,
+             {r2, nr, true, nullptr, m2, s2},
+             /*threadgroup_bytes=*/0u, /*fast_math=*/false);
+    return true;
+}
+
 uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept {
     return g_ro_seqs_p8_dispatch_count.load(std::memory_order_relaxed);
 }
@@ -1775,7 +2134,7 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
                              float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                              const float* o_norm, float* gated_scratch, void* out_xh,
                              int s_dim, int v_heads, int k_heads, int total_rows,
-                             float eps, void* stream) {
+                             float eps, void* stream, const Q4GdnLazyPrev* lazy_prev) {
     if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 ||
         total_rows < 1 || total_rows > 512) {
         return false;
@@ -1836,7 +2195,46 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
         dev_states[si] = ds;
     }
 
-    if (!gdn_ro_seqs_half_ready(stream) || !gdn_ro_seqs_p8_ready()) return false;
+    const bool use_lazy = (lazy_prev != nullptr && lazy_prev->any_prev);
+    int lazy_seqs = 0;
+    int total_prev_keep = 0;
+    if (use_lazy) {
+        for (int si = 0; si < segs.n; ++si) {
+            if (lazy_prev->first[si] < 0 || lazy_prev->keep[si] < 0) return false;
+            if (lazy_prev->keep[si] > 0) {
+                ++lazy_seqs;
+                total_prev_keep += lazy_prev->keep[si];
+                if (int64_t(lazy_prev->first[si]) + int64_t(lazy_prev->keep[si]) > int64_t(INT32_MAX)) return false;
+            }
+            for (int sj = 0; sj < si; ++sj) {
+                if ((lazy_prev->keep[si] > 0 || lazy_prev->keep[sj] > 0) &&
+                    (segs.state[si] == segs.state[sj] || dev_states[si] == dev_states[sj])) {
+                    return false;
+                }
+            }
+        }
+        if (lazy_seqs > 0) {
+            if (!lazy_prev->qkv || !lazy_prev->alpha || !lazy_prev->beta) return false;
+            if (lazy_prev->qkv == ro_qkv || lazy_prev->qkv == ro_raw_qkv ||
+                lazy_prev->alpha == ro_alpha || lazy_prev->beta == ro_beta) {
+                return false;
+            }
+            if (!is_aligned16(lazy_prev->qkv)) return false;
+            const void* pq = map_metal_dev_ptr_or_self(lazy_prev->qkv);
+            const void* pa = map_metal_dev_ptr_or_self(lazy_prev->alpha);
+            const void* pb = map_metal_dev_ptr_or_self(lazy_prev->beta);
+            const void* rq = map_metal_dev_ptr_or_self(ro_qkv);
+            const void* rraw = map_metal_dev_ptr_or_self(ro_raw_qkv);
+            const void* ra = map_metal_dev_ptr_or_self(ro_alpha);
+            const void* rb = map_metal_dev_ptr_or_self(ro_beta);
+            if (!pq || !pa || !pb || !is_aligned16(pq)) return false;
+            if (pq == rq || pq == rraw || pa == ra || pb == rb) return false;
+        }
+    }
+
+    if (!gdn_ro_seqs_half_ready(stream) || (use_lazy ? !gdn_ro_seqs_p8_lazy_ready() : !gdn_ro_seqs_p8_ready())) {
+        return false;
+    }
 
     const size_t qg_b = 4ULL * size_t(total_rows) * size_t(conv_dim + d_inner);
     const size_t ba_b = 4ULL * size_t(total_rows) * size_t(2 * v_heads);
@@ -1880,13 +2278,22 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
                  {r1, nr, true, nullptr, m1, s1}, 0u, /*fast_math=*/false);
     }
 
-    // Stage 2: P=8 float4 strict RO state scan (reuses gdn_ro_seqs_p8_dispatch).
+    // Stage 2: P=8 float4 strict RO state scan (or fused lazy commit + RO scan).
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan,
-                                      st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + out_b,
-                                      6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+        strata::poly::metal_prof_hint(
+            gpu::metal::ProfCat::GdnScan,
+            st_b * (uint64_t(segs.n) + uint64_t(lazy_seqs)) + qkv_b + 2ULL * ab_b + out_b,
+            (6ULL * uint64_t(total_rows) + 4ULL * uint64_t(total_prev_keep)) *
+                uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
     }
-    {
+    if (use_lazy) {
+        if (!gdn_ro_seqs_p8_lazy_dispatch(ro_qkv, ro_alpha, ro_beta, *lazy_prev,
+                                          segs.state, a1.first, a1.rows,
+                                          gated_scratch, s_dim, v_heads, k_heads, segs.n,
+                                          total_rows, stream)) {
+            return false;
+        }
+    } else {
         const void* r2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         gpu::metal::Access m2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         size_t s2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
@@ -1952,8 +2359,8 @@ int metal_gdn_a10_mode() noexcept {
         return 0;
     }
     static const int env_mode = [] {
-        const char* raw = std::getenv("STRATA_METAL_GDN_A10");
-        if (!raw || !*raw) return -1;
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_GDN_A10");
+        if (!raw) return -1;
         return metal_detail::parse_gdn_a10_mode_str(raw);
     }();
     if (env_mode >= 0) return env_mode;
@@ -2004,6 +2411,22 @@ bool metal_gdn_a10_tree_adjoint_enabled() noexcept {
 
 void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept {
     g_override_gdn_a10_tree_adjoint.store(v, std::memory_order_relaxed);
+}
+
+bool metal_gdn_a10_nax_f32_enabled() noexcept {
+    if (!metal_detail::gdn_a10_nax_f32_flag_on()) return false;
+    if (!metal_gdn_a10_enabled()) return false;
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::metal_force_m3_enabled() ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        !metal_detail::coop_k4()) {
+        return false;
+    }
+    return gdn_a10_nax_f32_ready();
+}
+
+void metal_gdn_a10_nax_f32_set_override(int v) noexcept {
+    g_override_gdn_a10_nax_f32.store(v, std::memory_order_relaxed);
 }
 
 bool metal_gdn_state_bf16_hw_supported(const metal_detail::MetalHwTopo& topo) noexcept {
@@ -2060,6 +2483,20 @@ void metal_gdn_ro_seqs_p8_set_override(int v) noexcept {
     g_override_gdn_ro_seqs_p8.store(v, std::memory_order_relaxed);
 }
 
+bool metal_gdn_lazy_commit_enabled() noexcept {
+    const int ov = g_override_gdn_lazy_commit.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::metal_autotune_enabled()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (ov < 0 && !metal_detail::metal_tier_defaults_now().gdn_lazy_commit) return false;
+    return metal_gdn_ro_seqs_p8_enabled();
+}
+
+void metal_gdn_lazy_commit_set_override(int v) noexcept {
+    g_override_gdn_lazy_commit.store(v, std::memory_order_relaxed);
+}
+
 void warm_gdn_a10_pipelines() {
     const bool warm_bf16 = metal_gdn_state_bf16_enabled();
     if (metal_gdn_a10_enabled()) {
@@ -2104,10 +2541,17 @@ void warm_gdn_a10_pipelines() {
         if (metal_gdn_a10_tree_adjoint_enabled()) {
             (void) gdn_a10_adjoint_ready(false);
             if (warm_bf16) (void) gdn_a10_adjoint_ready(true);
+            if (metal_gdn_a10_nax_f32_enabled()) {
+                (void) gdn_a10_nax_f32_ready();
+            }
+            warm_gdn_a10_fused_pipelines(false);
+            if (warm_bf16) warm_gdn_a10_fused_pipelines(true);
         }
         if (metal_gdn_a10_seqs_adjoint_enabled(false)) {
             (void) sc.ensure(nullptr);
             if (warm_bf16) (void) gdn_a10_adjoint_seqs_ready(true);
+            warm_gdn_a10_fused_pipelines(false);
+            if (warm_bf16) warm_gdn_a10_fused_pipelines(true);
         }
         if (metal_gdn_a10_seqs_enabled()) {
             (void) sc.ensure(nullptr);
@@ -2161,6 +2605,9 @@ void warm_gdn_a10_pipelines() {
     if (metal_a10_serial_fuse_gdn_enabled()) {
         (void) gdn_ro_seqs_half_ready(nullptr);
     }
+    if (metal_gdn_lazy_commit_enabled()) {
+        (void) metal_detail::gdn_ro_seqs_p8_lazy_ready();
+    }
 }
 
 void warm_gdn_a10_seqs_tree_pipelines(bool state_bf16) {
@@ -2169,6 +2616,8 @@ void warm_gdn_a10_seqs_tree_pipelines(bool state_bf16) {
     (void) gdn_a10_seqs_tree_ready(state_bf16);
     if (metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) {
         (void) gdn_a10_adjoint_seqs_ready(state_bf16);
+        (void) gdn_serial_xh_scratch().ensure(nullptr);
+        warm_gdn_a10_fused_pipelines(state_bf16);
     }
 }
 
@@ -2319,24 +2768,56 @@ void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* b
                                            int s_dim, int v_heads, int k_heads, int total_rows, float eps,
                                            void* stream, bool state_bf16) {
     if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return nullptr;
-    if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows)) return nullptr;
+    if (!gdn_a10_seqs_shape_fits(s_dim, v_heads, k_heads, total_rows) || total_rows > 64) return nullptr;
     if (segs.n < 1 || segs.n > Q4GdnRoSeqs::kMaxSeqs) return nullptr;
     if (size_t(segs.n) * size_t(v_heads) > kHeadDoneWideCount) return nullptr;
     for (int si = 0; si < segs.n; ++si) {
         if (segs.rows[si] < 1 || segs.rows[si] > 8) return nullptr;
     }
+    const bool use_p1 = (segs.n * v_heads >= 256) &&
+                        metal_detail::metal_autotune_enabled() &&
+                        metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
+    const int p_tiles = use_p1 ? 1 : ((metal_gdn_a10_mode() == 1) ? 8 : 16);
+    const bool fused_wants_p1 = metal_detail::gdn_a10_fused_policy_enabled() &&
+                                (metal_detail::gdn_a10_fused_seqs_select_p(segs.n, metal_detail::hw_topo()) == 1);
     if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
-        !dt || !a_vec || !o_norm || !gated_io) {
+        !dt || !a_vec || !o_norm || (!fused_wants_p1 && p_tiles != 1 && !gated_io)) {
         return nullptr;
     }
 
     const int d_inner = v_heads * s_dim;
-    void* out_xh = metal_dense_a10_xh_buf(d_inner, total_rows, /*use_sh_slot=*/false, stream);
+    void* out_xh = nullptr;
+    if (total_rows <= 32) {
+        out_xh = metal_dense_a10_xh_buf(d_inner, total_rows, /*use_sh_slot=*/false, stream);
+    } else {
+        if (uint64_t(total_rows) * uint64_t(d_inner) > GdnSerialXhScratch::kMaxElems) return nullptr;
+        out_xh = gdn_serial_xh_scratch().ensure(stream);
+        if (out_xh && (reinterpret_cast<uintptr_t>(out_xh) & 15ULL) != 0ULL) return nullptr;
+    }
     if (!out_xh) return nullptr;
-    uint32_t* head_done = gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
-    if (!head_done) return nullptr;
+    metal_detail::dense_i8_clear_prequant_for_x(out_xh);
 
-    const int p_tiles = (metal_gdn_a10_mode() == 1) ? 8 : 16;
+    if (metal_detail::gdn_a10_fused_policy_enabled()) {
+        const int fused_p = metal_detail::gdn_a10_fused_seqs_select_p(segs.n, metal_detail::hw_topo());
+        uint32_t* fused_hd = (fused_p == 1)
+                                 ? nullptr
+                                 : gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
+        if ((fused_p == 1 || fused_hd != nullptr) &&
+            gdn_a10_fused_seqs_try(state_bf16, qkv_gate, beta_alpha, conv_w, segs,
+                                   ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, o_norm,
+                                   gated_io, out_xh, fused_hd, /*head_done_stride=*/1u,
+                                   d_trees, /*tree_is_spec16=*/false, seq_ids,
+                                   s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+            g_adjoint_seqs_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+            return out_xh;
+        }
+    }
+
+    if (p_tiles != 1 && !gated_io) return nullptr;
+    uint32_t* head_done = (p_tiles == 1) ? nullptr
+                                         : gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
+    if (p_tiles != 1 && !head_done) return nullptr;
+
     if (!metal_detail::gdn_a10_adjoint_seqs_raw(p_tiles, state_bf16, qkv_gate, beta_alpha, conv_w, segs,
                                                 ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec,
                                                 o_norm, gated_io, out_xh, head_done, d_trees, seq_ids,
@@ -2444,7 +2925,8 @@ void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* b
                                            float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                            const float* o_norm, float* gated_scratch,
                                            int s_dim, int v_heads, int k_heads, int total_rows,
-                                           float eps, void* stream, bool state_bf16) {
+                                           float eps, void* stream, bool state_bf16,
+                                           const Q4GdnLazyPrev* lazy_prev) {
     if (state_bf16 || s_dim != 128) return nullptr;
     if (!metal_a10_serial_fuse_gdn_for_rows(total_rows)) return nullptr;
     if (!metal_gdn_ro_seqs_p8_enabled()) return nullptr;
@@ -2459,7 +2941,7 @@ void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* b
     if (!metal_detail::gdn_ro_seqs_to_half_raw(
             qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
             dt, a_vec, o_norm, gated_scratch, out_xh,
-            s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+            s_dim, v_heads, k_heads, total_rows, eps, stream, lazy_prev)) {
         return nullptr;
     }
     return out_xh;

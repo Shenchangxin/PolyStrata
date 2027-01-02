@@ -37,10 +37,13 @@ target_include_directories(strata_spec PUBLIC ${STRATA_ROOT}/include)
 set(_poly_sycl_flags -fsycl -fsycl-device-code-split=per_kernel)
 if(STRATA_POLY_SYCL_AOT)
   list(APPEND _poly_sycl_flags -fsycl-targets=spir64_gen,spir64)
-  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT} -options -ze-opt-greater-than-4GB-buffer-required\"")
 else()
   set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel)
 endif()
+# Keep SYCL kernels on 64-bit (stateless) addressing so buffers >4 GiB (e.g. Arc A750 expert caches) never wrap
+# byte offsets mod 2^32 in IGC (mirrors STRATA_SYCL_JIT_STATELESS in engine/sycl/CMakeLists.txt).
+list(APPEND _poly_sycl_link "-Xsycl-target-backend=spir64" "-ze-opt-greater-than-4GB-buffer-required")
 # the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers, dp4a)
 list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_KHR_integer_dot_product")
 
@@ -81,23 +84,46 @@ find_package(MKL CONFIG REQUIRED)   # oneMKL's SYCL BLAS: gemm_f32 and a prompt'
 target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 
 # the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
-add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp ${_poly_src}/poly/expert_card.cpp
-            ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/gemma4.cpp
+add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
+            ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
+            ${_poly_src}/poly/prefetch_expert_async.cpp
+            ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
+            ${_poly_src}/poly/engine_stage_plan.cpp
+            ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
+            ${_poly_src}/poly/cuda_window_graph.cpp
+            ${_poly_src}/poly/dense_vmm_elastic.cpp
+            ${_poly_src}/poly/spec/lend_lite.cpp
+            ${_poly_src}/poly/engine_muse_ops.cpp ${_poly_src}/poly/muse_glimmer.cpp
+            ${_poly_src}/poly/muse_glimmer_state.cpp ${_poly_src}/poly/muse_glimmer_exec.cpp
+            ${_poly_src}/poly/expert_card.cpp
+            ${_poly_src}/poly/glm5next.cpp ${_poly_src}/poly/nemochonk.cpp ${_poly_src}/poly/qwen35.cpp ${_poly_src}/poly/qwen35_compact.cpp ${_poly_src}/poly/gemma4.cpp
             ${_poly_src}/poly/deepseek4.cpp ${_poly_src}/poly/lfm2moe.cpp ${_poly_src}/poly/flint.cpp
-            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/inkling2.cpp
+            ${_poly_src}/poly/kolibri1.cpp ${_poly_src}/poly/laguna.cpp ${_poly_src}/poly/qwen4.cpp ${_poly_src}/poly/qwen4_state_io.cpp ${_poly_src}/poly/qwen4_draft_head.cpp ${_poly_src}/poly/qwen4_cuda_solo_decode.cpp ${_poly_src}/poly/qwen4_cuda_qsa_prefill.cpp ${_poly_src}/poly/qwen4_cuda_bmtp_ro.cpp ${_poly_src}/poly/qwen4_batch_tree16.cpp ${_poly_src}/poly/qwen4_solo_tree16_presubmit.cpp ${_poly_src}/poly/tree_leviathan.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp ${_poly_src}/poly/ple_dequant_simd.cpp ${_poly_src}/poly/inkling2.cpp
             ${_poly_src}/poly/inkling2_pictures.cpp ${_poly_src}/poly/cpu_experts.cpp ${_poly_src}/poly/spill.cpp
             ${_poly_src}/poly/basinkv.cpp ${_poly_src}/poly/cold_lut_cache.cpp ${_poly_src}/poly/win_direct_io.cpp ${_poly_src}/ngram/ple_reader.cpp ${_poly_src}/platform/direct_file.cpp
             ${_poly_src}/core/conversation_memory.cpp ${_poly_src}/core/conversation_file.cpp
             ${_poly_src}/platform/memory.cpp)
 # BasinKV (--basinkv) is CUDA's and HIP's (basinkv.cu): its host-only pool says so, and the engine refuses it at load
 set_source_files_properties(${_poly_src}/poly/basinkv.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_BASINKV_HOST_ONLY=1)
-target_include_directories(strata_poly_sycl_engine PUBLIC ${STRATA_ROOT}/include)
+target_include_directories(strata_poly_sycl_engine PUBLIC ${STRATA_ROOT}/include ${_poly_src}/poly)
 target_compile_definitions(strata_poly_sycl_engine PUBLIC STRATA_VERSION="${PROJECT_VERSION}-sycl-poly")
 target_compile_options(strata_poly_sycl_engine PUBLIC -Wno-unused-parameter -Wno-deprecated-declarations)
 if(STRATA_CPU_X86)
-  target_sources(strata_poly_sycl_engine PRIVATE ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
-  set_source_files_properties(${_poly_src}/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  add_library(strata_poly_sycl_cpu_iq8 STATIC ${_poly_src}/poly/cpu_iq_avx2_8row.cpp ${_poly_src}/poly/cpu_iq2xs_avx2.cpp)
+  target_include_directories(strata_poly_sycl_cpu_iq8 PRIVATE ${STRATA_ROOT}/include)
+  target_compile_definitions(strata_poly_sycl_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1)
+  set_source_files_properties(${_poly_src}/poly/cpu_iq_avx2_8row.cpp ${_poly_src}/poly/cpu_iq2xs_avx2.cpp
+                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE ${_poly_src}/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-mavxvnni STRATA_POLY_SYCL_HAS_MAVXVNNI)
+  if(STRATA_POLY_SYCL_HAS_MAVXVNNI)
+    target_sources(strata_poly_sycl_cpu_iq8 PRIVATE ${_poly_src}/poly/cpu_iq_avxvnni_8row.cpp)
+    target_compile_definitions(strata_poly_sycl_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
+    set_source_files_properties(${_poly_src}/poly/cpu_iq_avxvnni_8row.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+  endif()
+  target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_cpu_iq8)
 endif()
 target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels strata_poly_sycl_gpu strata_spec strata_quant
                       Threads::Threads ${CMAKE_DL_LIBS})
@@ -106,7 +132,8 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
 if(NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
-add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/grammar.cpp)
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/main_cli_helpers.cpp ${_poly_src}/poly/grammar.cpp
+               ${_poly_src}/poly/duplex_session.cpp)
 target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine strata_poly_xgrammar)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)
 add_executable(poly_logits_dump ${_poly_src}/poly/logits_dump.cpp)
@@ -116,6 +143,11 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(poly_grammar_test ${_poly_src}/poly/grammar_test.cpp ${_poly_src}/poly/grammar.cpp)
   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
+  add_executable(poly_prefetch_expert_async_test ${_poly_src}/poly/prefetch_expert_async_test.cpp ${_poly_src}/poly/prefetch_expert_async.cpp)
+  target_include_directories(poly_prefetch_expert_async_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(poly_prefetch_expert_async_test PRIVATE Threads::Threads)
+  add_test(NAME poly_prefetch_expert_async_test COMMAND poly_prefetch_expert_async_test)
+  set_tests_properties(poly_prefetch_expert_async_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
   set_tests_properties(poly_grammar_test PROPERTIES LABELS "sycl;poly;cpu")
   add_executable(think_budget_test ${_poly_src}/poly/think_budget_test.cpp)
@@ -123,6 +155,10 @@ if(BUILD_TESTING)
   target_link_libraries(think_budget_test PRIVATE Threads::Threads)
   add_test(NAME think_budget_test COMMAND think_budget_test)
   set_tests_properties(think_budget_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(poly_lend_lite_test ${_poly_src}/poly/spec/lend_lite_test.cpp ${_poly_src}/poly/spec/lend_lite.cpp)
+  target_include_directories(poly_lend_lite_test PRIVATE ${_poly_src}/poly)
+  add_test(NAME poly_lend_lite_test COMMAND poly_lend_lite_test)
+  set_tests_properties(poly_lend_lite_test PROPERTIES LABELS "sycl;poly;cpu")
   add_executable(sampler_guard_test ${_poly_src}/poly/sampler_guard_test.cpp)
   target_include_directories(sampler_guard_test PRIVATE ${_poly_src}/poly)
   target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
@@ -133,6 +169,12 @@ if(BUILD_TESTING)
   target_link_libraries(sampler_fast_topp_test PRIVATE Threads::Threads)
   add_test(NAME sampler_fast_topp_test COMMAND sampler_fast_topp_test)
   set_tests_properties(sampler_fast_topp_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(poly_solo_tree16_leviathan_test ${_poly_src}/poly/solo_tree16_leviathan_test.cpp ${_poly_src}/poly/solo_tree16_leviathan.cpp)
+  target_include_directories(poly_solo_tree16_leviathan_test PRIVATE ${_poly_src}/poly)
+  target_compile_definitions(poly_solo_tree16_leviathan_test PRIVATE STRATA_POLY_SOLO_TREE16_STANDALONE=1)
+  target_link_libraries(poly_solo_tree16_leviathan_test PRIVATE Threads::Threads)
+  add_test(NAME poly_solo_tree16_leviathan_test COMMAND poly_solo_tree16_leviathan_test)
+  set_tests_properties(poly_solo_tree16_leviathan_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)

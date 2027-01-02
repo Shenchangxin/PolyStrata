@@ -53,31 +53,67 @@ inline int parse_batch_adapt_budget_env(const char* v) noexcept {
     return -1;
 }
 
-/// Parse opt-in STRATA_POLY_STEP_R256_LOW_C_CAP: returns default 64 when null/empty/invalid,
-/// or positive integer clamped to [64, 256].
-inline int parse_step_r256_low_c_cap_env(const char* v) noexcept {
-    if (!v) return 64;
-    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
-    if (!*v) return 64;
-    int acc = 0;
-    bool any = false;
-    while (*v && std::isdigit(static_cast<unsigned char>(*v))) {
-        any = true;
-        if (acc < 10000) acc = acc * 10 + (*v - '0');
-        ++v;
+/// Quad-state parser for STRATA_POLY_BATCH_BUDGET_WATERFILL (trim whitespace, ASCII case-insensitive):
+/// - unset / empty / "auto" / unrecognized:  -1 (follow tier default)
+/// - "0" / "off" / "false" / "no":            0 (forced off / rollback)
+/// - "1" / "on" / "true" / "yes":             1 (standard waterfilling only)
+/// - "2" / "causal" / "leviathan" / "lev":    2 (waterfilling + opt-in F0-causal Leviathan mode)
+inline int parse_batch_budget_waterfill_env(const char* v) noexcept {
+    if (!v) return -1;
+    auto is_ascii_space = [](unsigned char c) noexcept -> bool {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    while (*v && is_ascii_space(static_cast<unsigned char>(*v))) ++v;
+    if (!*v) return -1;
+
+    char buf[16] = {};
+    size_t len = 0;
+    const char* p = v;
+    while (*p && !is_ascii_space(static_cast<unsigned char>(*p))) {
+        if (len + 1 >= sizeof(buf)) return -1;
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        buf[len++] = static_cast<char>(c);
+        ++p;
     }
-    while (*v && std::isspace(static_cast<unsigned char>(*v))) ++v;
-    if (!any || *v != '\0' || acc <= 0) return 64;
-    return std::clamp(acc, 64, 256);
+    while (*p) {
+        if (!is_ascii_space(static_cast<unsigned char>(*p))) return -1;
+        ++p;
+    }
+    buf[len] = '\0';
+
+    const auto eq = [&](const char* lit) noexcept -> bool {
+        size_t i = 0;
+        while (i < len && lit[i] != '\0') {
+            if (buf[i] != lit[i]) return false;
+            ++i;
+        }
+        return i == len && lit[i] == '\0';
+    };
+
+    if (eq("0") || eq("off") || eq("false") || eq("no")) return 0;
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    if (eq("2") || eq("causal") || eq("leviathan") || eq("lev")) return 2;
+    return -1;
 }
 
-/// Cap effective verification row budget at <= low_c_cap (default 64, clamped to [64, 256]) for
-/// n_act <= 16 when STRATA_METAL_STEP_R256=1 so <= 16-way concurrent decode stays inside Apple10
-/// fast paths while preserving >= 4 rows/req.
-inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap,
-                                           int low_c_cap = 64) noexcept {
-    const int cap = std::clamp(low_c_cap, 64, 256);
-    if (step_r256_on && n_act > 0 && n_act <= 16 && r_cap > cap) return cap;
+struct BatchBudgetWaterfillModes {
+    bool waterfill = false;
+    bool causal_leviathan = false;
+};
+
+constexpr BatchBudgetWaterfillModes resolve_batch_budget_waterfill_modes(
+    int env_mode, bool tier_waterfill, bool tier_causal_wf) noexcept {
+    if (env_mode >= 0) {
+        return {env_mode != 0, env_mode == 2};
+    }
+    return {tier_waterfill, tier_causal_wf};
+}
+
+/// Cap effective verification row budget at <= 64 for n_act <= 16 when STRATA_METAL_STEP_R256=1
+/// so <= 16-way concurrent decode stays inside Apple10 fast paths while preserving >= 4 rows/req.
+inline int metal_step_r256_effective_r_cap(bool step_r256_on, int n_act, int r_cap) noexcept {
+    if (step_r256_on && n_act > 0 && n_act <= 16 && r_cap > 64) return 64;
     return r_cap;
 }
 
@@ -94,6 +130,7 @@ class ConcaveStepCostModel {
 public:
     static constexpr int kMaxRows = 256;
     static constexpr double kPriorConcaveRatio = 0.15;
+    static constexpr double kPriorDenseRatio = 0.025;
     static constexpr size_t kNumEmpiricalBuckets = 11;
     static constexpr std::array<int, kNumEmpiricalBuckets> kEmpiricalBuckets = {
         16, 24, 31, 48, 64, 96, 128, 192, 256, 320, 384};
@@ -109,16 +146,21 @@ public:
     ConcaveStepCostModel() noexcept { reset(); }
 
     ConcaveStepCostModel(int n_experts, int n_used, int max_rows = 32,
-                         int fresh_rounds = 64) noexcept {
-        configure(n_experts, n_used, max_rows, fresh_rounds);
+                         int fresh_rounds = 64,
+                         double prior_concave_ratio = kPriorConcaveRatio) noexcept {
+        configure(n_experts, n_used, max_rows, fresh_rounds, prior_concave_ratio);
     }
 
     void configure(int n_experts, int n_used, int max_rows = 32,
-                   int fresh_rounds = 64) noexcept {
+                   int fresh_rounds = 64,
+                   double prior_concave_ratio = kPriorConcaveRatio) noexcept {
         n_experts_ = n_experts;
         n_used_ = n_used;
         max_rows_ = std::clamp(max_rows, 1, kMaxRows);
         fresh_rounds_ = std::clamp(fresh_rounds, 4, 10000);
+        prior_ratio_ = (std::isfinite(prior_concave_ratio) && prior_concave_ratio > 0.0)
+                           ? prior_concave_ratio
+                           : kPriorConcaveRatio;
         reset();
     }
 
@@ -184,7 +226,7 @@ public:
         draft_last_round_ = 0;
         c0_ = 1.0;
         c1_ = 0.0;
-        c2_ = kPriorConcaveRatio;
+        c2_ = prior_ratio_;
         has_observations_ = false;
         has_fitted_ = false;
         fresh_distinct_ = 0;
@@ -263,7 +305,8 @@ public:
     /// In empirical mode, per-bucket EMA tracks verify_ms only and adds shared draft_ms (clamping
     /// transient draft_override_ms spikes to 1.5x fresh draft_ms() so cold draft spikes never
     /// distort bucket comparisons).
-    double total_ms(int R, double draft_override_ms = -1.0) const noexcept {
+    double total_ms(int R, double draft_override_ms = -1.0,
+                    bool clamp_draft_spike = false) const noexcept {
         if (empirical_mode_) {
             if (!has_observations_) return prior_curve_(R);
             const double ema_d = draft_ms();
@@ -274,9 +317,13 @@ public:
             return predict_empirical_verify_ms_(R) + d;
         }
         if (!has_observations_) return predict_ms(R);
-        const double d = (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0)
-                             ? draft_override_ms
-                             : draft_ms();
+        const double ema_d = draft_ms();
+        double d = ema_d;
+        if (std::isfinite(draft_override_ms) && draft_override_ms >= 0.0) {
+            d = (clamp_draft_spike && ema_d > 0.0)
+                    ? std::min(draft_override_ms, 1.5 * ema_d)
+                    : draft_override_ms;
+        }
         return predict_ms(R) + d;
     }
 
@@ -298,7 +345,7 @@ private:
     }
 
     double prior_curve_(int R) const noexcept {
-        return 1.0 + kPriorConcaveRatio * (basis_phi(R) - 1.0);
+        return 1.0 + prior_ratio_ * (basis_phi(R) - 1.0);
     }
 
     /// Exact Cholesky solver for n x n (n in {1, 2, 3}) symmetric positive-definite linear system.
@@ -346,6 +393,7 @@ private:
         double fresh_y[kMaxRows];
         int n_fresh = 0;
 
+        const double pr = prior_ratio_;
         double total_w = 0.0;
         double wy_sum = 0.0;
         double w_prior_sum = 0.0;
@@ -372,7 +420,7 @@ private:
 
             total_w += w;
             wy_sum += w * y;
-            w_prior_sum += w * (1.0 + kPriorConcaveRatio * psi);
+            w_prior_sum += w * (1.0 + pr * psi);
         }
 
         fresh_distinct_ = n_fresh;
@@ -381,7 +429,7 @@ private:
         if (n_fresh == 0 || !(total_w > 0.0)) {
             c0_ = 1.0;
             c1_ = 0.0;
-            c2_ = kPriorConcaveRatio;
+            c2_ = pr;
             has_observations_ = false;
             has_fitted_ = false;
             return;
@@ -392,7 +440,7 @@ private:
             const double scale = fresh_y[0] / prior_curve_(fresh_r[0]);
             c0_ = scale;
             c1_ = 0.0;
-            c2_ = kPriorConcaveRatio * scale;
+            c2_ = pr * scale;
             has_observations_ = true;
             has_fitted_ = false;
             return;
@@ -402,7 +450,7 @@ private:
         const double y_bar = wy_sum / total_w;
         const double scale_prior = wy_sum / w_prior_sum;
         const double c1_prior = 0.0;
-        const double c2_prior = kPriorConcaveRatio * scale_prior;
+        const double c2_prior = pr * scale_prior;
         const double lambda_reg = 1e-3 / total_w;
 
         const double lb[3] = {1e-4 * y_bar, 0.0, 0.0};
@@ -716,6 +764,7 @@ private:
     uint32_t draft_count_ = 0;
     uint64_t draft_last_round_ = 0;
 
+    double prior_ratio_ = kPriorConcaveRatio;
     double c0_ = 1.0;
     double c1_ = 0.0;
     double c2_ = kPriorConcaveRatio;
@@ -878,7 +927,9 @@ public:
                         double draft_ms_override = -1.0,
                         bool snap_shapes = false,
                         bool waterfill_buckets = false,
-                        bool probe_force_max = false) const noexcept {
+                        bool probe_force_max = false,
+                        bool clamp_draft_spike = false,
+                        bool use_bucket_32 = false) const noexcept {
         BudgetPlan plan{};
         if (!lanes || n_lanes <= 0) return plan;
 
@@ -889,7 +940,7 @@ public:
         }
 
         const auto safe_total_ms = [&](int rows) noexcept -> double {
-            const double ms = cost_model.total_ms(rows, draft_ms_override);
+            const double ms = cost_model.total_ms(rows, draft_ms_override, clamp_draft_spike);
             return (std::isfinite(ms) && ms > 1e-9) ? ms : 1e-9;
         };
 
@@ -983,19 +1034,20 @@ public:
                     const int actual_extra =
                         greedy_marginal_sweep(B, max_extra, base_E, cap, gain, chosen_lane, cum_E);
                     const int r_max = B + actual_extra;
-                    static constexpr int kLegacyBuckets[] = {16, 24, 31, 48, 64, 96, 128, 192, 256};
                     const bool use_emp_buckets = cost_model.empirical_mode();
-                    const int* bucket_ptr = use_emp_buckets
-                                                ? ConcaveStepCostModel::kEmpiricalBuckets.data()
-                                                : kLegacyBuckets;
-                    const size_t n_buckets = use_emp_buckets
-                                                 ? ConcaveStepCostModel::kNumEmpiricalBuckets
-                                                 : (sizeof(kLegacyBuckets) / sizeof(kLegacyBuckets[0]));
                     const int model_cap =
                         use_emp_buckets
                             ? std::max(cost_model.max_rows(), ConcaveStepCostModel::kEmpiricalMaxRows)
                             : std::max(64, cost_model.max_rows());
                     const int bucket_cap = std::min(r_cap, model_cap);
+                    const int b32 = (use_bucket_32 && bucket_cap >= 32) ? 32 : 31;
+                    const int legacy_buckets[] = {16, 24, b32, 48, 64, 96, 128, 192, 256};
+                    const int* bucket_ptr = use_emp_buckets
+                                                ? ConcaveStepCostModel::kEmpiricalBuckets.data()
+                                                : legacy_buckets;
+                    const size_t n_buckets = use_emp_buckets
+                                                 ? ConcaveStepCostModel::kNumEmpiricalBuckets
+                                                 : (sizeof(legacy_buckets) / sizeof(legacy_buckets[0]));
                     int cand_rs[ConcaveStepCostModel::kNumEmpiricalBuckets + 1] = {};
                     int n_cands = 0;
                     for (size_t bi = 0; bi < n_buckets; ++bi) {

@@ -147,6 +147,17 @@ class CompilerLauncherTests(unittest.TestCase):
             launcher, defs = pbc.resolve_compiler_launcher(str(cc_exe), backend="cuda", env={})
             self.assertEqual(launcher, str(cc_exe))
             self.assertIn(f"-DCMAKE_CUDA_COMPILER_LAUNCHER={cc_exe}", defs)
+            self.assertTrue(pbc.is_ccache_launcher(str(cc_exe)))
+            self.assertFalse(pbc.is_ccache_launcher(str(sc_exe)))
+            self.assertFalse(pbc.is_ccache_launcher(None))
+
+            if os.name == "posix":
+                real_cc = Path(td) / "ccache"
+                real_cc.write_bytes(b"")
+                cc_alias = Path(td) / "my_ccache_wrapper"
+                cc_alias.symlink_to(real_cc)
+                self.assertTrue(pbc.is_ccache_launcher(str(cc_alias)))
+                self.assertFalse(pbc.is_ccache_launcher(str(alias)))
 
     def test_precedence_and_errors(self):
         which_cc = lambda n: "/usr/bin/ccache" if n == "ccache" else None
@@ -171,12 +182,14 @@ class CompilerLauncherTests(unittest.TestCase):
 
 class BuildParallelismTests(unittest.TestCase):
     def test_defaults_and_overrides(self):
-        self.assertEqual(pbc.resolve_build_parallelism(16, backend="cuda", arch_count=5), (16, 4, 4))
+        # 5-arch CUDA on >= 10 cores without low-RAM guard uses 1-wave nvcc --threads=5
+        self.assertEqual(pbc.resolve_build_parallelism(16, backend="cuda", arch_count=5), (16, 5, 3))
         self.assertEqual(pbc.resolve_build_parallelism(16, backend="cuda", arch_count=1), (16, 0, 0))
         self.assertEqual(pbc.resolve_build_parallelism(2, backend="hip", arch_count=4), (2, 2, 1))
         self.assertEqual(pbc.resolve_build_parallelism(10, backend="metal", arch_count=0), (10, 0, 0))
         self.assertEqual(pbc.resolve_build_parallelism(10, backend="metal", arch_count=0, jobs=6), (6, 0, 0))
-        self.assertEqual(pbc.resolve_build_parallelism(None, backend="cuda", arch_count=5), (4, 4, 1))
+        # cpu_count=None defaults to 4 cores -> 2 threads x 2 pool (zero 3-core idle tail)
+        self.assertEqual(pbc.resolve_build_parallelism(None, backend="cuda", arch_count=5), (4, 2, 2))
         # Explicit disable of gpu_threads cascades gpu_job_pool to 0 unless overridden
         self.assertEqual(pbc.resolve_build_parallelism(16, backend="cuda", arch_count=5, gpu_threads=0), (16, 0, 0))
         self.assertEqual(
@@ -188,6 +201,30 @@ class BuildParallelismTests(unittest.TestCase):
             (8, 0, 2),
         )
 
+    def test_ram_aware_matrix_and_override_precedence(self):
+        # High-core + high-RAM hosts finish 5-arch CUDA in 1 wave (nvcc --threads=5)
+        self.assertEqual(pbc.resolve_build_parallelism(32, backend="cuda", arch_count=5, ram_gib=500.0), (32, 5, 6))
+        self.assertEqual(pbc.resolve_build_parallelism(16, backend="cuda", arch_count=5, ram_gib=64.0), (16, 5, 3))
+        self.assertEqual(pbc.resolve_build_parallelism(10, backend="cuda", arch_count=5, ram_gib=32.0), (10, 5, 2))
+        # 8-core 32 GiB vs 16 GiB RAM guard (steps threads 4 -> 3 on 16 GiB so pool stays 2 and workers <= 7)
+        self.assertEqual(pbc.resolve_build_parallelism(8, backend="cuda", arch_count=5, ram_gib=32.0), (8, 4, 2))
+        self.assertEqual(pbc.resolve_build_parallelism(8, backend="cuda", arch_count=5, ram_gib=16.0), (8, 3, 2))
+        # 4-core 16 GiB (pool=2, 4 workers) vs 8 GiB OOM-safe guard (pool=1, 2 workers)
+        self.assertEqual(pbc.resolve_build_parallelism(4, backend="cuda", arch_count=5, ram_gib=16.0), (4, 2, 2))
+        self.assertEqual(pbc.resolve_build_parallelism(4, backend="cuda", arch_count=5, ram_gib=8.0), (4, 2, 1))
+        self.assertEqual(pbc.resolve_build_parallelism(2, backend="cuda", arch_count=5, ram_gib=8.0), (2, 2, 1))
+        # Low-RAM host with >= 10 cores stays out of 5-thread tier and caps total workers within RAM budget
+        self.assertEqual(pbc.resolve_build_parallelism(12, backend="cuda", arch_count=5, ram_gib=16.0), (12, 3, 2))
+        # Explicit gpu_threads / gpu_job_pool overrides are always honored verbatim even under tight ram_gib
+        self.assertEqual(
+            pbc.resolve_build_parallelism(8, backend="cuda", arch_count=5, gpu_threads=5, ram_gib=8.0),
+            (8, 5, 1),
+        )
+        self.assertEqual(
+            pbc.resolve_build_parallelism(4, backend="cuda", arch_count=5, gpu_threads=4, gpu_job_pool=2, ram_gib=8.0),
+            (4, 4, 2),
+        )
+
     def test_rejects_invalid_values(self):
         for kw in (
             {"jobs": 0},
@@ -195,11 +232,108 @@ class BuildParallelismTests(unittest.TestCase):
             {"jobs": True},
             {"gpu_threads": -1},
             {"gpu_job_pool": -2},
+            {"ram_gib": 0},
+            {"ram_gib": -1.0},
+            {"ram_gib": True},
+            {"ram_gib": "16"},
+            {"ram_gib": float("nan")},
+            {"ram_gib": float("inf")},
+            {"ram_gib": float("-inf")},
         ):
             with self.assertRaises(SystemExit, msg=str(kw)):
                 pbc.resolve_build_parallelism(8, backend="cuda", arch_count=5, **kw)
         with self.assertRaises(SystemExit):
             pbc.resolve_build_parallelism(8, backend="cuda", arch_count=-1)
+
+
+class CcacheEnvDefaultsTests(unittest.TestCase):
+    _CCACHE_KEYS = (
+        "CCACHE_DIR",
+        "CCACHE_BASEDIR",
+        "CCACHE_NOHASHDIR",
+        "CCACHE_HASHDIR",
+        "CCACHE_COMPRESS",
+        "CCACHE_COMPRESSLEVEL",
+        "CCACHE_NOCOMPRESS",
+        "CCACHE_SLOPPINESS",
+    )
+
+    def test_default_ccache_env_sets_missing_and_respects_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            # All absent -> sets all 5 recommended defaults
+            got = pbc.default_ccache_env(repo, env={})
+            self.assertEqual(got, {
+                "CCACHE_BASEDIR": str(repo.resolve()),
+                "CCACHE_NOHASHDIR": "1",
+                "CCACHE_COMPRESS": "1",
+                "CCACHE_COMPRESSLEVEL": "1",
+                "CCACHE_SLOPPINESS": "pch_defines,time_macros,locale",
+            })
+            # CCACHE_NOCOMPRESS suppresses both CCACHE_COMPRESS and CCACHE_COMPRESSLEVEL
+            got_nocomp = pbc.default_ccache_env(repo, env={"CCACHE_NOCOMPRESS": "1"})
+            self.assertNotIn("CCACHE_COMPRESS", got_nocomp)
+            self.assertNotIn("CCACHE_COMPRESSLEVEL", got_nocomp)
+            self.assertEqual(got_nocomp["CCACHE_BASEDIR"], str(repo.resolve()))
+            self.assertEqual(got_nocomp["CCACHE_NOHASHDIR"], "1")
+            self.assertEqual(got_nocomp["CCACHE_SLOPPINESS"], "pch_defines,time_macros,locale")
+            # CCACHE_HASHDIR=1 suppresses CCACHE_NOHASHDIR
+            got_hashdir = pbc.default_ccache_env(repo, env={"CCACHE_HASHDIR": "1"})
+            self.assertNotIn("CCACHE_NOHASHDIR", got_hashdir)
+            self.assertEqual(got_hashdir["CCACHE_COMPRESS"], "1")
+            self.assertEqual(got_hashdir["CCACHE_COMPRESSLEVEL"], "1")
+            # CCACHE_COMPRESS=0 suppresses CCACHE_COMPRESSLEVEL (and keeps CCACHE_COMPRESS untouched)
+            got_comp0 = pbc.default_ccache_env(repo, env={"CCACHE_COMPRESS": "0"})
+            self.assertNotIn("CCACHE_COMPRESS", got_comp0)
+            self.assertNotIn("CCACHE_COMPRESSLEVEL", got_comp0)
+            # CCACHE_COMPRESS=1 with unset CCACHE_COMPRESSLEVEL still sets CCACHE_COMPRESSLEVEL=1
+            got_comp1 = pbc.default_ccache_env(repo, env={"CCACHE_COMPRESS": "1"})
+            self.assertNotIn("CCACHE_COMPRESS", got_comp1)
+            self.assertEqual(got_comp1["CCACHE_COMPRESSLEVEL"], "1")
+            # Existing user overrides are never overwritten
+            custom_env = {
+                "CCACHE_BASEDIR": "/custom/base",
+                "CCACHE_NOHASHDIR": "0",
+                "CCACHE_COMPRESSLEVEL": "6",
+                "CCACHE_SLOPPINESS": "time_macros",
+            }
+            got_custom = pbc.default_ccache_env(repo, env=custom_env)
+            self.assertEqual(got_custom, {"CCACHE_COMPRESS": "1"})
+
+    def test_apply_ccache_env_restores_on_normal_exit_and_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            cdir = Path(td) / "ccache-store"
+            clean_base = {k: v for k, v in os.environ.items() if k not in self._CCACHE_KEYS}
+            clean_base["CCACHE_SLOPPINESS"] = "custom_slop"
+            with mock.patch.dict(os.environ, clean_base, clear=True):
+                with pbc.apply_ccache_env(repo, ccache_dir=cdir) as applied:
+                    self.assertTrue(cdir.is_dir())
+                    self.assertEqual(os.environ["CCACHE_DIR"], str(cdir.resolve()))
+                    self.assertEqual(os.environ["CCACHE_BASEDIR"], str(repo.resolve()))
+                    self.assertEqual(os.environ["CCACHE_NOHASHDIR"], "1")
+                    self.assertEqual(os.environ["CCACHE_COMPRESS"], "1")
+                    self.assertEqual(os.environ["CCACHE_COMPRESSLEVEL"], "1")
+                    self.assertEqual(os.environ["CCACHE_SLOPPINESS"], "custom_slop")
+                    self.assertNotIn("CCACHE_SLOPPINESS", applied)
+                # Restored cleanly on normal exit
+                self.assertEqual(os.environ.get("CCACHE_SLOPPINESS"), "custom_slop")
+                for k in ("CCACHE_DIR", "CCACHE_BASEDIR", "CCACHE_NOHASHDIR", "CCACHE_COMPRESS", "CCACHE_COMPRESSLEVEL"):
+                    self.assertNotIn(k, os.environ)
+
+                # Also restores cleanly when an exception unwinds the block
+                os.environ["CCACHE_DIR"] = "/existing/ccache"
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with pbc.apply_ccache_env(repo, ccache_dir=cdir):
+                        self.assertEqual(os.environ["CCACHE_DIR"], str(cdir.resolve()))
+                        self.assertEqual(os.environ["CCACHE_NOHASHDIR"], "1")
+                        raise RuntimeError("boom")
+                self.assertEqual(os.environ.get("CCACHE_DIR"), "/existing/ccache")
+                self.assertEqual(os.environ.get("CCACHE_SLOPPINESS"), "custom_slop")
+                for k in ("CCACHE_BASEDIR", "CCACHE_NOHASHDIR", "CCACHE_COMPRESS", "CCACHE_COMPRESSLEVEL"):
+                    self.assertNotIn(k, os.environ)
 
 
 class FingerprintedBuildDirTests(unittest.TestCase):
@@ -807,6 +941,9 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 "--commit", "a" * 40,
             ]
             with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
+                    mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=32.0), \
+                    mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", "ninja")) as mock_tools, \
                     mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
@@ -824,40 +961,61 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                         make_poly_release.main([*base_argv, *bad_flag])
                 self.assertEqual(cmake_calls, [])
 
-                # Default run passes P0-1 + P0-2 defs to strata-poly and jobs=16 to both targets
+                # Default run on 16-core / 32 GiB host auto-enables parallel target builds (12 + 4 = 16)
+                # and wires speedup defs to both strata-poly and strata-vision
                 self.assertEqual(make_poly_release.main(base_argv), 0)
+                self.assertEqual(mock_tools.call_count, 1)
                 self.assertEqual(len(cmake_calls), 2)
-                poly_tgt, poly_defs, poly_jobs = cmake_calls[0]
-                vis_tgt, vis_defs, vis_jobs = cmake_calls[1]
-                self.assertEqual((poly_tgt, poly_jobs), ("strata-poly", 16))
-                self.assertEqual((vis_tgt, vis_jobs), ("strata-vision", 16))
+                by_tgt = {tgt: (defs, jobs) for tgt, defs, jobs in cmake_calls}
+                poly_defs, poly_jobs = by_tgt["strata-poly"]
+                vis_defs, vis_jobs = by_tgt["strata-vision"]
+                self.assertEqual((poly_jobs, vis_jobs), (12, 4))
                 self.assertIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", poly_defs)
-                self.assertIn("-DSTRATA_POLY_NVCC_THREADS=4", poly_defs)
-                self.assertIn("-DSTRATA_POLY_GPU_JOB_POOL=4", poly_defs)
+                self.assertIn("-DSTRATA_POLY_NVCC_THREADS=5", poly_defs)
+                self.assertIn("-DSTRATA_POLY_GPU_JOB_POOL=3", poly_defs)
                 self.assertNotIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", vis_defs)
+                self.assertIn("-DSTRATA_VISION_NVCC_THREADS=5", vis_defs)
+                self.assertIn("-DSTRATA_VISION_GPU_JOB_POOL=1", vis_defs)
                 fp1 = make_poly_release.read_build_fingerprint(out / "build-poly")
+                vis_fp1 = make_poly_release.read_build_fingerprint(out / "build-vision")
                 self.assertIsNotNone(fp1)
+                self.assertIsNotNone(vis_fp1)
                 self.assertIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", fp1["cmake_defs"])
+                self.assertIn("-DSTRATA_VISION_NVCC_THREADS=5", vis_fp1["cmake_defs"])
 
-                # Same config reuses build-poly incrementally; toggling --no-minimal-upstream invalidates it
+                # Same config with --no-parallel-targets keeps byte-identical poly_defs/vis_defs & reuses build dirs
+                cmake_calls.clear()
                 marker = out / "build-poly" / "keep.o"
                 marker.write_bytes(b"obj")
-                self.assertEqual(make_poly_release.main(base_argv), 0)
+                self.assertEqual(make_poly_release.main([*base_argv, "--no-parallel-targets"]), 0)
                 self.assertTrue(marker.is_file())
+                self.assertEqual(mock_tools.call_count, 1)  # not called on sequential path
+                seq_poly_tgt, seq_poly_defs, seq_poly_jobs = cmake_calls[0]
+                seq_vis_tgt, seq_vis_defs, seq_vis_jobs = cmake_calls[1]
+                self.assertEqual((seq_poly_tgt, seq_poly_jobs), ("strata-poly", 16))
+                self.assertEqual((seq_vis_tgt, seq_vis_jobs), ("strata-vision", 16))
+                self.assertEqual(seq_poly_defs, poly_defs)
+                self.assertEqual(seq_vis_defs, vis_defs)
 
+                # Toggling --no-minimal-upstream invalidates build-poly; --nvcc-threads 0 disables vision threads/pool
                 cmake_calls.clear()
                 self.assertEqual(
-                    make_poly_release.main([*base_argv, "--no-minimal-upstream", "--jobs", "8", "--nvcc-threads", "0"]),
+                    make_poly_release.main([
+                        *base_argv, "--no-parallel-targets", "--no-minimal-upstream",
+                        "--jobs", "8", "--nvcc-threads", "0",
+                    ]),
                     0,
                 )
                 self.assertFalse(marker.exists())
                 poly_tgt2, poly_defs2, poly_jobs2 = cmake_calls[0]
-                vis_tgt2, _, vis_jobs2 = cmake_calls[1]
+                vis_tgt2, vis_defs2, vis_jobs2 = cmake_calls[1]
                 self.assertEqual((poly_tgt2, poly_jobs2, vis_tgt2, vis_jobs2), ("strata-poly", 8, "strata-vision", 8))
                 self.assertIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=OFF", poly_defs2)
                 self.assertIn("-DSTRATA_POLY_NVCC_THREADS=0", poly_defs2)
                 self.assertIn("-DSTRATA_POLY_GPU_JOB_POOL=0", poly_defs2)
                 self.assertNotIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", poly_defs2)
+                self.assertIn("-DSTRATA_VISION_NVCC_THREADS=0", vis_defs2)
+                self.assertIn("-DSTRATA_VISION_GPU_JOB_POOL=0", vis_defs2)
                 fp2 = make_poly_release.read_build_fingerprint(out / "build-poly")
                 self.assertIsNotNone(fp2)
                 self.assertNotEqual(fp1["digest"], fp2["digest"])
@@ -866,7 +1024,8 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 cmake_calls.clear()
                 self.assertEqual(
                     make_poly_release.main([
-                        *base_argv, "--reuse-build", "--no-minimal-upstream", "--nvcc-threads", "0", "--gpu-job-pool", "0",
+                        *base_argv, "--no-parallel-targets", "--reuse-build",
+                        "--no-minimal-upstream", "--nvcc-threads", "0", "--gpu-job-pool", "0",
                     ]),
                     0,
                 )
@@ -893,6 +1052,8 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                     (bdir / "bin" / "strata-vision").write_bytes(MACHO_BYTES + b"V")
 
             with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("darwin-arm64", "metal")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
+                    mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=8.0), \
                     mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(make_poly_release, "_probe_cmd_first_line", return_value="Apple clang 16"), \
@@ -915,13 +1076,125 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual([(t, j) for t, _, j in mac_calls], [("strata-poly", 10), ("strata-vision", 10)])
             self.assertFalse(any("STRATA_POLY_MINIMAL_UPSTREAM" in d or "STRATA_POLY_NVCC_THREADS" in d for d in mac_calls[0][1]))
+            self.assertFalse(any("STRATA_VISION_NVCC_THREADS" in d for d in mac_calls[1][1]))
+
+    def test_resolve_parallel_target_plan_thresholds_and_job_partition(self):
+        # Auto mode: requires build_jobs >= 8, ram_gib >= 16, and (non-CUDA or gpu_job_pool in {0, >=2})
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(16, backend="cuda", gpu_job_pool=4, ram_gib=32.0),
+            (True, 12, 4),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(8, backend="cuda", gpu_job_pool=2, ram_gib=16.0),
+            (True, 6, 2),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(64, backend="cuda", gpu_job_pool=16, ram_gib=128.0),
+            (True, 56, 8),
+        )
+        # Auto-disabled when RAM < 16 GiB, RAM unknown, build_jobs < 8, or CUDA gpu_job_pool == 1
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(16, backend="cuda", gpu_job_pool=4, ram_gib=15.5),
+            (False, 16, 16),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(16, backend="cuda", gpu_job_pool=4, ram_gib=None),
+            (False, 16, 16),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(6, backend="cuda", gpu_job_pool=2, ram_gib=64.0),
+            (False, 6, 6),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(8, backend="cuda", gpu_job_pool=1, ram_gib=64.0),
+            (False, 8, 8),
+        )
+        # Non-CUDA backend ignores gpu_job_pool=1 when cores & RAM suffice
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(10, backend="metal", gpu_job_pool=0, ram_gib=24.0),
+            (True, 8, 2),
+        )
+        # Explicit --no-parallel-targets / --parallel-targets overrides
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(
+                16, backend="cuda", gpu_job_pool=4, parallel_targets=False, ram_gib=128.0
+            ),
+            (False, 16, 16),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(
+                4, backend="cuda", gpu_job_pool=1, parallel_targets=True, ram_gib=8.0
+            ),
+            (True, 2, 2),
+        )
+        self.assertEqual(
+            make_poly_release.resolve_parallel_target_plan(
+                2, backend="cuda", gpu_job_pool=0, parallel_targets=True, ram_gib=8.0
+            ),
+            (True, 1, 1),
+        )
+        # Never oversubscribes for any build_jobs >= 2
+        for jobs in (2, 3, 4, 6, 8, 12, 16, 32, 64, 128):
+            par, pj, vj = make_poly_release.resolve_parallel_target_plan(
+                jobs, backend="cuda", gpu_job_pool=4, parallel_targets=True, ram_gib=64.0
+            )
+            self.assertTrue(par)
+            self.assertGreaterEqual(pj, 1)
+            self.assertGreaterEqual(vj, 1)
+            self.assertLessEqual(pj + vj, jobs, f"jobs={jobs}: {pj}+{vj}>{jobs}")
+
+    def test_parallel_target_build_waits_for_both_and_skips_failed_fingerprint(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "out-fail"
+            finished: list[str] = []
+
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
+                bdir = Path(bdir)
+                bdir.mkdir(parents=True, exist_ok=True)
+                if target == "strata-poly":
+                    raise RuntimeError("poly compile boom")
+                (bdir / "bin").mkdir(parents=True, exist_ok=True)
+                (bdir / "bin" / "strata-vision").write_bytes(ELF_BYTES)
+                finished.append(target)
+
+            with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
+                    mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=64.0), \
+                    mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", "ninja")), \
+                    mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \
+                    mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                    mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                    mock.patch.object(make_poly_release, "check_cuda13_toolchain_wheels", return_value=[]), \
+                    mock.patch.object(make_poly_release, "_probe_nvcc_version", return_value="13.0.88"), \
+                    mock.patch.object(make_poly_release, "_probe_cmd_first_line", return_value="g++-12"), \
+                    mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                    mock.patch.object(make_poly_release.shutil, "which", return_value=None), \
+                    mock.patch("os.cpu_count", return_value=16), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "poly compile boom"):
+                    make_poly_release.main([
+                        str(out),
+                        "--skip-clean-check",
+                        "--compiler-launcher", "none",
+                        "--no-emit-attestation",
+                        "--tag", "v0.2.20-poly.17",
+                        "--commit", "a" * 40,
+                    ])
+            # Sibling vision build finished cleanly (not orphaned), while failed poly has no fingerprint
+            self.assertEqual(finished, ["strata-vision"])
+            self.assertIsNone(make_poly_release.read_build_fingerprint(out / "build-poly"))
+            self.assertIsNotNone(make_poly_release.read_build_fingerprint(out / "build-vision"))
 
     def test_make_poly_hip_release_cli_defs_reuse_and_zip_level(self):
         rocm = Path("/rocm")
         a_def = make_poly_hip_release.parse_args(["out", "--families", "rdna4"])
         self.assertTrue(a_def.minimal_upstream)
+        self.assertTrue(a_def.hip_offload_compress)
         self.assertEqual(a_def.zip_level, 1)
         self.assertFalse(a_def.clean)
+
+        a_no_comp = make_poly_hip_release.parse_args(["out", "--families", "rdna4", "--no-hip-offload-compress"])
+        self.assertFalse(a_no_comp.hip_offload_compress)
 
         a_rel = make_poly_release.build_arg_parser().parse_args(["out"])
         self.assertEqual(a_rel.zip_level, 1)
@@ -937,6 +1210,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
             launcher_defs=["-DCMAKE_HIP_COMPILER_LAUNCHER=sccache"], ggml_defs=[],
         )
         self.assertIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", defs_fast)
+        self.assertIn("-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=ON", defs_fast)
         self.assertIn("-DSTRATA_POLY_HIP_PARALLEL_JOBS=2", defs_fast)
         self.assertIn("-DSTRATA_POLY_GPU_JOB_POOL=4", defs_fast)
         self.assertIn("-DCMAKE_HIP_COMPILER_LAUNCHER=sccache", defs_fast)
@@ -944,14 +1218,20 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
         # Rollback defs emit explicit OFF/0 cache overrides (no launcher flags)
         defs_rb = make_poly_hip_release.build_family_cmake_defs(
             ["gfx1200", "gfx1201"], rocm,
-            minimal_upstream=False, hip_parallel_jobs=0, gpu_job_pool=0,
+            minimal_upstream=False, hip_offload_compress=False, hip_parallel_jobs=0, gpu_job_pool=0,
             launcher_defs=[], ggml_defs=[],
         )
         self.assertIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=OFF", defs_rb)
+        self.assertIn("-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=OFF", defs_rb)
         self.assertIn("-DSTRATA_POLY_HIP_PARALLEL_JOBS=0", defs_rb)
         self.assertIn("-DSTRATA_POLY_GPU_JOB_POOL=0", defs_rb)
         self.assertNotIn("-DSTRATA_POLY_MINIMAL_UPSTREAM=ON", defs_rb)
+        self.assertNotIn("-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=ON", defs_rb)
         self.assertFalse(any("COMPILER_LAUNCHER" in d for d in defs_rb))
+
+        # Linux HIP packaging script wires -DSTRATA_POLY_HIP_OFFLOAD_COMPRESS
+        build_hip_sh = (REPO_ROOT / "tools" / "packaging" / "build_hip_linux.sh").read_text(encoding="utf-8")
+        self.assertIn("-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=", build_hip_sh)
 
         # zip-level validation
         self.assertEqual(make_poly_hip_release.validate_zip_level(1), 1)
@@ -1067,6 +1347,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                     mock.patch.object(setup, "source_hash", return_value="HIPSRC"), \
                     mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
                     mock.patch.object(make_poly_hip_release, "package_family", side_effect=fake_package), \
+                    mock.patch.object(pbc, "detect_host_ram_gib", return_value=32.0), \
                     mock.patch("os.cpu_count", return_value=8), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = make_poly_hip_release.main([
@@ -1106,6 +1387,71 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 self.assertFalse(hip_marker.exists())
                 hip_fp = json.loads((out / "build-poly-hip-rdna3" / pbc.FINGERPRINT_FILE).read_text(encoding="utf-8"))
                 self.assertIn(str(Path("/vs_other/vcvars64.bat")), hip_fp["compiler_id"])
+
+    def test_make_poly_hip_release_vision_cpu_optional_bundling(self):
+        # #1176: --vision-cpu is opt-in (default vision='none'), stages strata-vision.exe and rejects missing/non-PE.
+        a_def = make_poly_hip_release.parse_args(["out"])
+        self.assertIsNone(a_def.vision_cpu)
+        a_vis = make_poly_hip_release.parse_args(["out", "--vision-cpu", "strata-vision.exe"])
+        self.assertEqual(a_vis.vision_cpu, Path("strata-vision.exe"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rocm = root / "rocm"
+            (rocm / "bin" / "rocblas" / "library").mkdir(parents=True)
+            (rocm / ".kpack").mkdir(parents=True)
+            (rocm / ".kpack" / "blas_lib_gfx1032.kpack").write_bytes(b"kp")
+            (rocm / "share" / "doc").mkdir(parents=True)
+            crt = root / "crt"
+            crt.mkdir()
+            exe = root / "strata-poly.exe"
+            exe.write_bytes(PE_BYTES)
+            vis = root / "strata-vision-cpu.exe"
+            vis.write_bytes(PE_BYTES + b"VIS")
+            out = root / "out"
+            out.mkdir()
+
+            with mock.patch.object(make_poly_hip_release.hip_pkg, "imports", return_value=[]), \
+                    mock.patch.object(make_poly_hip_release, "dll_closure", return_value=[]), \
+                    mock.patch.object(setup, "hipblaslt_version", return_value=None), \
+                    mock.patch.object(setup, "POLY_EXE", "strata-poly.exe"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                z_none = make_poly_hip_release.package_family(
+                    "rdna2", ["gfx1032"], exe, rocm, "10.2.0", crt, "SRC1", out,
+                )
+                with zipfile.ZipFile(z_none, "r") as zf:
+                    meta_none = json.loads(zf.read("BUILD.json").decode("utf-8"))
+                    self.assertEqual(meta_none["vision"], "none")
+                    self.assertNotIn("vision_cpu", meta_none)
+                    self.assertNotIn("strata-vision.exe", zf.namelist())
+
+                z_vis = make_poly_hip_release.package_family(
+                    "rdna2", ["gfx1032"], exe, rocm, "10.2.0", crt, "SRC2", out, vision_cpu=vis,
+                )
+                with zipfile.ZipFile(z_vis, "r") as zf:
+                    meta_vis = json.loads(zf.read("BUILD.json").decode("utf-8"))
+                    self.assertEqual(meta_vis["vision"], "cpu")
+                    self.assertEqual(meta_vis["vision_cpu"], "strata-vision.exe")
+                    self.assertIn("strata-vision.exe", zf.namelist())
+                    self.assertNotIn("strata-vision-cpu.exe", zf.namelist())
+
+                with self.assertRaises(SystemExit):
+                    make_poly_hip_release.package_family(
+                        "rdna2", ["gfx1032"], exe, rocm, "10.2.0", crt, "SRC3", out,
+                        vision_cpu=root / "missing-vision.exe",
+                    )
+                with self.assertRaises(SystemExit):
+                    make_poly_hip_release.package_family(
+                        "rdna2", ["gfx1032"], exe, rocm, "10.2.0", crt, "SRC3B", out,
+                        vision_cpu=exe,
+                    )
+                bad_vis = root / "bad-vision.exe"
+                bad_vis.write_bytes(b"NOTPE")
+                with self.assertRaises(SystemExit):
+                    make_poly_hip_release.package_family(
+                        "rdna2", ["gfx1032"], exe, rocm, "10.2.0", crt, "SRC4", out,
+                        vision_cpu=bad_vis,
+                    )
 
 
 class StaticCmakeInvariantsTests(unittest.TestCase):
@@ -1151,6 +1497,249 @@ class StaticCmakeInvariantsTests(unittest.TestCase):
         self.assertRegex(self.cmake_text, r'option\s*\(\s*STRATA_POLY_MSVC_Z7\s+"[^"]*"\s+OFF\s*\)')
         for var in ("STRATA_POLY_NVCC_THREADS", "STRATA_POLY_HIP_PARALLEL_JOBS", "STRATA_POLY_GPU_JOB_POOL"):
             self.assertRegex(self.cmake_text, rf'set\s*\(\s*{var}\s+"0"\s+CACHE\s+STRING\b')
+
+    def test_narrowed_cuda_targets_and_filter_helper_invariants(self):
+        self.assertRegex(self.cmake_text, r"function\s*\(\s*_strata_poly_filter_cuda_archs\b")
+        self.assertRegex(self.cmake_text, r"function\s*\(\s*_strata_poly_filter_cuda_archs_exact\b")
+        self.assertRegex(self.cmake_text, r"function\s*\(\s*_strata_poly_write_stub_cpp\b")
+        # CUDA 12.9+ 'f' family-specific suffix is recognized alongside 'a'
+        self.assertIn('^([0-9]+)([af]?)(-(real|virtual))?$', self.cmake_text)
+        # Phase 2 secondary arch narrowing & stub wiring
+        self.assertIn("_strata_poly_filter_cuda_archs_exact(_strata_poly_sm89_only_archs 89)", self.cmake_text)
+        self.assertIn('set_target_properties(strata_gdn_mma PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm80_archs}")', self.cmake_text)
+        self.assertIn('set_target_properties(strata_poly_nvfp4_ada PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm89_only_archs}")', self.cmake_text)
+        self.assertIn("_strata_poly_write_stub_cpp(_nvfp4_ada_stub mmq_nvfp4_ada STRATA_POLY_NO_NVFP4_ADA_CUDA 1 mmq_nvfp4_ada.cu)", self.cmake_text)
+        self.assertIn("_strata_poly_write_stub_cpp(_wide_mmvq_stub wide_mmvq STRATA_POLY_NO_SM80_CUDA 1 wide_mmvq.cu)", self.cmake_text)
+        self.assertIn("_strata_poly_write_stub_cpp(_df2_nvfp4_stub dflash2_poly_nvfp4 STRATA_DF2_NV4_CUDA 0 dflash2_poly_nvfp4.cu)", self.cmake_text)
+        self.assertIn("_strata_poly_write_stub_cpp(_moe_grouped_tc_stub moe_grouped_tc STRATA_POLY_NO_SM80_CUDA 1 moe_grouped_tc.cu)", self.cmake_text)
+        self.assertIn("add_library(strata_poly_qwen4_opt_sm80_obj OBJECT src/poly/qwen4_qsa_score_v3_ldm.cu", self.cmake_text)
+        # q80_lm_head_tc.cu is full-arch (sm_75+), NOT inside SM80-only strata_poly_sm80_kernels_obj
+        sm80_m = re.search(r"add_library\s*\(\s*strata_poly_sm80_kernels_obj\s+OBJECT(.*?)\)", self.cmake_text, re.S)
+        self.assertIsNotNone(sm80_m, "strata_poly_sm80_kernels_obj not found")
+        self.assertNotIn("q80_lm_head_tc.cu", sm80_m.group(1))
+        self.assertIn("add_library(strata_poly_q80_lm_head_tc_obj OBJECT src/poly/q80_lm_head_tc.cu)", self.cmake_text)
+        self.assertNotRegex(
+            self.cmake_text,
+            r"set_target_properties\s*\(\s*strata_poly_q80_lm_head_tc_obj\s+PROPERTIES\s+CUDA_ARCHITECTURES",
+        )
+        # Monolith splits: 4 moe_grouped shards and 3 inkling2 shards in strata_poly_inkling2_obj
+        for shard in (
+            "src/poly/moe_grouped.cu",
+            "src/poly/moe_grouped_kquant.cu",
+            "src/poly/moe_grouped_iq2.cu",
+            "src/poly/moe_grouped_iq13.cu",
+            "src/poly/inkling2.cu",
+            "src/poly/inkling2_attend.cu",
+            "src/poly/inkling2_draft.cu",
+        ):
+            self.assertIn(shard, self.cmake_text, f"missing shard in strata_poly.cmake: {shard}")
+            self.assertTrue((REPO_ROOT / "engine" / shard).is_file(), f"missing shard file on disk: {shard}")
+        self.assertRegex(
+            self.cmake_text,
+            r"add_library\s*\(\s*strata_poly_inkling2_obj\s+OBJECT\s+src/poly/inkling2\.cu\s+src/poly/inkling2_attend\.cu\s+src/poly/inkling2_draft\.cu\s*\)",
+        )
+        # Architecture-narrowed CUDA tests are gated when their target / SM arch is omitted
+        for guard in (
+            "if(TARGET strata_poly_moe_nvfp4_sm120)",
+            "if(TARGET strata_poly_gr_planes_mma_obj)",
+            "if(TARGET strata_poly_ws_tma_i8_obj)",
+            "if(TARGET strata_poly_sm80_kernels_obj)",
+            "if(_strata_poly_sm100_archs)",
+            "if(_strata_poly_sm80_12xa_archs)",
+            "if(_strata_poly_sm89_12xa_archs)",
+            "if(STRATA_ENABLE_CUDA AND _strata_poly_sm80_archs)",
+            "if(STRATA_ENABLE_HIP OR _strata_poly_sm80_archs)",
+        ):
+            self.assertIn(guard, self.cmake_text, f"missing narrowed test guard: {guard}")
+        m = re.search(r"set\s*\(\s*_strata_poly_gpu_targets\b(.*?)\)", self.cmake_text, re.S)
+        self.assertIsNotNone(m, "_strata_poly_gpu_targets list not found")
+        registered = set(m.group(1).split())
+        expected_targets = (
+            "strata_poly_nvfp4_x2",
+            "strata_poly_moe_nvfp4_sm120",
+            "strata_poly_nvfp4_ada",
+            "strata_poly_moe_grouped",
+            "strata_poly_moe_grouped_tc_obj",
+            "strata_poly_qwen4_opt",
+            "strata_poly_qwen4_opt_sm80_obj",
+            "strata_poly_inkling2_obj",
+            "strata_poly_muse_nvfp4_dense_obj",
+            "strata_poly_prefill_nvfp4_obj",
+            "strata_poly_ws_tma_i8_obj",
+            "strata_poly_gr_prefill_sm100_obj",
+            "strata_poly_fp8_mxfp8_obj",
+            "strata_poly_lm_head_sm80_obj",
+            "strata_poly_attn_flash128_v2_obj",
+            "strata_poly_muse_nvfp4_d128_obj",
+            "strata_poly_qsa_tc_obj",
+            "strata_poly_sm80_kernels_obj",
+            "strata_poly_q80_lm_head_tc_obj",
+            "strata_poly_wide_mmvq_obj",
+            "strata_poly_df2_nvfp4_obj",
+            "strata_poly_gr_planes_mma_obj",
+            "strata_gdn_mma",
+        )
+        for tgt in expected_targets:
+            self.assertIn(tgt, registered, f"{tgt} missing from _strata_poly_gpu_targets")
+
+    def test_ccache_moat_no_nontest_cu_includes_cuda_hw_topo(self):
+        poly_dir = REPO_ROOT / "engine" / "src" / "poly"
+        inc_re = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
+
+        def _transitively_includes_topo(start: Path) -> list[str] | None:
+            stack: list[tuple[Path, list[str]]] = [(start, [start.name])]
+            seen: set[Path] = {start.resolve()}
+            while stack:
+                cur, trail = stack.pop()
+                try:
+                    text = cur.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for inc in inc_re.findall(text):
+                    if inc == "cuda_hw_topo.hpp" or inc.endswith("/cuda_hw_topo.hpp"):
+                        return trail + [inc]
+                    cand = cur.parent / inc
+                    if not cand.is_file():
+                        cand = poly_dir / inc
+                    if cand.is_file():
+                        rc = cand.resolve()
+                        if rc not in seen:
+                            seen.add(rc)
+                            stack.append((rc, trail + [inc]))
+            return None
+
+        offenders: dict[str, list[str]] = {}
+        nontest_cus = [
+            p for p in sorted(poly_dir.glob("*.cu"))
+            if not (p.stem.endswith("_test") or p.stem.endswith("_bench"))
+        ]
+        self.assertGreater(len(nontest_cus), 40)
+        for cu in nontest_cus:
+            chain = _transitively_includes_topo(cu)
+            if chain is not None:
+                offenders[cu.name] = chain
+        self.assertEqual(
+            offenders,
+            {},
+            f"non-test .cu files must not transitively include cuda_hw_topo.hpp: {offenders}",
+        )
+
+    def test_all_cuda_tier_query_fields_exist_in_cuda_tier_defaults(self):
+        poly_dir = REPO_ROOT / "engine" / "src" / "poly"
+        topo_text = (poly_dir / "cuda_hw_topo.hpp").read_text(encoding="utf-8")
+        struct_m = re.search(r"struct\s+CudaTierDefaults\s*\{(.*?)\};", topo_text, re.S)
+        self.assertIsNotNone(struct_m, "struct CudaTierDefaults not found in cuda_hw_topo.hpp")
+        body = struct_m.group(1)
+        bool_fields = set(re.findall(r"\bbool\s+([A-Za-z_]\w*)\s*=", body))
+        int_fields = set(re.findall(r"\bint\s+([A-Za-z_]\w*)\s*=", body))
+        self.assertGreater(len(bool_fields), 50)
+        self.assertGreater(len(int_fields), 10)
+
+        bool_re = re.compile(r'STRATA_CUDA_TIER_BOOL(?:_DEFAULT)?\s*\(\s*"([^"]+)"')
+        int_re = re.compile(r'STRATA_CUDA_TIER_INT\s*\(\s*"([^"]+)"')
+        queried_bools: set[str] = set()
+        queried_ints: set[str] = set()
+        for p in sorted(poly_dir.iterdir()):
+            if not p.is_file() or p.suffix not in (".cu", ".cuh", ".hpp", ".cpp"):
+                continue
+            if p.stem.endswith("_test"):
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            queried_bools.update(bool_re.findall(text))
+            queried_ints.update(int_re.findall(text))
+
+        self.assertGreater(len(queried_bools), 40)
+        self.assertGreater(len(queried_ints), 4)
+        missing_bools = sorted(queried_bools - bool_fields)
+        missing_ints = sorted(queried_ints - int_fields)
+        self.assertEqual(missing_bools, [], f"unknown STRATA_CUDA_TIER_BOOL* fields: {missing_bools}")
+        self.assertEqual(missing_ints, [], f"unknown STRATA_CUDA_TIER_INT fields: {missing_ints}")
+
+    def test_vision_cmake_speedup_options_default_zero(self):
+        vis_cmake = (REPO_ROOT / "terminal" / "tools" / "vision" / "own" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(vis_cmake, r'set\s*\(\s*STRATA_VISION_NVCC_THREADS\s+"0"\s+CACHE\s+STRING\b')
+        self.assertRegex(vis_cmake, r'set\s*\(\s*STRATA_VISION_GPU_JOB_POOL\s+"0"\s+CACHE\s+STRING\b')
+        # vit_gpu.cu is split into a CUDA-only OBJECT library so JOB_POOL_COMPILE never serializes C++ files
+        self.assertRegex(vis_cmake, r"add_library\s*\(\s*strata_vit_cuda\s+OBJECT\s+vit_gpu\.cu\s*\)")
+        self.assertRegex(
+            vis_cmake,
+            r"set_target_properties\s*\(\s*strata_vit_cuda\s+PROPERTIES\s+JOB_POOL_COMPILE\s+strata_vision_gpu\s*\)",
+        )
+        self.assertNotRegex(
+            vis_cmake,
+            r"set_target_properties\s*\(\s*strata_vit_own\b[^)]*JOB_POOL_COMPILE",
+        )
+
+
+class CcacheStatsTests(unittest.TestCase):
+    def test_parse_ccache_stats_handles_v4_tab_output(self):
+        raw = (
+            "stats_updated_timestamp\t1710000000\n"
+            "direct_cache_hit\t42\n"
+            "preprocessed_cache_hit\t8\n"
+            "cache_miss\t10\n"
+            "files_in_cache\t120\n"
+            "cache_size_kibibyte\t524288\n"
+            "non_int_field\tignored\n"
+            "malformed line without tab\n"
+        )
+        parsed = pbc.parse_ccache_stats(raw)
+        self.assertEqual(parsed["direct_cache_hit"], 42)
+        self.assertEqual(parsed["preprocessed_cache_hit"], 8)
+        self.assertEqual(parsed["cache_miss"], 10)
+        self.assertEqual(parsed["files_in_cache"], 120)
+        self.assertEqual(parsed["cache_size_kibibyte"], 524288)
+        self.assertNotIn("non_int_field", parsed)
+
+    def test_query_ccache_stats_success_and_graceful_failure(self):
+        sample = "direct_cache_hit\t10\npreprocessed_cache_hit\t2\ncache_miss\t3\n"
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=sample)):
+            got = pbc.query_ccache_stats("/usr/bin/ccache")
+        self.assertEqual(got, {"direct_cache_hit": 10, "preprocessed_cache_hit": 2, "cache_miss": 3})
+
+        # Non-zero exit (e.g. older ccache without --print-stats) returns None gracefully
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")):
+            self.assertIsNone(pbc.query_ccache_stats("/usr/bin/ccache"))
+
+        # Subprocess error / OSError returns None gracefully
+        with mock.patch("subprocess.run", side_effect=OSError("missing")):
+            self.assertIsNone(pbc.query_ccache_stats("/usr/bin/ccache"))
+
+    def test_format_ccache_delta_cold_hot_zero_and_none(self):
+        self.assertIsNone(pbc.format_ccache_delta(None, {"cache_miss": 1}))
+        self.assertIsNone(pbc.format_ccache_delta({"cache_miss": 1}, None))
+
+        # Cold build: 0% hit rate
+        cold = pbc.format_ccache_delta(
+            {"direct_cache_hit": 0, "preprocessed_cache_hit": 0, "cache_miss": 0},
+            {"direct_cache_hit": 0, "preprocessed_cache_hit": 0, "cache_miss": 50, "files_in_cache": 50, "cache_size_kibibyte": 20480},
+            cache_dir="/var/cache/ccache",
+        )
+        self.assertIsNotNone(cold)
+        self.assertIn("hits=0", cold)
+        self.assertIn("misses=50", cold)
+        self.assertIn("hit_rate=0.0%", cold)
+        self.assertIn("dir=/var/cache/ccache", cold)
+
+        # Hot build: 96.0% hit rate
+        hot = pbc.format_ccache_delta(
+            {"direct_cache_hit": 10, "preprocessed_cache_hit": 2, "cache_miss": 50},
+            {"direct_cache_hit": 56, "preprocessed_cache_hit": 4, "cache_miss": 52},
+        )
+        self.assertIsNotNone(hot)
+        self.assertIn("hits=48 (direct=46, preprocessed=2)", hot)
+        self.assertIn("misses=2", hot)
+        self.assertIn("hit_rate=96.0%", hot)
+
+        # Zero invocations: hit_rate=n/a
+        zero = pbc.format_ccache_delta(
+            {"direct_cache_hit": 5, "preprocessed_cache_hit": 1, "cache_miss": 3},
+            {"direct_cache_hit": 5, "preprocessed_cache_hit": 1, "cache_miss": 3},
+        )
+        self.assertIsNotNone(zero)
+        self.assertIn("hits=0", zero)
+        self.assertIn("misses=0", zero)
+        self.assertIn("hit_rate=n/a", zero)
 
 
 if __name__ == "__main__":

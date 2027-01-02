@@ -63,6 +63,23 @@ inline WddmRuntimeMargins compute_wddm_runtime_margins(const WddmRuntimeMarginIn
     return {base_keep_mib, keep_mib, shrink_mib};
 }
 
+/// Caps runtime ShrinkAndFree floor when the user requested an explicit --vram-reserve-mib:
+/// - Large explicit reserves (>= 2048 MiB, sized for companion GPU sidecars such as Vision/Omni or
+///   external apps) cap runtime shrink_mib at 512 MiB (while GrowCache keeps the full explicit reserve)
+///   so companion allocations inside the requested reserve do not trigger false panic expert eviction,
+///   while still protecting against real OOM / DXGI budget overrun below 512 MiB.
+/// - Smaller explicit reserves (< 2048 MiB) preserve the legacy --vram-pool cap (1024 MiB Win32 / 512 MiB other).
+inline constexpr int cap_explicit_reserve_runtime_shrink_mib(
+    int shrink_mib, int reserve_mib, bool explicit_reserve, bool pool_claimed, bool is_win32) noexcept {
+    if (!explicit_reserve) return shrink_mib;
+    if (reserve_mib >= 2048) return shrink_mib > 512 ? 512 : shrink_mib;
+    if (pool_claimed) {
+        const int cap = is_win32 ? 1024 : 512;
+        return shrink_mib > cap ? cap : shrink_mib;
+    }
+    return shrink_mib;
+}
+
 struct WddmCliffStepInput {
     bool dxgi_ok = false;
     uint64_t peak_dxgi_budget = 0;
@@ -175,6 +192,46 @@ inline bool should_clear_wddm_cliff_cap(bool dxgi_ok, uint64_t raw_dxgi_budget, 
                                         uint64_t recover_jump_bytes = uint64_t(256) << 20) noexcept {
     return dxgi_ok && cliff_cap > 0 && cliff_peak_budget > 0 && raw_dxgi_budget > cliff_peak_budget &&
            (raw_dxgi_budget - cliff_peak_budget) >= recover_jump_bytes;
+}
+
+struct WddmStepwiseRecoveryDecision {
+    bool recovered = false;
+    uint64_t next_raw_b0 = 0;
+    uint64_t cliff_cap_candidate = 0;
+    uint64_t cliff_peak_budget = 0;
+};
+
+// Evaluates whether a single WDDM stepwise release/shrink step caused raw DXGI budget to rebound by at least
+// recover_jump_bytes from its pre-step collapsed level (raw_b0). When recovered, returns the current DXGI usage
+// (raw_u) as the true cliff-usage ceiling and max(raw_b, claim_budget_b) as the paired peak budget.
+inline WddmStepwiseRecoveryDecision evaluate_wddm_stepwise_recovery(
+    bool raw_ok0, uint64_t raw_b0, bool raw_ok_now, uint64_t raw_b, uint64_t raw_u, uint64_t claim_budget_b,
+    uint64_t recover_jump_bytes = uint64_t(256) << 20) noexcept {
+    WddmStepwiseRecoveryDecision out{};
+    out.next_raw_b0 = raw_b0;
+    if (raw_ok0 && raw_ok_now && raw_b > 0 && raw_b >= raw_b0 && (raw_b - raw_b0) >= recover_jump_bytes) {
+        out.recovered = true;
+        out.next_raw_b0 = raw_b;
+        out.cliff_cap_candidate = raw_u;
+        out.cliff_peak_budget = std::max(raw_b, claim_budget_b);
+    }
+    return out;
+}
+
+// Returns true when Engine::mind_card_vram_shrink_arena_vram() should step down arena_ in chunks of step_bytes
+// (applies to both direct VMM and --vram-pool on Windows CUDA when DXGI budget is active).
+inline constexpr bool should_run_wddm_stepwise_shrink(bool is_win32_cuda, bool slab_experts, bool vram_physical,
+                                                      bool luid_valid, size_t need_bytes,
+                                                      size_t step_bytes) noexcept {
+    return is_win32_cuda && !slab_experts && !vram_physical && luid_valid && step_bytes > 0 &&
+           need_bytes > step_bytes;
+}
+
+// Suppresses post-shrink collapsed-budget cliff cap fallback whenever stepwise shrink already recovered DXGI
+// budget and learned the true cliff-usage ceiling, preserving the fallback for non-recovering WDDM budget drops.
+inline constexpr bool should_record_collapsed_vpool_cliff_cap(bool check_pool_cliff, bool stepwise_recovered,
+                                                              size_t released, bool vpool_snap_predicate) noexcept {
+    return check_pool_cliff && !stepwise_recovered && released > 0 && vpool_snap_predicate;
 }
 
 enum class KickTick {

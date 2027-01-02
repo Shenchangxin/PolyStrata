@@ -1175,8 +1175,15 @@ int main(){
         //    (via production dq_cache_free on simulated 32 GiB tier), and stream-capture non-pinning checks.
         {
             const int m3_env_tri = md::parse_optional_bool_str(std::getenv("STRATA_METAL_GDN_WY_M3"));
-            const bool expect_wy_m3 =
-                md::resolve_metal_bool_override(m3_env_tri, md::metal_tier_defaults_now().gdn_wy_m3);
+            const md::MmBackend cur_be = md::mm_backend();
+            const bool tier_wy_m3 =
+                md::metal_tier_defaults_now().gdn_wy_m3 &&
+                (md::metal_m3_broad_opt_enabled() ||
+                 md::metal_gdn_wy_m3_backend_eligible(
+                     md::hw_topo(),
+                     cur_be == md::MmBackend::Metal3Simdgroup,
+                     cur_be == md::MmBackend::Metal4Mpp));
+            const bool expect_wy_m3 = md::resolve_metal_bool_override(m3_env_tri, tier_wy_m3);
             if (md::metal_gdn_wy_m3_enabled() != expect_wy_m3) {
                 std::printf("FAIL: metal_gdn_wy_m3_enabled() initial state mismatch (expected %d, got %d)\n",
                             int(expect_wy_m3), int(md::metal_gdn_wy_m3_enabled()));
@@ -1200,8 +1207,9 @@ int main(){
                     return t;
                 };
                 const md::MetalHwTopo m1_max_64g = make_topo(32, 64, 13);
+                const md::MetalHwTopo m3_16g = make_topo(10, 16, 15);
                 const md::MetalHwTopo m3_24g = make_topo(10, 24, 15);
-                for (const md::MetalHwTopo& synth : {m1_max_64g, m3_24g}) {
+                for (const md::MetalHwTopo& synth : {m1_max_64g, m3_16g}) {
                     ScopedHwTopo topo_guard(synth);
                     md::set_metal_autotune_override_for_test(1);
                     md::set_metal_m3_broad_opt_override_for_test(0);
@@ -1228,6 +1236,31 @@ int main(){
                     if (md::metal_gdn_wy_m3_enabled()) {
                         std::printf("FAIL: autotune=0 did not roll back gdn_wy_m3 under m3_broad_opt=1 (gen=%d)\n",
                                     synth.gpu_gen);
+                        ++bad;
+                    }
+                }
+                {
+                    ScopedHwTopo topo_guard(m3_24g);
+                    md::set_metal_autotune_override_for_test(1);
+                    md::set_metal_m3_broad_opt_override_for_test(0);
+                    const bool expect_m3_24g_on = md::metal_gdn_wy_m3_backend_eligible(
+                        m3_24g,
+                        cur_be == md::MmBackend::Metal3Simdgroup,
+                        cur_be == md::MmBackend::Metal4Mpp);
+                    if (md::metal_gdn_wy_m3_enabled() != expect_m3_24g_on) {
+                        std::printf("FAIL: metal_gdn_wy_m3_enabled() mismatch on graduated apple9-m3-24g\n");
+                        ++bad;
+                    }
+                    {
+                        ScopedGdnWyM3 off_guard(0);
+                        if (md::metal_gdn_wy_m3_enabled()) {
+                            std::printf("FAIL: set_metal_gdn_wy_m3_for_test(0) did not roll back apple9-m3-24g\n");
+                            ++bad;
+                        }
+                    }
+                    md::set_metal_autotune_override_for_test(0);
+                    if (md::metal_gdn_wy_m3_enabled()) {
+                        std::printf("FAIL: autotune=0 did not roll back gdn_wy_m3 on apple9-m3-24g\n");
                         ++bad;
                     }
                 }

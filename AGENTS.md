@@ -27,11 +27,12 @@ PolyStrata has no chat app of its own: the app it recommends is [Linger](https:/
 ## Installing PolyStrata for a user
 
 Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**: check the PC, pick the model by RAM, run setup non-interactively,
-start and verify the server, and connect the user's apps. Setup is `START-HERE.bat` on Windows and `./setup.sh` on
-Linux and Mac, from a git clone or the source zip of https://github.com/simplexai-labs/PolyStrata. Never expose the
-server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, PolyStrata's MCP server
-([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools. Setup does not make an unsupported model or
-backend compatible.
+start and verify the server, recommend running hardware auto-tune (`polystrata tune --fast`, or `--autotune` during
+setup for `strata-poly` models; see [docs/AUTOTUNE.md](docs/AUTOTUNE.md)), and connect the user's apps. Setup is
+`START-HERE.bat` on Windows and `./setup.sh` on Linux and Mac, from a git clone or the source zip of
+https://github.com/simplexai-labs/PolyStrata. Never expose the server beyond `127.0.0.1` without `--api-key`. As an
+alternative to shell commands, PolyStrata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps
+as tools. Setup does not make an unsupported model or backend compatible.
 
 ## Working on the code
 
@@ -59,6 +60,14 @@ backend compatible.
   instead of raw `g++ -O2`. The Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
   Setup's own tests run without a GPU or downloads:
   `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
+- **Linger launch profile & admission single source of truth (`terminal/serve/linger_profile.py`).**
+  `terminal/tools/run-qwen4.sh` and `terminal/tools/metal_poly_setup.py:recommend_linger_tier()` delegate here.
+  Pure `0-env` kernel/microarchitecture speedups need no change here (keep `env: {}` and zero hardcoded kernel env vars).
+  Update `terminal/serve/linger_profile.py` and `terminal/tests/terminal/test_linger_profile.py` whenever a change:
+  (1) adds a model architecture in `terminal/serve/models.py:BACKENDS` or new expert/PLE/KV geometry;
+  (2) adds a hardware-measured whitelist tier or changes verified tier `parallel`/`max_context`/`kv`/`dflash2_concurrent` limits;
+  (3) changes persistent VRAM/RAM overhead or memory-budget rules (`metal_balanced_budget.hpp`, CUDA default reserve); or
+  (4) adds/changes `--kv`, `--basinkv`, `--kv-block-cache`, `--ple-direct`, or server-level CLI flags/constraints.
 - **Three layers of Apple Silicon benchmarks** ([docs/M4_QUICK_BENCH.md](docs/M4_QUICK_BENCH.md)). They were made and
   checked on a 16 GB Apple M4 MacBook with Metal only; other Macs, CUDA, HIP, SYCL, Linux and Windows are not checked.
   Use the smallest layer that answers the question, and never run two 35B processes at once on a 16 GB Mac:

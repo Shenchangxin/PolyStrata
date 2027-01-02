@@ -748,6 +748,661 @@ void test_cap_floor_and_partial_ws_reserve() {
     }
 }
 
+void test_hot_rank_cold_experts_and_plan_truncation() {
+    // 1. Precedence: recent > (prior + use) > ascending expert ID.
+    {
+        constexpr int kLayer = 1;
+        constexpr int kNExpert = 8;
+        std::vector<float> recent(2 * kNExpert, 0.0f);
+        std::vector<int64_t> prior(2 * kNExpert, 0);
+        std::vector<int64_t> use(2 * kNExpert, 0);
+        const size_t base = (size_t) kLayer * (size_t) kNExpert;
+
+        // Expert 5: highest recent (3.5), low prior+use -> #1
+        recent[base + 5] = 3.5f;
+        prior[base + 5] = 1;
+        // Expert 2: recent 2.0, prior+use = 50 -> #2
+        recent[base + 2] = 2.0f;
+        prior[base + 2] = 30;
+        use[base + 2] = 20;
+        // Expert 7: recent 2.0, prior+use = 40 -> #3
+        recent[base + 7] = 2.0f;
+        prior[base + 7] = 40;
+        // Expert 6: recent 0.0, prior+use = 100 -> #4 (beats expert 4 with 100? No, tie-break 4 < 6!)
+        prior[base + 6] = 60;
+        use[base + 6] = 40;
+        // Expert 4: recent 0.0, prior+use = 100 -> #4 before expert 6 (ascending ID tie-break)
+        prior[base + 4] = 90;
+        use[base + 4] = 10;
+        // Experts 0, 1, 3: all (0.0f, 0) -> ascending ID tie-break: 0, 1, 3
+        std::vector<int> cold = {7, 3, 6, 1, 5, 4, 0, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, kLayer, kNExpert, recent, prior, use);
+        const std::vector<int> expected = {5, 2, 7, 4, 6, 0, 1, 3};
+        expect(cold == expected, "hot_rank: recent > prior+use > ascending expert ID tie-break");
+    }
+
+    // 2. Empty / short vectors, NaN recent, overflow-saturating prior+use, and invalid layer/n_expert guards.
+    {
+        std::vector<int> cold = {9, 2, 5, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, {}, {}, {});
+        expect((cold == std::vector<int>{0, 2, 5, 7, 9}), "hot_rank: empty vectors fall back to ascending ID");
+
+        // Short vectors: only indices 0..3 present; indices >= 4 treated as (0.0f, 0).
+        std::vector<float> short_recent = {0.0f, 0.0f, 1.5f};
+        std::vector<int64_t> short_prior = {0, 0, 0, 0, 0, 50};
+        std::vector<int64_t> short_use = {};
+        cold = {9, 5, 2, 0, 7};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 16, short_recent, short_prior, short_use);
+        expect((cold == std::vector<int>{2, 5, 0, 7, 9}), "hot_rank: short vectors safely treat OOB as 0");
+
+        // Invalid il < 0 or n_expert <= 0: never indexes vectors, sorts deterministically ascending.
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, -1, 8, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: il < 0 safely falls back to ascending ID");
+        cold = {4, 1, 3, 2};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 0, {99.f}, {99}, {99});
+        expect((cold == std::vector<int>{1, 2, 3, 4}), "hot_rank: n_expert <= 0 safely falls back to ascending ID");
+
+        // NaN recent treated as 0.0f and int64 overflow saturates cleanly.
+        std::vector<float> nan_recent = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f};
+        std::vector<int64_t> big_prior = {std::numeric_limits<int64_t>::max() - 5, 0, 10};
+        std::vector<int64_t> big_use = {100, 0, 0};
+        cold = {2, 0, 1};
+        sort_bulk_pin_cold_experts_by_hotness(cold, 0, 3, nan_recent, big_prior, big_use);
+        expect((cold == std::vector<int>{1, 0, 2}), "hot_rank: NaN recent treated as 0.0f and int64 prior+use saturates");
+
+        // Single-element and empty vectors are safe no-ops.
+        std::vector<int> one = {42};
+        sort_bulk_pin_cold_experts_by_hotness(one, 0, 64, {}, {}, {});
+        expect((one == std::vector<int>{42}), "hot_rank: single element unchanged");
+        std::vector<int> none;
+        sort_bulk_pin_cold_experts_by_hotness(none, 0, 64, {}, {}, {});
+        expect(none.empty(), "hot_rank: empty cold_experts safe");
+    }
+
+    // 3. End-to-end with plan_bulk_pin_mirror cap truncation: keeps hottest cold experts, packed ascending for DMA.
+    {
+        constexpr int kNExpert = 16;
+        constexpr size_t kGuStep = 8192;
+        constexpr size_t kDBytes = 4096;   // 12 KiB/expert; 4 experts = 32 KiB [gu] + 16 KiB [d] = 48 KiB
+        std::vector<float> recent(kNExpert, 0.0f);
+        std::vector<int64_t> prior(kNExpert, 0);
+        std::vector<int64_t> use(kNExpert, 0);
+        // Make high-ID cold experts {14, 11, 9, 6} the hottest; low-ID experts {0..5} stay cold (score 0).
+        recent[14] = 5.0f;
+        prior[11] = 500;
+        prior[9] = 300;
+        use[6] = 200;
+
+        BulkPinLayerInput in{};
+        in.il = 0;
+        in.gu_step = kGuStep;
+        in.d_bytes = kDBytes;
+        for (int e = 0; e < kNExpert; ++e) in.cold_experts.push_back(e);
+        sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, 0, kNExpert, recent, prior, use);
+
+        // Cap of 48 KiB fits exactly 4 experts out of 16.
+        const BulkPinPlan plan = plan_bulk_pin_mirror({in}, 48 * 1024, 4, 4096);
+        verify_plan_invariants(plan, 48 * 1024, 4, 4096, "hot_rank truncated plan invariants");
+        expect(plan.layers.size() == 1 && plan.n_cold_included == 4, "hot_rank truncated plan: 4 hottest cold experts fit");
+        const std::vector<int> exp_selected = {6, 9, 11, 14};
+        expect(plan.layers[0].experts == exp_selected,
+               "hot_rank truncated plan: retains hottest {14,11,9,6} and sorts ascending {6,9,11,14} for DMA coalescing");
+    }
+}
+
+void test_direct_bulk_swap_budget_and_unpinned_cap() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kSlotIQ3S = size_t(1310720);    // 1.25 MiB -> 36 MiB / 1.25 MiB = 28
+    constexpr size_t kSlotIQ3SAvg = size_t(1321205); // ~1.26 MiB avg (1x 1.69 MiB Q4_K + 37x 1.25 MiB IQ3_S) -> 28
+    constexpr size_t kSlotUDQ4Avg = size_t(2055209); // ~1.96 MiB avg -> 18
+    constexpr size_t kSlotUDQ4 = 2 * kMiB;           // 2.00 MiB -> 36 MiB / 2.00 MiB = 18
+
+    // OFF returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, false) == 17, "budget OFF: returns base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, false) == 17, "budget OFF UD-Q4: returns base_swaps");
+
+    // Non-positive base_swaps or avg_slot_bytes == 0 returns base_swaps unchanged.
+    expect(resolve_direct_bulk_swap_budget(0, kSlotIQ3S, true) == 0, "budget base=0: returns 0");
+    expect(resolve_direct_bulk_swap_budget(-1, kSlotIQ3S, true) == -1, "budget base=-1: returns -1");
+    expect(resolve_direct_bulk_swap_budget(17, 0, true) == 17, "budget avg_slot_bytes=0: returns base_swaps");
+
+    // Target 36 MiB draft-window byte budget using avg_slot_bytes (immune to Layer-0 Q4_K outlier).
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3S, true) == 28, "budget 1.25 MiB IQ3_S: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotIQ3SAvg, true) == 28, "budget 1.26 MiB IQ3_S avg: expands 17 -> 28");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4Avg, true) == 18, "budget 1.96 MiB UD-Q4 avg: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, kSlotUDQ4, true) == 18, "budget 2.0 MiB UD-Q4: expands 17 -> 18");
+    expect(resolve_direct_bulk_swap_budget(17, 4 * kMiB, true) == 17, "budget 4.0 MiB: never shrinks below base_swaps");
+    expect(resolve_direct_bulk_swap_budget(17, 256 * 1024, true) == 28, "budget tiny slot: caps at 28");
+
+    // base_swaps > 28 preserved unchanged (e.g. high-BW PCIe or TRIM_STACK=0).
+    expect(resolve_direct_bulk_swap_budget(64, kSlotIQ3S, true) == 64, "budget base=64 > 28: preserved");
+    expect(resolve_direct_bulk_swap_budget(32, kSlotUDQ4, true) == 32, "budget base=32 > 28: preserved");
+
+    // resolve_direct_bulk_unpinned_cap: normal vs expanded budget.
+    expect(resolve_direct_bulk_unpinned_cap(17, 17) == 17, "unpinned_cap normal (17, 17) -> 17");
+    expect(resolve_direct_bulk_unpinned_cap(17, 10) == 10, "unpinned_cap below base (17, 10) -> 10");
+    expect(resolve_direct_bulk_unpinned_cap(0, 28) == 28, "unpinned_cap explicit/unset base (0, 28) -> 28");
+    expect(resolve_direct_bulk_unpinned_cap(17, 28) == 8, "unpinned_cap expanded IQ3_S (17, 28) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(17, 18) == 8, "unpinned_cap expanded UD-Q4 (17, 18) -> 8");
+    expect(resolve_direct_bulk_unpinned_cap(4, 28) == 4, "unpinned_cap small base expanded (4, 28) -> 4");
+    expect(resolve_direct_bulk_unpinned_cap(17, 0) == 0, "unpinned_cap eff=0 -> 0");
+    expect(resolve_direct_bulk_unpinned_cap(17, -1) == 0, "unpinned_cap eff<0 -> 0");
+}
+
+void test_resolve_swap_rank_thresholds() {
+    // 1. OFF or keep <= 0 / >= 1 / NaN returns exact legacy {base_swap_min, 1.0f}.
+    {
+        const SwapRankThresholds off = resolve_swap_rank_thresholds(2.0f, 0.95f, false);
+        expect(off.swap_min == 2.0f && off.once_min == 1.0f, "thresholds OFF: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k1 = resolve_swap_rank_thresholds(2.0f, 1.0f, true);
+        expect(k1.swap_min == 2.0f && k1.once_min == 1.0f, "thresholds keep=1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kgt1 = resolve_swap_rank_thresholds(2.0f, 1.05f, true);
+        expect(kgt1.swap_min == 2.0f && kgt1.once_min == 1.0f, "thresholds keep>1.0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds k0 = resolve_swap_rank_thresholds(2.0f, 0.0f, true);
+        expect(k0.swap_min == 2.0f && k0.once_min == 1.0f, "thresholds keep=0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds kneg = resolve_swap_rank_thresholds(2.0f, -0.5f, true);
+        expect(kneg.swap_min == 2.0f && kneg.once_min == 1.0f, "thresholds keep<0: legacy {2.0, 1.0}");
+
+        const SwapRankThresholds knan =
+            resolve_swap_rank_thresholds(2.0f, std::numeric_limits<float>::quiet_NaN(), true);
+        expect(knan.swap_min == 2.0f && knan.once_min == 1.0f, "thresholds keep=NaN: legacy {2.0, 1.0}");
+    }
+
+    // 2. Active on decode steps written in {3, 4, 8} with swap_half = 64.
+    for (int written : {3, 4, 8}) {
+        const float keep = std::exp2(-(float) written / 64.0f);
+        const SwapRankThresholds thr = resolve_swap_rank_thresholds(2.0f, keep, true);
+
+        // 2-use miss in a single step -> decayed score is 2.0f * keep -> MUST enter Phase 1 (cand).
+        const float two_use = 2.0f * keep;
+        expect(two_use >= thr.swap_min, "thresholds: 2*keep enters Phase 1");
+        // Even 1 ULP below 2.0f * keep survives kEps = 1 - 1e-5f rounding guard.
+        expect(std::nextafter(two_use, 0.0f) >= thr.swap_min, "thresholds: 1-ULP below 2*keep enters Phase 1");
+        // Clearly below 2*keep does not enter Phase 1.
+        expect(1.999f * keep < thr.swap_min, "thresholds: 1.999*keep stays below Phase 1");
+
+        // Cross-step 2-hit (e.g. 1.98*keep or (keep + 1.0f)*keep) -> enters Phase 2 (once).
+        expect(1.98f * keep >= thr.once_min, "thresholds: 1.98*keep enters Phase 2");
+        expect((keep + 1.0f) * keep >= thr.once_min, "thresholds: (keep+1)*keep enters Phase 2");
+        expect(std::nextafter(1.5f * keep, 0.0f) >= thr.once_min, "thresholds: 1-ULP below 1.5*keep enters Phase 2");
+        expect(1.499f * keep < thr.once_min, "thresholds: 1.499*keep stays below Phase 2");
+
+        // 1-use noise miss -> decayed score is 1.0f * keep -> MUST stay strictly below Phase 2.
+        expect(1.0f * keep < thr.once_min, "thresholds: 1*keep noise rejected from Phase 2");
+    }
+}
+
+void test_cuda_agg_loan_bytes_and_mirror_plan() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr size_t kGiB = size_t(1) << 30;
+    constexpr int kWinOuter = 20480;
+    constexpr int kMaxRows = 1024;
+    constexpr int kNEmbd = 2048;
+    constexpr int kTailFloats = 4;
+    constexpr int kNUsed = 8;
+    constexpr int kNExpert = 256;
+    constexpr int kRrCap = kMaxRows * kNUsed;
+    constexpr size_t kXqRowBytes = (kNEmbd / 32) * 36;   // Q8_1 block size = 36 B per 32 floats
+    constexpr size_t kXqBytes20k = static_cast<size_t>(kWinOuter) * kXqRowBytes;
+    constexpr size_t kPartFloats = static_cast<size_t>(4) * kMaxRows * kNEmbd;  // 4 streams * 1024 * 2048 (32 MiB)
+
+    // 1. Disabled / all_cached / split / invalid dims return strictly 0 (zero behavior change).
+    expect(bulk_pin_cuda_agg_loan_bytes(false, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan OFF -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, true, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan all_cached -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, true, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan split -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, 0, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan max_rows=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, 0, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_embd=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, 0,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_used=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        0, kRrCap, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan n_expert=0 -> 0");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, 0, kXqBytes20k, kPartFloats, true) == 0,
+           "agg_loan rr_cap=0 -> 0");
+
+    // 2. Exact parity with compute_cuda_agg_vram_layout() (+ optional save_snap) on Qwen4 UD-Q4_K_XL geometry.
+    const CudaAggVramLayout ref_wo_no_xn = compute_cuda_agg_vram_layout(
+        kWinOuter, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes20k,
+        /*single_window=*/false, /*max_win_packs=*/20, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/false);
+    const size_t got_wo_no_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/false);
+    const size_t got_wo_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true);
+    expect(got_wo_no_snap == ref_wo_no_xn.total_bytes,
+           "agg_loan win_outer=20480 (!defer_save, !xn) matches compute_cuda_agg_vram_layout");
+    expect(got_wo_snap == ref_wo_no_xn.total_bytes + kCudaAggSaveSnapTotalBytes,
+           "agg_loan win_outer=20480 (defer_save) adds exact kCudaAggSaveSnapTotalBytes");
+    expect(got_wo_snap > 750 * kMiB && got_wo_snap < 860 * kMiB,
+           "agg_loan win_outer=20480 (!xn, defer_save) sits in ~750-860 MiB range");
+
+    // With need_xn_buf=true (non-direct-quant K-quant models like UD-Q4_K_XL): adds +160 MiB xn buffer.
+    const CudaAggVramLayout ref_wo_xn = compute_cuda_agg_vram_layout(
+        kWinOuter, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes20k,
+        /*single_window=*/false, /*max_win_packs=*/20, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/true);
+    const size_t got_wo_xn_snap = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u, /*need_xn_buf=*/true);
+    expect(got_wo_xn_snap == ref_wo_xn.total_bytes + kCudaAggSaveSnapTotalBytes,
+           "agg_loan win_outer=20480 (need_xn_buf=true, defer_save) matches compute_cuda_agg_vram_layout + snap");
+    expect(got_wo_xn_snap - got_wo_snap == static_cast<size_t>(kWinOuter) * kNEmbd * sizeof(float),
+           "agg_loan need_xn_buf adds exact win_outer * n_embd * 4 bytes");
+
+    // Non-win_outer (win_outer_cap=0): falls back to 4096-token 6-slot ring layout.
+    constexpr size_t kXqBytes4k = static_cast<size_t>(kCudaAggMaxWindow) * kXqRowBytes;
+    const CudaAggVramLayout ref_ring = compute_cuda_agg_vram_layout(
+        kCudaAggMaxWindow, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes4k,
+        /*single_window=*/false, kCudaAggMaxPacksPerWin, kPartFloats, /*win_outer=*/false, /*need_xn_buf=*/false);
+    const size_t got_ring = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, /*win_outer_cap=*/0, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes4k, kPartFloats, /*defer_save=*/false);
+    expect(got_ring == ref_ring.total_bytes, "agg_loan win_outer_cap=0 matches 4096-token 6-slot ring layout");
+
+    // Small win_outer_cap=2048 (2 packs -> 0 extra_r_slots).
+    constexpr size_t kXqBytes2k = static_cast<size_t>(2048) * kXqRowBytes;
+    const CudaAggVramLayout ref_2k = compute_cuda_agg_vram_layout(
+        2048, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap, 128u, kXqBytes2k,
+        /*single_window=*/false, /*max_win_packs=*/2, kPartFloats, /*win_outer=*/true, /*need_xn_buf=*/false);
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, 2048, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes2k, kPartFloats, false) == ref_2k.total_bytes,
+           "agg_loan win_outer_cap=2048 matches 2-pack layout (0 extra_r_slots)");
+
+    // Transient 8 MiB wup_cache_bytes: included when win_outer=true, ignored when win_outer=false,
+    // and saturates cleanly alongside defer_save=true.
+    constexpr size_t kWup8MiB = CudaAggWupCache::total_needed_bytes(8192, 256);
+    const size_t got_wo_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/false, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_wo_wup == got_wo_no_snap + kWup8MiB,
+           "agg_loan win_outer=true adds exact 8 MiB wup_cache_bytes");
+    const size_t got_wo_snap_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_wo_snap_wup == got_wo_snap + kWup8MiB,
+           "agg_loan win_outer=true + defer_save=true adds exact 8 MiB wup_cache_bytes");
+    const size_t got_ring_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, /*win_outer_cap=*/0, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes4k, kPartFloats, /*defer_save=*/false, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_ring_wup == got_ring,
+           "agg_loan win_outer=false ignores wup_cache_bytes (0 B added)");
+
+    // 3. Overflow safety: adversarial SIZE_MAX inputs saturate cleanly without wrapping.
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kMaxSz, kPartFloats, true) == kMaxSz,
+           "agg_loan overflow xq_bytes=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kMaxSz, true) == kMaxSz,
+           "agg_loan overflow part_floats=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, true, kMaxSz, true) == kMaxSz,
+           "agg_loan overflow ids_tail=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u,
+                                        /*need_xn_buf=*/false, kMaxSz - 512u) == kMaxSz,
+           "agg_loan overflow defer_save + wup_cache_bytes saturates cleanly");
+
+    // 4. Tight host RAM cap_bytes truncation: adding cuda_agg lent experts NEVER exceeds cap_bytes.
+    {
+        constexpr int kLayers = 40;
+        constexpr size_t kGuStep = 1310720;   // 1.25 MiB
+        constexpr size_t kDBytes = 655360;    // 0.625 MiB (1.875 MiB/expert)
+        // Cold: 20/layer = 800 experts (~1.5 GiB). Lent (stage + agg loan): 20/layer = 800 experts (~1.5 GiB).
+        std::vector<BulkPinLayerInput> inputs;
+        inputs.reserve(kLayers);
+        for (int il = 0; il < kLayers; ++il) {
+            BulkPinLayerInput in{};
+            in.il = il;
+            in.gu_step = kGuStep;
+            in.d_bytes = kDBytes;
+            for (int e = 0; e < 20; ++e) in.cold_experts.push_back(e);
+            for (int e = 20; e < 40; ++e) in.lent_experts.push_back(e);
+            inputs.push_back(std::move(in));
+        }
+        // High-RAM Linux cap (8 GiB): includes 100% cold + 100% lent (incl. cuda_agg loan experts).
+        const BulkPinPlan hi_plan = plan_bulk_pin_mirror(inputs, 8 * kGiB, 8, 4096);
+        verify_plan_invariants(hi_plan, 8 * kGiB, 8, 4096, "agg_loan high-RAM plan invariants");
+        expect(hi_plan.n_cold_included == 800 && hi_plan.n_lent_included == 800,
+               "agg_loan high-RAM: includes all cold + all lent experts");
+
+        // Tight-RAM cap (2 GiB): keeps 100% cold (~1.5 GiB) and safely truncates lent to remaining ~0.5 GiB.
+        const BulkPinPlan tight_plan = plan_bulk_pin_mirror(inputs, 2 * kGiB, 8, 4096);
+        verify_plan_invariants(tight_plan, 2 * kGiB, 8, 4096, "agg_loan tight-RAM plan invariants");
+        expect(tight_plan.total_bytes <= 2 * kGiB, "agg_loan tight-RAM: strictly <= cap_bytes");
+        expect(tight_plan.n_cold_included == 800, "agg_loan tight-RAM: 100% cold preserved before lent");
+        expect(tight_plan.n_lent_included > 0 && tight_plan.n_lent_included < 800,
+               "agg_loan tight-RAM: lent experts truncated safely within headroom");
+    }
+}
+
+void test_win_tiered_cold_cache_cap_and_mapper_policy() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;    // 31.3 GiB Windows host (32 GiB class)
+    constexpr uint64_t kAvail21G = uint64_t(21) * kGiB;       // plenty of headroom above 8.5 GiB partial reserve
+    constexpr uint64_t kOutside10G = uint64_t(10) * kGiB;     // exact 10 GiB threshold (does NOT trigger)
+    constexpr uint64_t kOutside10G1 = kOutside10G + 1;        // 10 GiB + 1 B (triggers 10.0 GiB cap)
+    constexpr uint64_t kOutsideUDQ4 = uint64_t(17408) * kMiB; // ~17.0 GiB outside VRAM (UD-Q4_K_XL)
+    const uint64_t pct27_31_3 = (kWin31_3G / 100) * 27 + ((kWin31_3G % 100) * 27) / 100;
+
+    // 1. Exact 10 GiB boundary: outside_bytes == 10 GiB stays at baseline 27% (~8.45 GiB),
+    //    while outside_bytes == 10 GiB + 1 lifts cap to 10.0 GiB (10240 MiB).
+    const size_t at_10g = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutside10G,
+                                                        /*win_tiered_cold_cache=*/true);
+    expect(at_10g == (size_t) pct27_31_3, "tiered_cold: outside == 10 GiB stays at baseline 27% (~8.45 GiB)");
+    const size_t over_10g = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutside10G1,
+                                                          /*win_tiered_cold_cache=*/true);
+    expect(over_10g == 10240 * kMiB, "tiered_cold: outside == 10 GiB + 1 lifts 31.3 GiB Win cap to 10.0 GiB");
+    const size_t udq4_31_3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                           /*win_tiered_cold_cache=*/true);
+    expect(udq4_31_3 == 10240 * kMiB, "tiered_cold: 31.3 GiB Win + UD-Q4_K_XL (17 GiB outside) -> 10.0 GiB");
+
+    // 2. Host RAM threshold: 16 GiB (and 27.9 GiB) do NOT trigger; 28 GiB triggers 34% (9.52 GiB < 10 GiB).
+    const uint64_t pct27_16g = (16 * kGiB / 100) * 27 + ((16 * kGiB % 100) * 27) / 100;
+    const size_t win16_tiered = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 14 * kGiB, false, true, 0, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(win16_tiered == (size_t) pct27_16g, "tiered_cold: 16 GiB Win does NOT trigger (stays at 27%)");
+    const uint64_t ram_27_9 = (uint64_t(28) << 30) - 1;
+    const uint64_t pct27_27_9 = (ram_27_9 / 100) * 27 + ((ram_27_9 % 100) * 27) / 100;
+    const size_t win27_9 = bulk_pin_mirror_cap_bytes_for(ram_27_9, 22 * kGiB, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                         /*win_tiered_cold_cache=*/true);
+    expect(win27_9 == (size_t) pct27_27_9, "tiered_cold: < 28 GiB RAM does NOT trigger (stays at 27%)");
+    const uint64_t pct34_28g = (28 * kGiB / 100) * 34 + ((28 * kGiB % 100) * 34) / 100;
+    const size_t win28 = bulk_pin_mirror_cap_bytes_for(28 * kGiB, 22 * kGiB, false, true, 0, 3 * kGiB, kOutsideUDQ4,
+                                                       /*win_tiered_cold_cache=*/true);
+    expect(win28 == (size_t) pct34_28g && win28 > 8704 * kMiB && win28 < 10240 * kMiB,
+           "tiered_cold: exact 28 GiB RAM triggers 34% (~9.52 GiB < 10.0 GiB hard cap)");
+
+    // 3. ple_direct == true stays active under win_tiered_cold_cache (sm120-8g-wddm-32g) so oversize
+    //    checkpoints retain the 10.0 GiB DirectIO bulk_pin cap, while win_tiered_cold_cache=false stays at 27%.
+    const size_t ple_on = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, /*ple_direct=*/true, true, 0, 3 * kGiB,
+                                                        kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(ple_on == 10240 * kMiB, "tiered_cold: ple_direct == true lifts 31.3 GiB Win oversize cap to 10.0 GiB");
+    const size_t ple_on_off = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, /*ple_direct=*/true, true, 0,
+                                                            3 * kGiB, kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(ple_on_off == (size_t) pct27_31_3,
+           "tiered_cold=false + ple_direct=true stays byte-identical to baseline 27% (~8.45 GiB)");
+
+    // 4. win_tiered_cold_cache == false (STRATA_CUDA_AUTOTUNE=0 / STRATA_POLY_WIN_DIRECT=0) rolls back cleanly.
+    const size_t autotune_off = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(autotune_off == (size_t) pct27_31_3, "tiered_cold=false: strictly rolls back to baseline 27% (~8.45 GiB)");
+    const size_t win32_off = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 24 * kGiB, false, true, 0, 3 * kGiB,
+                                                           kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(win32_off == 8704 * kMiB, "tiered_cold=false on 32 GiB Win: strictly rolls back to 8.5 GiB");
+
+    // 5. Tight avail_ram_bytes / Pole 4 clamping preserves reserve + partial_reserve safety.
+    //    floor=3.0 GiB -> reserve=6.5 GiB, partial_reserve=8.5 GiB.
+    const size_t tight_16_3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, uint64_t(16691) * kMiB, false, true, 0, 3 * kGiB,
+                                                            kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_16_3 == (size_t) (uint64_t(16691) * kMiB - uint64_t(8704) * kMiB),
+           "tiered_cold Pole 4 (16.3 GiB avail, 3G floor): clamps to avail - 8.5 GiB (~7.8 GiB)");
+    const size_t tight_14 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 14 * kGiB, false, true, 0, 3 * kGiB,
+                                                          kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_14 == (size_t) (14 * kGiB - uint64_t(8704) * kMiB),
+           "tiered_cold tight (14 GiB avail, 3G floor): clamps to 5.5 GiB");
+    const size_t tight_8 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 8 * kGiB, false, true, 0, 3 * kGiB,
+                                                         kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(tight_8 == 0, "tiered_cold starved (8 GiB avail <= 8.5 GiB partial reserve): clamps to 0");
+    // avail_headroom clamp before partial_reserve (floor=0 -> reserve=6.0 GiB, partial_reserve=8.0 GiB).
+    const size_t tight_no_floor = bulk_pin_mirror_cap_bytes_for(kWin31_3G, 16 * kGiB, false, true, 0, 0, kOutsideUDQ4,
+                                                                /*win_tiered_cold_cache=*/true);
+    expect(tight_no_floor == 8 * kGiB, "tiered_cold (16 GiB avail, floor=0): clamps to avail - 8.0 GiB = 8.0 GiB");
+
+    // 6. Non-Windows (Linux) and explicit override_mib stay completely unaffected.
+    const size_t linux_cap = bulk_pin_mirror_cap_bytes_for(64 * kGiB, 30 * kGiB, false, false, 0, 3 * kGiB,
+                                                           kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(linux_cap == 15 * kGiB, "tiered_cold: Linux cap ignores Windows tiered_cold flag");
+    const size_t override_cap = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 6144, 3 * kGiB,
+                                                              kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
+    expect(override_cap == 6144 * kMiB, "tiered_cold: explicit override_mib wins");
+
+    // 7. is_win_tiered_oversize_bulk_pin: direct unit tests on single-source-of-truth predicate.
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutside10G, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: outside == 10 GiB -> false");
+    expect(is_win_tiered_oversize_bulk_pin(true, false, kOutside10G1, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: outside == 10 GiB + 1 -> true");
+    expect(is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, 28 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: total_ram == 28 GiB -> true");
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, (uint64_t(28) << 30) - 1),
+           "is_win_tiered_oversize_bulk_pin: total_ram < 28 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, 16 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: total_ram == 16 GiB -> false");
+    expect(is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with win_tiered && outside > 10G && ram >= 28G -> true");
+    expect(is_win_tiered_oversize_bulk_pin(true, true, kOutside10G1, 28 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true at exact 10G+1 & 28G RAM -> true");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutside10G, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with outside == 10 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, (uint64_t(28) << 30) - 1),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with total_ram < 28 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, 16 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with total_ram == 16 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(false, true, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with win_tiered_cold_cache == false -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(false, false, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: win_tiered_cold_cache == false -> false");
+
+    // 8. should_skip_bulk_pin_cold_mapper: all 4 boolean combinations.
+    expect(!should_skip_bulk_pin_cold_mapper(false, false), "skip_cold_mapper(false, false) -> false");
+    expect(!should_skip_bulk_pin_cold_mapper(false, true), "skip_cold_mapper(false, true) -> false");
+    expect(should_skip_bulk_pin_cold_mapper(true, false), "skip_cold_mapper(true, false) -> true");
+    expect(!should_skip_bulk_pin_cold_mapper(true, true), "skip_cold_mapper(true, true) -> false (--lock-experts preserved)");
+}
+
+void test_win_tiered_ple_direct_floor_reserve() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;
+    constexpr uint64_t kFloor2_5G = uint64_t(2560) * kMiB;     // 2.5 GiB host_min_free_bytes
+    constexpr uint64_t kFloor3_0G = uint64_t(3) * kGiB;        // 3.0 GiB soft floor (HostRamPressurePolicy(2560 MiB).soft_floor_bytes())
+    constexpr uint64_t kOutside6_37G = uint64_t(6523) * kMiB;  // ~6.37 GiB outside VRAM (fits full cold + lent)
+    constexpr uint64_t kOutside12_3G = uint64_t(12595) * kMiB; // ~12.3 GiB outside VRAM (partial pin)
+
+    // 1. sm120-8g-wddm-32g (win_tiered_cold_cache=true, ple_direct=true, host_min_free=2.5 GiB):
+    //    conv_vision_reserve = 1.5 GiB -> floor_reserve = 4.0 GiB == base_reserve (no double-shadow!).
+    for (uint64_t total_ram : {32 * kGiB, kWin31_3G}) {
+        // avail=12 GiB, outside=6.37 GiB -> avail - 4.0 GiB = 8.0 GiB (>= 6.37 GiB, 0 partial penalty).
+        const size_t full_fit = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(full_fit == 8 * kGiB && full_fit >= kOutside6_37G,
+               "sm120-8g ple_direct (avail=12G, floor=2.5G, outside=6.37G): cap == 8.0 GiB with 0 partial penalty");
+
+        // avail=12 GiB, outside=12.3 GiB -> partial_reserve = 4.0 + 2.0 = 6.0 GiB -> avail - 6.0 = 6.0 GiB.
+        const size_t partial_12g = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(partial_12g == 6 * kGiB,
+               "sm120-8g ple_direct (avail=12G, floor=2.5G, outside=12.3G): cap == 6.0 GiB (avail - 6 GiB)");
+
+        // Production 3.0 GiB soft floor (floor_reserve = 3.0 + 1.5 = 4.5 GiB > base_reserve 4.0 GiB):
+        // uniquely pins kWinPleDirectConvVisionReserve == 1536 MiB.
+        const size_t full_fit_f3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(full_fit_f3 == 7680 * kMiB && full_fit_f3 >= kOutside6_37G,
+               "sm120-8g ple_direct (avail=12G, floor=3.0G, outside=6.37G): cap == 7.5 GiB (12 - (3.0 + 1.5))");
+
+        const size_t partial_f3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(partial_f3 == 5632 * kMiB,
+               "sm120-8g ple_direct (avail=12G, floor=3.0G, outside=12.3G): cap == 5.5 GiB (12 - (3.0 + 1.5 + 2.0))");
+
+        // Low avail=8 GiB scales down cleanly to 2.0 GiB (8.0 - 6.0 GiB partial_reserve).
+        const size_t low_avail_12_3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 8 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(low_avail_12_3 == 2 * kGiB,
+               "sm120-8g ple_direct (avail=8G, floor=2.5G, outside=12.3G): scales down to 2.0 GiB");
+        const size_t low_avail_6_37 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 8 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(low_avail_6_37 == 2 * kGiB,
+               "sm120-8g ple_direct (avail=8G, floor=2.5G, outside=6.37G): partial penalty scales down to 2.0 GiB");
+
+        // Starvation & saturation safety.
+        expect(bulk_pin_mirror_cap_bytes_for(total_ram, 5 * kGiB, true, true, 0, kFloor2_5G, kOutside12_3G, true) == 0,
+               "sm120-8g ple_direct (avail=5G < 6G partial_reserve): clamps cleanly to 0");
+        expect(bulk_pin_mirror_cap_bytes_for(total_ram, 12 * kGiB, true, true, 0, UINT64_MAX, kOutside6_37G, true) == 0,
+               "sm120-8g ple_direct UINT64_MAX floor saturates cleanly to 0");
+    }
+
+    // 2. Strict byte-identical isolation for win_tiered_cold_cache=false (e.g. 4060 Ti / sm89-16g / 16G / AUTOTUNE=0)
+    //    and for ple_direct=false (non-PLE models like MiniCPM-o 5.5 or mmap PLE):
+    //    conv_vision_reserve stays 3.5 GiB -> floor_reserve = floor + 3.5 GiB, partial_reserve = reserve + 2.0 GiB.
+    {
+        const size_t non_tiered_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_6_37 == 4 * kGiB,
+               "win_tiered_cold_cache=false + ple_direct=true stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        const size_t non_tiered_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_12_3 == 4 * kGiB,
+               "win_tiered_cold_cache=false + ple_direct=true oversize stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        // Contrast at production 3.0 GiB soft floor (reserve = 3.0 + 3.5 = 6.5 GiB, partial_reserve = 8.5 GiB):
+        // outside=0 (or <=5.5 GiB) -> 12 - 6.5 = 5.5 GiB; outside=6.37 GiB (>5.5 GiB) & 12.3 GiB -> 12 - 8.5 = 3.5 GiB.
+        const size_t non_tiered_f3_fit = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, 0,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_fit == 5632 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=0): cap == 5.5 GiB (12 - 6.5)");
+        const size_t non_tiered_f3_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_6_37 == 3584 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=6.37G > 5.5G): partial cap == 3.5 GiB (12 - 8.5)");
+        const size_t non_tiered_f3_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_12_3 == 3584 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=12.3G): partial cap == 3.5 GiB (12 - 8.5)");
+
+        const size_t mmap_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(mmap_6_37 == 4 * kGiB,
+               "ple_direct=false + win_tiered_cold_cache=true (non-PLE / mmap) stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        const size_t mmap_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(mmap_12_3 == 4 * kGiB,
+               "ple_direct=false + win_tiered_cold_cache=true oversize stays byte-identical (12 - 8 = 4.0 GiB)");
+    }
+}
+
+void test_bulk_pin_kv_growth_margin_bytes() {
+    constexpr size_t kMiB = size_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr size_t kCap = 640 * kMiB;
+
+    // Disabled / all_cached / split / RAM < 48 GiB / invalid dims -> 0.
+    expect(bulk_pin_kv_growth_margin_bytes(false, true, false, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: !bulk_pin_cuda_agg_loan -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, false, false, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: !cuda_moe_agg_on -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, true, false, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: all_cached -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, true, 65536, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: split -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 48 * kGiB - 1) == 0,
+           "kv_margin: RAM 48G-1 -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 32 * kGiB) == 0,
+           "kv_margin: RAM 32G -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 0, 40 * kMiB, 64 * kGiB) == 0,
+           "kv_margin: max_context=0 -> 0");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 0, 64 * kGiB) == 0,
+           "kv_margin: kv_step_b=0 -> 0");
+
+    // Exact 48 GiB boundary and scaling up to min(max_context, 65536), capped at 640 MiB.
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 16384, 40 * kMiB, 48 * kGiB) == 160 * kMiB,
+           "kv_margin: 16K ctx @ 40 MiB/4K step -> 160 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 40 * kMiB, 48 * kGiB) == kCap,
+           "kv_margin: 64K ctx @ 40 MiB/4K step -> 640 MiB cap");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 262144, 24 * kMiB, 64 * kGiB) == 384 * kMiB,
+           "kv_margin: 256K ctx clamps token horizon to 65536 (16 * 24 = 384 MiB)");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 131072, 64 * kMiB, 64 * kGiB) == kCap,
+           "kv_margin: 128K ctx @ 64 MiB/4K step capped at 640 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, 20 * kMiB, 64 * kGiB, 1024) == kCap,
+           "kv_margin: batch kv_grow=1024 capped at 640 MiB");
+    expect(bulk_pin_kv_growth_margin_bytes(true, true, false, false, 65536, std::numeric_limits<size_t>::max(),
+                                           64 * kGiB) == kCap,
+           "kv_margin: SIZE_MAX kv_step_b saturates cleanly to 640 MiB");
+
+    // Verify kept_lent_bytes_out tracks exact pinned lent-expert bytes (excluding cold bytes) and clears on reset.
+    {
+        BulkPinLayerInput l0{};
+        l0.il = 0;
+        l0.gu_step = 2 * kMiB;
+        l0.d_bytes = 1 * kMiB;
+        for (int e = 0; e < 5; ++e) l0.cold_experts.push_back(e);
+        for (int e = 5; e < 9; ++e) l0.lent_experts.push_back(e);  // 4 lent * 3 MiB = 12 MiB
+        const BulkPinPlan p = plan_bulk_pin_mirror({l0}, 1 * kGiB, 8, 4096);
+        size_t kc = 0, kl = 0, us = 0, kl_bytes = 0;
+        plan_bulk_pin_keep_prefix(p, p.slabs.size(), kc, kl, &us, &kl_bytes);
+        expect(kc == 5 && kl == 4 && kl_bytes == 12 * kMiB,
+               "keep_prefix kept_lent_bytes_out counts exact lent bytes (excluding cold bytes)");
+        size_t kc0 = 0, kl0 = 0, us0 = 0, kl_bytes0 = 999;
+        plan_bulk_pin_keep_prefix(p, 0, kc0, kl0, &us0, &kl_bytes0);
+        expect(kl_bytes0 == 0, "keep_prefix with 0 slabs resets kept_lent_bytes_out to 0");
+
+        BulkPinMirror m{};
+        m.total_bytes = 27 * kMiB;
+        m.lent_bytes = kl_bytes;
+        m.clear_metadata();
+        expect(m.total_bytes == 0 && m.lent_bytes == 0, "BulkPinMirror::clear_metadata resets lent_bytes");
+    }
+}
+
+void test_no_ple_table_exemption_cap() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin32G = uint64_t(32) * kGiB;
+    constexpr uint64_t kAvail15G = uint64_t(15) * kGiB;
+    constexpr uint64_t kFloor2_5G = uint64_t(2560) * kMiB;
+    constexpr uint64_t kOutside11_5G = uint64_t(11776) * kMiB;  // ~11.5 GiB outside VRAM (e.g. MiniCPM-o 5.5 on 8G GPU)
+
+    auto cap_for_model = [&](bool ple_direct, bool has_ple_table) {
+        const bool ple_unmapped = ple_direct || !has_ple_table;
+        return bulk_pin_mirror_cap_bytes_for(kWin32G, kAvail15G, ple_unmapped, /*is_windows=*/true, 0,
+                                             kFloor2_5G, kOutside11_5G, /*win_tiered_cold_cache=*/true);
+    };
+
+    // Mapped PLE (Qwen4 without --ple-direct): stays at conservative reserve (floor 2.5 + 3.5 + 2.0 = 8.0 GiB -> 7.0 GiB).
+    const size_t qwen4_mapped = cap_for_model(/*ple_direct=*/false, /*has_ple_table=*/true);
+    expect(qwen4_mapped == 7 * kGiB, "no-PLE exemption: mapped PLE (has_ple_table=true, ple_direct=false) unchanged at 7 GiB");
+
+    // No PLE table (MiniCPM-o 5.5 / qwen35moe): 0 B PLE host RAM -> matches --ple-direct reserve (floor 2.5 + 1.5 + 2.0 = 6.0 GiB -> 9.0 GiB).
+    const size_t no_ple = cap_for_model(/*ple_direct=*/false, /*has_ple_table=*/false);
+    const size_t qwen4_direct = cap_for_model(/*ple_direct=*/true, /*has_ple_table=*/true);
+    expect(no_ple == 9 * kGiB && no_ple == qwen4_direct,
+           "no-PLE exemption: !has_ple_table matches ple_direct (9.0 GiB vs 7.0 GiB mapped PLE)");
+}
+
 }   // namespace
 
 int main() {
@@ -759,6 +1414,14 @@ int main() {
     test_cap_and_env();
     test_plan_max_slabs_8_and_keep_prefix();
     test_cap_floor_and_partial_ws_reserve();
+    test_hot_rank_cold_experts_and_plan_truncation();
+    test_direct_bulk_swap_budget_and_unpinned_cap();
+    test_resolve_swap_rank_thresholds();
+    test_cuda_agg_loan_bytes_and_mirror_plan();
+    test_win_tiered_cold_cache_cap_and_mapper_policy();
+    test_win_tiered_ple_direct_floor_reserve();
+    test_bulk_pin_kv_growth_margin_bytes();
+    test_no_ple_table_exemption_cap();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

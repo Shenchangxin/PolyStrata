@@ -17,6 +17,7 @@ pass --clean to force a clean compile, or --reuse-engine-from to reuse verified 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -147,6 +148,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--clean", action="store_true", help="wipe family build folders before compiling")
     ap.add_argument("--minimal-upstream", action=argparse.BooleanOptionalAction, default=True,
                     help="build strata-poly against minimal upstream kernels (default: on)")
+    ap.add_argument("--hip-offload-compress", action=argparse.BooleanOptionalAction, default=True,
+                    help="enable -DSTRATA_POLY_HIP_OFFLOAD_COMPRESS=ON for HIP builds (default: on; compiler auto-probes support)")
     ap.add_argument("--jobs", type=int, default=None, help="Ninja parallel build jobs (-j); defaults to logical CPU count")
     ap.add_argument("--hip-parallel-jobs", type=int, default=None,
                     help="clang++ -parallel-jobs=N for multi-arch HIP targets (0 disables; default: auto)")
@@ -160,6 +163,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="fail instead of falling back to compiling when --reuse-engine-from does not match")
     ap.add_argument("--zip-level", type=int, default=1,
                     help="DEFLATE compression level 1..9 for output family zips (default: 1)")
+    ap.add_argument("--vision-cpu", type=Path, default=None,
+                    help="optional CPU strata-vision.exe to bundle alongside strata-poly.exe (sets BUILD.json vision='cpu')")
     ap.add_argument("--delta-from", type=Path, help="directory of prior full Windows HIP family ZIPs")
     ap.add_argument("--delta-only", action="store_true",
                     help="produce deltas for the full ZIPs already in OUT_DIR, without building")
@@ -183,6 +188,7 @@ def build_family_cmake_defs(
     rocm_root: Path,
     *,
     minimal_upstream: bool = True,
+    hip_offload_compress: bool = True,
     hip_parallel_jobs: int = 0,
     gpu_job_pool: int = 0,
     launcher_defs: Sequence[str] = (),
@@ -207,6 +213,7 @@ def build_family_cmake_defs(
     ]
     defs.extend([
         f"-DSTRATA_POLY_MINIMAL_UPSTREAM={'ON' if minimal_upstream else 'OFF'}",
+        f"-DSTRATA_POLY_HIP_OFFLOAD_COMPRESS={'ON' if hip_offload_compress else 'OFF'}",
         f"-DSTRATA_POLY_HIP_PARALLEL_JOBS={max(0, int(hip_parallel_jobs))}",
         f"-DSTRATA_POLY_GPU_JOB_POOL={max(0, int(gpu_job_pool))}",
     ])
@@ -258,6 +265,7 @@ def build_family(
     rocm_ver: str = "",
     clean: bool = False,
     minimal_upstream: bool = True,
+    hip_offload_compress: bool = True,
     jobs: int | None = None,
     hip_parallel_jobs: int = 0,
     gpu_job_pool: int = 0,
@@ -275,6 +283,7 @@ def build_family(
         archs,
         rocm_root,
         minimal_upstream=minimal_upstream,
+        hip_offload_compress=hip_offload_compress,
         hip_parallel_jobs=hip_parallel_jobs,
         gpu_job_pool=gpu_job_pool,
         launcher_defs=launcher_defs,
@@ -310,8 +319,18 @@ def package_family(
     out: Path,
     *,
     zip_level: int = 1,
+    vision_cpu: Path | None = None,
 ) -> Path:
     zip_level = validate_zip_level(zip_level)
+    vision_exe_name = "strata-vision.exe"
+    if vision_cpu is not None:
+        vision_cpu = Path(vision_cpu)
+        if not vision_cpu.is_file():
+            sys.exit(f"missing --vision-cpu binary: {vision_cpu}")
+        if vision_cpu.resolve() == Path(exe).resolve():
+            sys.exit(f"--vision-cpu must not point to the strata-poly engine binary: {vision_cpu}")
+        if vision_cpu.stat().st_size < 2 or vision_cpu.read_bytes()[:2] != b"MZ":
+            sys.exit(f"--vision-cpu binary is not a Windows PE executable: {vision_cpu}")
     rbin = rocm_root / "bin"
     objdump = rocm_root / "lib" / "llvm" / "bin" / "llvm-objdump.exe"
     stage = out / f"stage-poly-hip-{fam}"
@@ -319,11 +338,15 @@ def package_family(
     (stage / "rocm" / "bin").mkdir(parents=True)
 
     shutil.copy2(exe, stage / setup.POLY_EXE)
+    if vision_cpu is not None:
+        shutil.copy2(vision_cpu, stage / vision_exe_name)
 
     # ROCm DLL closure imported by strata-poly.exe (direct + delay-imported) + amd_comgr.dll
     rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
     need: list[str] = []
     todo: list[Path] = [stage / setup.POLY_EXE] + [rbin / d for d in hip_pkg.DYNAMIC if (rbin / d).is_file()]
+    if vision_cpu is not None:
+        todo.append(stage / vision_exe_name)
     crt: set[str] = set()
     while todo:
         f = todo.pop()
@@ -409,11 +432,13 @@ def package_family(
         "archs": list(archs),
         "rocm": rocm_ver,
         "hipblaslt_version": hlv,
-        "vision": "none",
+        "vision": "cpu" if vision_cpu is not None else "none",
         "lib_dirs": ["rocm/bin"],
         "src": src,
         "portable": True,
     }
+    if vision_cpu is not None:
+        meta["vision_cpu"] = vision_exe_name
     (stage / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
 
     tables = ht.stage_tables(stage, archs, hlv, ROOT / "tools" / "hip") if hlv else []
@@ -465,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     if not setup.WIN:
         sys.exit("make_poly_hip_release.py builds Windows AMD HIP packages and must run on Windows")
     zip_level = validate_zip_level(a.zip_level)
+    host_ram_gib = pbc.detect_host_ram_gib()
     family_parallelism = {
         fam: pbc.resolve_build_parallelism(
             os.cpu_count(),
@@ -473,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             jobs=a.jobs,
             gpu_threads=a.hip_parallel_jobs,
             gpu_job_pool=a.gpu_job_pool,
+            ram_gib=host_ram_gib,
         )
         for fam in families
     }
@@ -497,54 +524,61 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Building Windows HIP strata-poly release: src={src}, rocm={rocm_ver}, families={', '.join(families)}")
 
     built: list[Path] = []
-    for fam in families:
-        archs = list(setup.POLY_HIP_FAMILIES[fam])
-        print(f"\n=== [{fam}] {', '.join(archs)} ===")
-        jobs, hip_parallel_jobs, gpu_job_pool = family_parallelism[fam]
-        exe: Path | None = None
-        if a.reuse_engine_from is not None:
-            cand = resolve_hip_reuse_source(a.reuse_engine_from, fam, src)
-            if cand is None:
-                msg = f"no HIP artifact found for family '{fam}' under {a.reuse_engine_from}"
-                if a.reuse_strict:
-                    sys.exit(f"strict binary reuse failed: {msg}")
-                print(f"  [{fam}] engine reuse MISS: {msg}")
-            else:
-                reuse_dest = out / f"reused-poly-hip-{fam}" / setup.POLY_EXE
-                reused, reason = pbc.try_reuse_binary(
-                    cand,
-                    kind="engine",
-                    binary_name=setup.POLY_EXE,
-                    expected_src=src,
-                    expected_platform="windows-x64",
-                    expected_backend="hip",
-                    expected_archs=archs,
-                    expected_toolkit=rocm_ver,
-                    expected_family=fam,
-                    expected_portable=True,
-                    dest=reuse_dest,
-                    strict=a.reuse_strict,
+    with contextlib.ExitStack() as env_stack:
+        if pbc.is_ccache_launcher(launcher):
+            env_stack.enter_context(pbc.apply_ccache_env(REPO_ROOT))
+        for fam in families:
+            archs = list(setup.POLY_HIP_FAMILIES[fam])
+            print(f"\n=== [{fam}] {', '.join(archs)} ===")
+            jobs, hip_parallel_jobs, gpu_job_pool = family_parallelism[fam]
+            exe: Path | None = None
+            if a.reuse_engine_from is not None:
+                cand = resolve_hip_reuse_source(a.reuse_engine_from, fam, src)
+                if cand is None:
+                    msg = f"no HIP artifact found for family '{fam}' under {a.reuse_engine_from}"
+                    if a.reuse_strict:
+                        sys.exit(f"strict binary reuse failed: {msg}")
+                    print(f"  [{fam}] engine reuse MISS: {msg}")
+                else:
+                    reuse_dest = out / f"reused-poly-hip-{fam}" / setup.POLY_EXE
+                    reused, reason = pbc.try_reuse_binary(
+                        cand,
+                        kind="engine",
+                        binary_name=setup.POLY_EXE,
+                        expected_src=src,
+                        expected_platform="windows-x64",
+                        expected_backend="hip",
+                        expected_archs=archs,
+                        expected_toolkit=rocm_ver,
+                        expected_family=fam,
+                        expected_portable=True,
+                        dest=reuse_dest,
+                        strict=a.reuse_strict,
+                    )
+                    print(f"  [{fam}] engine reuse {'OK' if reused else 'MISS'}: {reason}")
+                    if reused:
+                        exe = reuse_dest
+            if exe is None:
+                exe = build_family(
+                    fam,
+                    archs,
+                    out,
+                    rocm_root,
+                    vcvars,
+                    rocm_ver=rocm_ver,
+                    clean=a.clean,
+                    minimal_upstream=a.minimal_upstream,
+                    hip_offload_compress=a.hip_offload_compress,
+                    jobs=jobs,
+                    hip_parallel_jobs=hip_parallel_jobs,
+                    gpu_job_pool=gpu_job_pool,
+                    launcher=launcher,
+                    launcher_defs=launcher_defs,
                 )
-                print(f"  [{fam}] engine reuse {'OK' if reused else 'MISS'}: {reason}")
-                if reused:
-                    exe = reuse_dest
-        if exe is None:
-            exe = build_family(
-                fam,
-                archs,
-                out,
-                rocm_root,
-                vcvars,
-                rocm_ver=rocm_ver,
-                clean=a.clean,
-                minimal_upstream=a.minimal_upstream,
-                jobs=jobs,
-                hip_parallel_jobs=hip_parallel_jobs,
-                gpu_job_pool=gpu_job_pool,
-                launcher=launcher,
-                launcher_defs=launcher_defs,
-            )
-        built.append(package_family(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out, zip_level=zip_level))
+            pkg_kwargs: dict[str, object] = {"zip_level": zip_level}
+            if a.vision_cpu is not None:
+                pkg_kwargs["vision_cpu"] = a.vision_cpu.resolve()
+            built.append(package_family(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out, **pkg_kwargs))
 
     print(f"\nPackaged {len(built)} Windows HIP family zip(s) in {out}")
     if a.delta_from:

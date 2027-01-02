@@ -4,6 +4,8 @@
 // Exit 0 when every check passes.  A real mmproj given on the command line is parsed and its geometry printed; the two known Qwen
 // towers (27 layers, width 1152, out 2560 or 2048) are also checked against the numbers read from their headers.
 #include "own_reader.h"
+#include "vit_cpu.h"
+#include "vit_f16.h"
 #include "vit_geometry.h"
 #include "vit_gpu.h"
 
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -189,6 +192,21 @@ int main(int argc, char** argv) {
         CHECK(t && g.read_f32(*t, v, err) && v[0] == 1.0f && v[1] == -2.0f && v[2] == 0.25f && v[3] == 3.5f);
         t = g.tensor("t.f32");
         CHECK(t && g.read_f32(*t, v, err) && v[3] == 3.5f);
+        {
+            std::vector<uint8_t> raw_f32((size_t) t->nbytes);
+            CHECK(g.read_raw(*t, raw_f32.data(), err));
+#if !defined(_WIN32)
+            CHECK(g.mapped_data() != nullptr);
+            CHECK(g.tensor_ptr(*t) != nullptr);
+            CHECK(std::memcmp(raw_f32.data(), g.tensor_ptr(*t), (size_t) t->nbytes) == 0);
+#else
+            CHECK(g.mapped_data() == nullptr);
+#endif
+            std::vector<uint8_t> slice(8);
+            CHECK(g.read_raw_slice(*t, 4, slice.data(), 8, err));
+            CHECK(std::memcmp(raw_f32.data() + 4, slice.data(), 8) == 0);
+            CHECK(!g.read_raw_slice(*t, t->nbytes, slice.data(), 4, err));
+        }
         t = g.tensor("t.bf16");
         CHECK(t && g.read_f32(*t, v, err) && v[1] == -2.0f && v[2] == 0.25f);
         t = g.tensor("t.q8");
@@ -209,12 +227,17 @@ int main(int argc, char** argv) {
         CHECK(g.tensor("nope") == nullptr);
         CHECK(std::fabs(gguf_f16_to_f32(0x0001) - 5.9604645e-08f) < 1e-12f);   // the smallest subnormal half
         CHECK(gguf_f16_to_f32(0x7C00) > 1e30f);                                // inf
+        // Release mapping & handle before overwriting tmp (required on Windows); close() is idempotent.
+        g.close();
+        g.close();
+        CHECK(g.mapped_data() == nullptr);
         // not a GGUF / cut short
         FILE* bad = std::fopen(tmp.c_str(), "wb");
         if (bad) { std::fwrite("GGUF", 1, 4, bad); std::fclose(bad); }
         Gguf g2;
         CHECK(!g2.open(tmp, err));
         CHECK(!g2.open(tmp + ".missing", err));
+        g2.close();
         std::remove(tmp.c_str());
     }
 
@@ -281,7 +304,357 @@ int main(int argc, char** argv) {
         CHECK(pg.patch == 2 && pg.merge == 2 && pg.out_dim == 12 && pg.merger_in == 32);
         CHECK(pg.patch_merger_out == 8 && pg.merger_hidden == 12 && pg.img_break && pg.pre_ln && pg.gated_ffn);
         CHECK(vit_geometry_supported(pg, why));
+        g.close();
         std::remove(tmp.c_str());
+    }
+
+    // --- 1c. chunked BF16 -> F16 range/error scan matches whole-tensor scan bit-for-bit ---
+    {
+        std::vector<uint16_t> all(65536);
+        for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<uint16_t>(i);
+        const Bf16F16Count whole = bf16_count_f16(all.data(), (long long) all.size());
+        const long long whole_ov = bf16_count_beyond_f16(all.data(), (long long) all.size());
+        CHECK(whole.overflow == whole_ov && !bf16_matrix_fits_f16(whole.overflow));
+        Bf16F16Count chunked{};
+        long long chunked_ov = 0;
+        const size_t step = 4093;  // prime chunk size exercises arbitrary split boundaries
+        for (size_t off = 0; off < all.size(); off += step) {
+            const size_t cnt = std::min(step, all.size() - off);
+            bf16_count_merge(chunked, bf16_count_f16(all.data() + off, (long long) cnt));
+            chunked_ov += bf16_count_beyond_f16(all.data() + off, (long long) cnt);
+        }
+        CHECK(chunked.not_exact == whole.not_exact);
+        CHECK(chunked.overflow == whole.overflow);
+        CHECK(chunked.max_abs_error == whole.max_abs_error);
+        CHECK(chunked_ov == whole_ov);
+        // Subnormal + in-range normal values must all fit in F16 across chunks.
+        std::vector<uint16_t> in_range = {0x0000, 0x0001, 0x3F80, 0xBF80, 0x477F, 0xC77F};
+        Bf16F16Count ir_whole = bf16_count_f16(in_range.data(), (long long) in_range.size());
+        Bf16F16Count ir_chunked{};
+        for (size_t off = 0; off < in_range.size(); off += 2) {
+            bf16_count_merge(ir_chunked, bf16_count_f16(in_range.data() + off, 2));
+        }
+        CHECK(ir_whole.overflow == 0 && ir_chunked.overflow == 0 && bf16_matrix_fits_f16(ir_chunked.overflow));
+        CHECK(ir_chunked.not_exact == ir_whole.not_exact && ir_chunked.max_abs_error == ir_whole.max_abs_error);
+    }
+
+    // --- 1d. Muse Glimmer 1.5 (patch_taps=2 and 1), legacy muse-glimmer (swap_pos_wh=true), negative cases, and window plan ---
+    {
+        auto write_muse = [&](const std::string& ppath, const char* proj_type, bool two_taps, bool drop_mm1,
+                              const char* extra_bad_tensor, std::vector<int64_t> extra_ne, bool non_square_pos) {
+            W w;
+            struct T { std::string name; std::vector<int64_t> ne; };
+            std::vector<T> ts = {
+                {"v.patch_embd.weight", {4, 4, 3, 16}},
+                {"v.position_embd.weight", {16, non_square_pos ? 15 : 16}},
+                {"v.pre_ln.weight", {16}}, {"v.pre_ln.bias", {16}},
+                {"v.post_ln.weight", {16}}, {"v.post_ln.bias", {16}},
+                {"mm.0.weight", {64, 24}},
+                {"mm.2.weight", {24, 20}},
+            };
+            if (two_taps) ts.push_back({"v.patch_embd.weight.1", {4, 4, 3, 16}});
+            if (!drop_mm1) ts.push_back({"mm.1.weight", {24, 24}});
+            if (extra_bad_tensor) ts.push_back({extra_bad_tensor, extra_ne});
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                for (const char* n : {"ln1", "ln2"}) {
+                    ts.push_back({p + n + ".weight", {16}});
+                    ts.push_back({p + n + ".bias", {16}});
+                }
+                for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+                    ts.push_back({p + n + ".weight", {16, 16}});
+                    ts.push_back({p + n + ".bias", {16}});
+                }
+                ts.push_back({p + "ffn_up.weight", {16, 32}});
+                ts.push_back({p + "ffn_up.bias", {32}});
+                ts.push_back({p + "ffn_down.weight", {32, 16}});
+                ts.push_back({p + "ffn_down.bias", {16}});
+            }
+            w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(ts.size()); w.put<uint64_t>(14);
+            auto str_kv = [&](const char* k, const char* v) { w.str(k); w.put<uint32_t>(8); w.str(v); };
+            auto bool_kv = [&](const char* k, bool v) { w.str(k); w.put<uint32_t>(7); w.put<uint8_t>(v ? 1 : 0); };
+            auto u32_kv = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
+            auto f32_kv = [&](const char* k, float v) { w.str(k); w.put<uint32_t>(6); w.put<float>(v); };
+            auto arr3_kv = [&](const char* k, float a, float b, float c) {
+                w.str(k); w.put<uint32_t>(9); w.put<uint32_t>(6); w.put<uint64_t>(3); w.put<float>(a); w.put<float>(b); w.put<float>(c);
+            };
+            str_kv("general.architecture", "clip");
+            bool_kv("clip.has_vision_encoder", true);
+            str_kv("clip.vision.projector_type", proj_type);
+            u32_kv("clip.vision.block_count", 2);
+            u32_kv("clip.vision.embedding_length", 16);
+            u32_kv("clip.vision.attention.head_count", 4);
+            u32_kv("clip.vision.feed_forward_length", 32);
+            u32_kv("clip.vision.patch_size", 4);
+            u32_kv("clip.vision.spatial_merge_size", 2);
+            u32_kv("clip.vision.image_size", 16);
+            u32_kv("clip.vision.projection_dim", 20);
+            f32_kv("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+            arr3_kv("clip.vision.image_mean", 0.5f, 0.5f, 0.5f);
+            arr3_kv("clip.vision.image_std", 0.5f, 0.5f, 0.5f);
+            uint64_t off = 0;
+            for (const T& t : ts) {
+                w.str(t.name); w.put<uint32_t>((uint32_t) t.ne.size());
+                int64_t n = 1;
+                for (int64_t d : t.ne) { w.put<uint64_t>((uint64_t) d); n *= d; }
+                w.put<uint32_t>(GT_F32); w.put<uint64_t>(off);
+                off += (uint64_t) n * 4;
+            }
+            while (w.b.size() % 32) w.b.push_back(0);
+            w.b.resize(w.b.size() + (size_t) off, 0);
+            FILE* fp = std::fopen(ppath.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+        };
+
+        // Valid muse-glimmer-1.5 with patch_taps=2
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && !mg.muse_swap_pos_wh && mg.patch_taps == 2);
+            CHECK(mg.layers == 2 && mg.width == 16 && mg.heads == 4 && mg.head_dim == 4 && mg.ffn == 32);
+            CHECK(mg.patch == 4 && mg.merge == 2 && mg.pos_grid == 4 && mg.out_dim == 20);
+            CHECK(mg.merger_in == 64 && mg.merger_hidden == 24 && mg.mm1_hidden == 24);
+            CHECK(mg.norm == NormKind::LayerNorm && mg.act == ActKind::GeluErf && mg.pre_ln && mg.post_ln && !mg.fused_qkv && !mg.gated_ffn);
+            CHECK(mg.sparse_factor == 4 && mg.min_tokens == 1 && mg.max_tokens == 4096 && std::fabs(mg.eps - 1e-5f) < 1e-8f);
+            CHECK(vit_geometry_supported(mg, why));
+            CHECK(!vit_geometry_qwen(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Valid muse-glimmer-1.5 with patch_taps=1
+        {
+            write_muse(tmp, "muse-glimmer-1.5", false, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && !mg.muse_swap_pos_wh && mg.patch_taps == 1 && vit_geometry_supported(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Valid legacy muse-glimmer (swap_pos_wh=true)
+        {
+            write_muse(tmp, "muse-glimmer", true, false, nullptr, {}, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.muse_glimmer() && mg.muse_swap_pos_wh && vit_geometry_supported(mg, why));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Negative: missing mm.1.weight
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, true, nullptr, {}, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Negative: unexpected biases / gates / layer scales / non-square position table
+        for (const auto& neg : std::vector<std::pair<const char*, std::vector<int64_t>>>{
+                 {"v.patch_embd.bias", {16}},
+                 {"mm.0.bias", {24}},
+                 {"mm.1.bias", {24}},
+                 {"mm.2.bias", {20}},
+                 {"v.blk.0.ffn_gate.weight", {16, 32}},
+                 {"v.blk.0.ls1.weight", {16}},
+                 {"v.blk.0.ls2.weight", {16}},
+             }) {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, neg.first, neg.second, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        {
+            write_muse(tmp, "muse-glimmer-1.5", true, false, nullptr, {}, true);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp.c_str());
+        }
+        // Window partition & global layer schedule sanity
+        {
+            const MuseWindowPlan p1 = muse_glimmer_window_plan(4, 4, 4);
+            CHECK(p1.identity && p1.sp_slens.size() == 1 && p1.sp_slens[0] == 16);
+            for (int i = 0; i < 16; ++i) {
+                CHECK(p1.sp_perm[(size_t) i] == i && p1.inv_perm[(size_t) i] == i);
+                CHECK(p1.pos_w[(size_t) i] == (i % 4) + 1 && p1.pos_h[(size_t) i] == (i / 4) + 1);
+            }
+            const MuseWindowPlan p2 = muse_glimmer_window_plan(10, 8, 4);
+            CHECK(!p2.identity && p2.sp_slens == (std::vector<int32_t>{16, 16, 8, 16, 16, 8}));
+            CHECK(p2.sp_perm.size() == 80 && p2.inv_perm.size() == 80);
+            for (int i = 0; i < 80; ++i) {
+                const int orig = p2.sp_perm[(size_t) i];
+                CHECK(orig >= 0 && orig < 80 && p2.inv_perm[(size_t) orig] == i);
+                CHECK(p2.pos_w[(size_t) i] == (orig % 10) + 1 && p2.pos_h[(size_t) i] == (orig / 10) + 1);
+            }
+            CHECK(!muse_glimmer_is_global_layer(0, 50, 4) && !muse_glimmer_is_global_layer(2, 50, 4));
+            CHECK(muse_glimmer_is_global_layer(3, 50, 4) && muse_glimmer_is_global_layer(47, 50, 4));
+            CHECK(!muse_glimmer_is_global_layer(48, 50, 4) && muse_glimmer_is_global_layer(49, 50, 4));
+        }
+    }
+
+    // --- 1d. synthetic minicpmo5 & minicpmv4_7 geometry + VitCpu forward pass with swapped FFN names ---
+    {
+        const char* td = std::getenv("TMPDIR");
+        if (!td || !*td) td = std::getenv("TEMP");
+        if (!td || !*td) td = std::getenv("TMP");
+        const std::string tmp_mco =
+            std::string((td && *td) ? td : ".") + "/strata_vit_test_minicpmo5_" +
+            std::to_string((unsigned long long) std::random_device{}()) + ".gguf";
+        auto write_minicpm = [&](const std::string& ppath, const char* proj_type, int proj_dim_kv,
+                                 bool include_proj_dim_kv, bool swap_ffn, bool include_sep) {
+            W w;
+            struct T { std::string name; std::vector<int64_t> ne; };
+            const int64_t Wd = 16, F = 32, W4 = 64, DsF = 24, MmH = 24, OutD = 20;
+            std::vector<T> ts = {
+                {"v.patch_embd.weight", {4, 4, 3, Wd}},
+                {"v.patch_embd.bias", {Wd}},
+                {"v.position_embd.weight", {Wd, 16}},
+                {"v.post_ln.weight", {Wd}},
+                {"v.post_ln.bias", {Wd}},
+                {"v.vit_merger.ln1.weight", {Wd}},
+                {"v.vit_merger.ln1.bias", {Wd}},
+                {"v.vit_merger.attn_q.weight", {Wd, Wd}},
+                {"v.vit_merger.attn_q.bias", {Wd}},
+                {"v.vit_merger.attn_k.weight", {Wd, Wd}},
+                {"v.vit_merger.attn_k.bias", {Wd}},
+                {"v.vit_merger.attn_v.weight", {Wd, Wd}},
+                {"v.vit_merger.attn_v.bias", {Wd}},
+                {"v.vit_merger.attn_out.weight", {Wd, Wd}},
+                {"v.vit_merger.attn_out.bias", {Wd}},
+                {"v.vit_merger.ds_ln.weight", {W4}},
+                {"v.vit_merger.ds_ln.bias", {W4}},
+                {"v.vit_merger.ds_ffn_up.weight", {W4, DsF}},
+                {"v.vit_merger.ds_ffn_up.bias", {DsF}},
+                {"v.vit_merger.ds_ffn_down.weight", {DsF, Wd}},
+                {"v.vit_merger.ds_ffn_down.bias", {Wd}},
+                {"mm.input_norm.weight", {W4}},
+                {"mm.input_norm.bias", {W4}},
+                {"mm.up.weight", {W4, MmH}},
+                {"mm.up.bias", {MmH}},
+                {"mm.down.weight", {MmH, OutD}},
+                {"mm.down.bias", {OutD}},
+            };
+            if (include_sep) ts.push_back({"v.tok_embd_sep", {OutD, 4}});
+            const char* fc1 = swap_ffn ? "ffn_down" : "ffn_up";
+            const char* fc2 = swap_ffn ? "ffn_up" : "ffn_down";
+            for (int il = 0; il < 2; ++il) {
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                for (const char* n : {"ln1", "ln2"}) {
+                    ts.push_back({p + n + ".weight", {Wd}});
+                    ts.push_back({p + n + ".bias", {Wd}});
+                }
+                for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+                    ts.push_back({p + n + ".weight", {Wd, Wd}});
+                    ts.push_back({p + n + ".bias", {Wd}});
+                }
+                ts.push_back({p + fc1 + ".weight", {Wd, F}});
+                ts.push_back({p + fc1 + ".bias", {F}});
+                ts.push_back({p + fc2 + ".weight", {F, Wd}});
+                ts.push_back({p + fc2 + ".bias", {Wd}});
+            }
+            const uint64_t n_kv = include_proj_dim_kv ? 14u : 13u;
+            w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(ts.size()); w.put<uint64_t>(n_kv);
+            auto str_kv = [&](const char* k, const char* v) { w.str(k); w.put<uint32_t>(8); w.str(v); };
+            auto bool_kv = [&](const char* k, bool v) { w.str(k); w.put<uint32_t>(7); w.put<uint8_t>(v ? 1 : 0); };
+            auto u32_kv = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
+            auto f32_kv = [&](const char* k, float v) { w.str(k); w.put<uint32_t>(6); w.put<float>(v); };
+            auto i32_arr1 = [&](const char* k, int32_t v) {
+                w.str(k); w.put<uint32_t>(9); w.put<uint32_t>(5); w.put<uint64_t>(1); w.put<int32_t>(v);
+            };
+            str_kv("general.architecture", "clip");
+            bool_kv("clip.has_vision_encoder", true);
+            str_kv("clip.vision.projector_type", proj_type);
+            bool_kv("clip.use_gelu", true);
+            u32_kv("clip.vision.block_count", 2);
+            u32_kv("clip.vision.embedding_length", (uint32_t) Wd);
+            u32_kv("clip.vision.attention.head_count", 4);
+            u32_kv("clip.vision.feed_forward_length", (uint32_t) F);
+            u32_kv("clip.vision.patch_size", 4);
+            u32_kv("clip.vision.projector.scale_factor", 4);
+            u32_kv("clip.vision.image_size", 16);
+            i32_arr1("clip.vision.wa_layer_indexes", 0);
+            f32_kv("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+            if (include_proj_dim_kv) u32_kv("clip.vision.projection_dim", (uint32_t) proj_dim_kv);
+            uint64_t off = 0;
+            for (const T& t : ts) {
+                w.str(t.name); w.put<uint32_t>((uint32_t) t.ne.size());
+                int64_t n = 1;
+                for (int64_t d : t.ne) { w.put<uint64_t>((uint64_t) d); n *= d; }
+                w.put<uint32_t>(GT_F32); w.put<uint64_t>(off);
+                off += (uint64_t) n * 4;
+            }
+            while (w.b.size() % 32) w.b.push_back(0);
+            const size_t data_base = w.b.size();
+            w.b.resize(data_base + (size_t) off, 0);
+            // Populate small deterministic non-zero floats so VitCpu forward pass exercises non-trivial activations.
+            float* fdata = reinterpret_cast<float*>(w.b.data() + data_base);
+            const size_t n_floats = (size_t) (off / 4);
+            for (size_t i = 0; i < n_floats; ++i) fdata[i] = ((i % 7) == 0 ? 0.05f : -0.02f);
+            FILE* fp = std::fopen(ppath.c_str(), "wb");
+            CHECK(fp != nullptr);
+            if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+        };
+
+        // Valid minicpmo5: projection_dim=0, swapped FFN names, no v.tok_embd_sep, VitCpu forward pass succeeds
+        {
+            write_minicpm(tmp_mco, "minicpmo5", 0, true, true, false);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp_mco, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.minicpmv() && mg.is_minicpmo5());
+            CHECK(mg.out_dim == 20 && mg.swapped_ffn_names && !mg.has_sep_tokens && mg.seps == 0);
+            CHECK(vit_geometry_supported(mg, why));
+            VitCpu cpu;
+            CHECK(cpu.load(g, mg, err));
+            PreparedImage img;
+            img.w = 16; img.h = 16;
+            img.chw.assign((size_t) (3 * 16 * 16), 0.25f);
+            std::vector<float> rows;
+            int nx = 0, ny = 0;
+            CHECK(cpu.encode(img, 1, rows, nx, ny, err));
+            CHECK(nx == 1 && ny == 1 && rows.size() == 20u);
+            bool all_finite = true;
+            for (float v : rows) if (!std::isfinite(v)) all_finite = false;
+            CHECK(all_finite);
+            g.close();
+            std::remove(tmp_mco.c_str());
+        }
+        // Valid minicpmo5: clip.vision.projection_dim key omitted completely
+        {
+            write_minicpm(tmp_mco, "minicpmo5", 0, false, true, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp_mco, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.out_dim == 20 && mg.swapped_ffn_names && !mg.has_sep_tokens);
+            g.close();
+            std::remove(tmp_mco.c_str());
+        }
+        // Valid minicpmv4_7 with v.tok_embd_sep and unswapped FFN names
+        {
+            write_minicpm(tmp_mco, "minicpmv4_7", 20, true, false, true);
+            Gguf g; std::string err, why; VitGeometry mg;
+            CHECK(g.open(tmp_mco, err) && vit_geometry_from_gguf(g, mg, err));
+            CHECK(mg.minicpmv() && !mg.is_minicpmo5() && !mg.swapped_ffn_names && mg.has_sep_tokens && mg.seps == 4);
+            CHECK(vit_geometry_supported(mg, why));
+            g.close();
+            std::remove(tmp_mco.c_str());
+        }
+        // Strictness preserved: minicpmv4_7 without v.tok_embd_sep MUST fail
+        {
+            write_minicpm(tmp_mco, "minicpmv4_7", 20, true, false, false);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp_mco, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp_mco.c_str());
+        }
+        // Strictness preserved: minicpmv4_7 with projection_dim=0 MUST fail
+        {
+            write_minicpm(tmp_mco, "minicpmv4_7", 0, true, false, true);
+            Gguf g; std::string err; VitGeometry mg;
+            CHECK(g.open(tmp_mco, err) && !vit_geometry_from_gguf(g, mg, err));
+            g.close();
+            std::remove(tmp_mco.c_str());
+        }
     }
 
     // --- 2. real mmproj files given on the command line ---
@@ -302,6 +675,10 @@ int main(int argc, char** argv) {
             CHECK(geo.patch == 14 && geo.merge == 2 && geo.out_dim == 3072);
             CHECK(geo.merger_in == 8192 && geo.patch_merger_out == 2048 && geo.merger_hidden == 3072);
             CHECK(geo.img_break);
+        } else if (geo.muse_glimmer()) {
+            CHECK(geo.layers == 50 && geo.width == 1536 && geo.heads == 16 && geo.head_dim == 96 && geo.ffn == 8960);
+            CHECK(geo.patch == 14 && geo.merge == 2 && geo.pos_grid == 32 && geo.out_dim == 6656);
+            CHECK(geo.merger_in == 6144 && geo.merger_hidden == 4096 && geo.mm1_hidden == 4096);
         } else {
             CHECK(geo.layers == 27 && geo.width == 1152 && geo.heads == 16 && geo.head_dim == 72 && geo.ffn == 4304);
             CHECK(geo.patch == 16 && geo.merge == 2 && geo.pos_grid == 48 && geo.patch_taps == 2);

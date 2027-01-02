@@ -139,11 +139,22 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
     ck("mmq quantize");
 }
 
+bool Mmq::quantize_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+
 bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
 
 void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t,
                          void*) {
     throw std::logic_error("strata-poly prompt product: quantize_slice is not supported on this path");
+}
+
+bool Mmq::supports_quantize_bf16_slice(int, int64_t) { return false; }
+
+void Mmq::quantize_bf16_slice(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t,
+                              int64_t, void*) {
+    throw std::logic_error("strata-poly prompt product: quantize_bf16_slice is not supported on this path");
 }
 
 bool Mmq::reads_by_index(int, int64_t) { return false; }
@@ -164,7 +175,7 @@ bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, flo
 Mmq::Work Mmq::work(int, int64_t, int64_t, int64_t, bool, int64_t) { return {}; }
 
 void Mmq::mul_at(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
-                 int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+                 int64_t, int64_t, float*, int64_t, void*, const int32_t*, bool) {
     throw std::logic_error("strata-poly prompt product: matrices at offsets need int8() (mmq_own.cu)");
 }
 
@@ -174,8 +185,67 @@ bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const voi
 }
 
 bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
-                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
-                         const int32_t*) const {
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*,
+                         bool) const {
+    return false;
+}
+
+bool Mmq::nvfp4_group_route(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*, int32_t*,
+                            float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+    return false;
+}
+
+bool Mmq::mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                             const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                             const float*, const float*, void*, const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                              const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                              int64_t, void*, const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::nvfp4_sm120_active() { return false; }
+
+bool Mmq::nvfp4_group_route_128(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*, int32_t*,
+                                float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+    return false;
+}
+
+bool Mmq::quantize_planar(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) { return false; }
+
+bool Mmq::quantize_planar_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+
+bool Mmq::mul_at_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                          const uint32_t*, const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
+                          const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::mul_at_flat_swiglu_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                 const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                                 const float*, const float*, void*, const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::mul_at_flat_swiglu_128_bf16(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                      const uint32_t*, const int32_t*, int, int64_t, uint16_t*, int64_t, float, float,
+                                      float, const float*, const float*, void*, const int32_t*, bool) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                  const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                                  int64_t, void*, const int32_t*, bool) const {
     return false;
 }
 

@@ -1,8 +1,11 @@
 // Host-only unit tests for STRATA_POLY_GR_NORM_Q8_FUSED policy and eligibility predicates.
+#include "cuda_hw_topo.hpp"
 #include "gr_norm_q8_policy.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #if !defined(_WIN32)
 #include <stdlib.h>
@@ -213,6 +216,31 @@ int main() {
     check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8_0, false, 8192, 256, true, true),
           "non-Q8Planes delegates to strata_dequant_supported=false");
 
+    // 6b. gr_up_bf16_dequant_ready() for native BF16 w.up (zero-copy direct read, no gr_wup_ scratch)
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, /*strata_dequant_supported=*/false, 8192, 256, true, true),
+          "native BF16 w.up accepted even when strata::kernels::dequant_bf16_supported is false");
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, true, false),
+          "native BF16 w.up accepted without gr_wup_ scratch alignment (zero-copy)");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 0, 256, true, true),
+          "native BF16 w.up n_out<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 0, true, true),
+          "native BF16 w.up n_in<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 48, true, true),
+          "native BF16 w.up non-multiple-of-32 n_in rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, false, true),
+          "native BF16 w.up unaligned weight rejected");
+
+    // Integrated eligibility check: merged Q8_0 down_inject + native BF16 w.up
+    {
+        auto e = merged;
+        e.n = 2048;
+        e.w_first_type = kGrNormQ8TypeQ8_0;
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, true, false);
+        check(gr_norm_q8_fused_eligible(e), "merged Q8_0 down_inject + native BF16 w.up eligible for prefill");
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, false, true);
+        check(!gr_norm_q8_fused_eligible(e), "unaligned native BF16 w.up blocks gr_norm_q8_fused eligibility");
+    }
+
     // Integrated eligibility check: merged Q8Planes down_inject + Q8Planes w.up (GR_PLANES_MMA + GR_NORM_Q8_FUSED)
     {
         auto e = merged;
@@ -242,7 +270,161 @@ int main() {
         set_gr_norm_q8_fused_override_for_test(-1);
         check(gr_norm_q8_fused_enabled() == expected, "override=-1 restores cached env behavior");
     }
+
+    // 8. Explicit STRATA_POLY_GR_NORM_Q8_FUSED=0 rollback and n=32..127 non-spill under PREFILL_BF16_ACT=1.
+    {
+        constexpr const char* kBf16ActEnv = "STRATA_POLY_CUDA_PREFILL_BF16_ACT";
+        const char* prev_gr = std::getenv(kEnvName);
+        const bool had_gr = (prev_gr != nullptr);
+        const std::string saved_gr = had_gr ? std::string(prev_gr) : std::string();
+        const char* prev_bf16 = std::getenv(kBf16ActEnv);
+        const bool had_bf16 = (prev_bf16 != nullptr);
+        const std::string saved_bf16 = had_bf16 ? std::string(prev_bf16) : std::string();
+
+        // Case A: explicit STRATA_POLY_GR_NORM_Q8_FUSED=0 with FUSE_Q8P=1 & PREFILL_BF16_ACT=1
+        // must report gr_norm_q8_fused_explicit_off() == true and disable BF16-implied GR-norm.
+        cuda_detail::reset_active_cuda_tier_defaults();
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        set_gr_norm_q8_fused_override_for_test(-1);
+        set_test_env(kEnvName, "0");
+        reset_gr_norm_q8_fused_env_cache_for_test();
+        prefill_q8_fuse_override(1);
+        prefill_bf16_act_override(-1);
+        set_test_env(kBf16ActEnv, "1");
+        prefill_bf16_act_reset_env_cache_for_test();
+
+        check(prefill_bf16_act_enabled(), "PREFILL_BF16_ACT=1 enabled with FUSE_Q8P=1 and autotune=1");
+        check(!gr_norm_q8_fused_enabled(), "explicit GR_NORM_Q8_FUSED=0 keeps gr_norm_q8_fused_enabled() false");
+        check(gr_norm_q8_fused_explicit_off(), "explicit GR_NORM_Q8_FUSED=0 sets gr_norm_q8_fused_explicit_off() true");
+        check(!prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()),
+              "explicit GR_NORM_Q8_FUSED=0 disables BF16-implied GR-norm fusion");
+        check(!effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                           gr_norm_q8_fused_explicit_off(), 64),
+              "explicit GR_NORM_Q8_FUSED=0 disables effective GR-norm for n=64");
+        check(!effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                           gr_norm_q8_fused_explicit_off(), 128),
+              "explicit GR_NORM_Q8_FUSED=0 disables effective GR-norm for n=128");
+        check(!effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                           gr_norm_q8_fused_explicit_off(), 256),
+              "explicit GR_NORM_Q8_FUSED=0 disables effective GR-norm for n=256");
+
+        // Also check non-numeric falsy value ("false") and override(0)/override(1)/override(2).
+        set_test_env(kEnvName, "false");
+        reset_gr_norm_q8_fused_env_cache_for_test();
+        check(gr_norm_q8_fused_explicit_off(), "GR_NORM_Q8_FUSED=false sets explicit_off true");
+        set_gr_norm_q8_fused_override_for_test(1);
+        check(!gr_norm_q8_fused_explicit_off(), "override=1 clears explicit_off");
+        set_gr_norm_q8_fused_override_for_test(2);
+        check(!gr_norm_q8_fused_explicit_off(), "override=2 clears explicit_off");
+        set_gr_norm_q8_fused_override_for_test(0);
+        check(gr_norm_q8_fused_explicit_off(), "override=0 sets explicit_off");
+        set_gr_norm_q8_fused_override_for_test(-1);
+
+        // Case B: STRATA_POLY_GR_NORM_Q8_FUSED unset on a default-OFF tier with PREFILL_BF16_ACT=1
+        // keeps n = 32..127 unaffected and allows n >= 128.
+        set_test_env(kEnvName, nullptr);
+        reset_gr_norm_q8_fused_env_cache_for_test();
+        cuda_detail::reset_active_cuda_tier_defaults();
+        check(!gr_norm_q8_fused_enabled(), "unset GR_NORM_Q8_FUSED on default-OFF tier is false");
+        check(!gr_norm_q8_fused_explicit_off(), "unset GR_NORM_Q8_FUSED is not explicit_off");
+        check(prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()),
+              "unset GR_NORM_Q8_FUSED allows BF16-implied GR-norm enablement");
+        for (int n_small : {32, 64, 96, 127}) {
+            check(!effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                               gr_norm_q8_fused_explicit_off(), n_small),
+                  "PREFILL_BF16_ACT=1 must not spill GR-norm into n=32..127 on default-OFF tier");
+        }
+        for (int n_large : {128, 129, 256, 512}) {
+            check(effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                              gr_norm_q8_fused_explicit_off(), n_large),
+                  "PREFILL_BF16_ACT=1 allows BF16-implied GR-norm for n>=128");
+        }
+
+        // Case C: explicit STRATA_POLY_GR_NORM_Q8_FUSED=1 still allows n=32..127 as usual.
+        set_test_env(kEnvName, "1");
+        reset_gr_norm_q8_fused_env_cache_for_test();
+        check(gr_norm_q8_fused_enabled(), "explicit GR_NORM_Q8_FUSED=1 enables GR-norm");
+        check(!gr_norm_q8_fused_explicit_off(), "explicit GR_NORM_Q8_FUSED=1 is not explicit_off");
+        check(effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                          gr_norm_q8_fused_explicit_off(), 32),
+              "explicit GR_NORM_Q8_FUSED=1 preserves n=32..127 behavior");
+
+        // Restore process environment & test overrides cleanly.
+        set_test_env(kEnvName, had_gr ? saved_gr.c_str() : nullptr);
+        reset_gr_norm_q8_fused_env_cache_for_test();
+        set_test_env(kBf16ActEnv, had_bf16 ? saved_bf16.c_str() : nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        prefill_bf16_act_override(-1);
+        prefill_q8_fuse_override(-1);
+        cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+        // prefill_bf16_act_explicit_off(): false when unset/1, true when 0/false/off/no, override=0, or AUTOTUNE=0.
+        using strata::poly::prefill_bf16_act_explicit_off;
+        set_test_env(kBf16ActEnv, nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: unset + autotune=1 -> false");
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: autotune=0 -> true");
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        for (const char* off_v : {"0", "false", "off", "no"}) {
+            set_test_env(kBf16ActEnv, off_v);
+            prefill_bf16_act_reset_env_cache_for_test();
+            check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: explicit off env -> true");
+        }
+        for (const char* on_v : {"1", "true", "on", "yes"}) {
+            set_test_env(kBf16ActEnv, on_v);
+            prefill_bf16_act_reset_env_cache_for_test();
+            check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: explicit on env -> false");
+        }
+        prefill_bf16_act_override(0);
+        check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: override(0) -> true");
+        prefill_bf16_act_override(1);
+        check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: override(1) -> false");
+        set_test_env(kBf16ActEnv, had_bf16 ? saved_bf16.c_str() : nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        prefill_bf16_act_override(-1);
+        cuda_detail::set_cuda_autotune_override_for_test(-1);
+    }
 #endif
+
+    // Pure should_use_prefill_bf16_act() checks including layer_major_read=true (!in_co_read allowed; guards still block).
+    {
+        using strata::poly::should_use_prefill_bf16_act;
+        check(should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, false, true,
+                                          false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & !in_co_read -> ON");
+        check(!should_use_prefill_bf16_act(true, true, false, false, false, false, false, false, false, true, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & in_co_read=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, true, false, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & dump=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, true, false, false, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & recording=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, false, true, false, false, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & split=true -> OFF");
+        check(!should_use_prefill_bf16_act(true, true, false, false, false, false, true, false, false, false, true,
+                                           false, 128, 4, 2048, 256, 8192),
+              "should_use_prefill_bf16_act: layer_major_read=true & has_cvec=true -> OFF");
+    }
+
+    // Deferred-scratch TTRACE contract: when gr_up_tc_ready(..., allow_deferred_scratch=true) treats
+    // not-yet-mapped gr_wup_ as aligned, valid q8_planes w.up passes while misaligned/bad w.up still fails.
+    {
+        constexpr bool kAllowDeferredScratch = true;
+        check(gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, /*w_up_aligned16=*/true,
+                                       /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: valid q8_planes w.up passes without false gr_up_tc_ineligible");
+        check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 256, /*w_up_aligned16=*/false,
+                                        /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: misaligned q8_planes w.up still reports gr_up_tc_ineligible");
+        check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8Planes, false, 8192, 48, /*w_up_aligned16=*/true,
+                                        /*gr_wup_aligned16=*/kAllowDeferredScratch),
+              "deferred-scratch TTRACE: invalid q8_planes w.up shape still reports gr_up_tc_ineligible");
+    }
 
     std::printf("poly_gr_norm_q8_policy_test: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

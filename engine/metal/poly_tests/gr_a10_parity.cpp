@@ -1,21 +1,23 @@
-// metal/poly_tests/gr_a10_parity.cpp - Unit parity, Split-K coherence stress, Metal ICB Graph
-// capture/replay, and A/B micro-benchmark for Apple10 Metal 4 Gated Residual (gr_a10 v1 & v3, Q8_0).
+// metal/poly_tests/gr_a10_parity.cpp - Unit parity, Split-K coherence stress, and Metal ICB Graph
+// capture/replay for Apple10 Metal 4 Gated Residual (gr_a10 v3 & v5, Q8_0).
 //
 // Runs on all Macs:
-//  - On non-Apple10 (e.g. M4): verifies metal_gr_a10_enabled()/v3/v3_norm == false, 0 GPU bytes allocated,
+//  - On non-Apple10 (e.g. M4): verifies metal_gr_a10_enabled() == false, 0 GPU bytes allocated,
 //    live GPU parity for poly_a10_gr_norm_write_h_{a0,a1} AND poly_a10_moe_combine_gr_write_ss_{0,1} +
 //    poly_a10_gr_apply_norm_h vs reference (q4_moe_combine_gr_write + norm_write_h_a0),
-//    and compile-checks all v1 (fast_math=false) + v3 (fast_math=true) gr_a10.metal pipelines.
-//  - On Apple10: runs disabled zero-VRAM check, v1 & v3 policy/override/geometry guards, live norm &
-//    moe_combine_ss+apply_norm parity, full v1 parity/stress/ICB replay, full v3 parity
-//    (down_v3_fast + up_v3a + V3_NORM=1 across rows=1..32, SK=1/4/8, fused+sep w_inj, apply=0/1,
+//    and compile-checks all gr_a10.metal pipelines.
+//  - On Apple10: runs disabled zero-VRAM check, v3 & v5 policy/override/geometry guards, live norm &
+//    moe_combine_ss+apply_norm parity, full v3 parity/stress/ICB replay
+//    (down_v3_fast + up_v3a + cached norm across rows=1..32, SK=1/4/8, fused+sep w_inj, apply=0/1,
 //    out_xh, use_cached_part_ss=0/1, 0xFF poison), v3 Split-K stress (m16 & m32),
-//    v3 & moe_combine_ss->gr_v3 ICB Graph capture & 3x bitwise-identical replay, and --bench A/B.
+//    v3 & moe_combine_ss->gr_v3 ICB Graph capture & 3x bitwise-identical replay.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gr_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/launch.hpp"
+#include "../src/poly/moe_mpp.hpp"
+#include "../src/poly/poly_env.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "qwen4_kernels.hpp"
@@ -26,17 +28,14 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -54,8 +53,6 @@ struct PipelineCheck {
 constexpr PipelineCheck kAllPipelines[] = {
     {"poly_a10_gr_norm_write_h_a0", false},
     {"poly_a10_gr_norm_write_h_a1", false},
-    {"poly_a10_gr_down_q8_0", false},
-    {"poly_a10_gr_up_q8_0", false},
     {"poly_a10_gr_down_v3_fast_q8_0_m16", true},
     {"poly_a10_gr_down_v3_fast_q8_0_m32", true},
     {"poly_a10_gr_up_v3a_q8_0", true},
@@ -94,6 +91,15 @@ constexpr PipelineCheck kAllPipelines[] = {
     {"poly_a10_gr_up_simt_k8_r6", true},
     {"poly_a10_gr_up_simt_k8_r7", true},
     {"poly_a10_gr_up_simt_k8_r8", true},
+    {"poly_a10_gr_up_simt_q6_K_r1", true},
+    {"poly_a10_gr_up_simt_q6_K_r2", true},
+    {"poly_a10_gr_up_simt_q6_K_r3", true},
+    {"poly_a10_gr_up_simt_q6_K_r4", true},
+    {"poly_a10_gr_up_simt_q6_K_r5", true},
+    {"poly_a10_gr_up_simt_q6_K_r6", true},
+    {"poly_a10_gr_up_simt_q6_K_r7", true},
+    {"poly_a10_gr_up_simt_q6_K_r8", true},
+    {"poly_a10_gr_up_simt_q6_K_m8", true},
     {"poly_a10_gr_down_inj_simt_k8_ksg8_r12", true},
     {"poly_a10_gr_up_v5_q8_k8_pipe", true},
 };
@@ -252,7 +258,8 @@ int check_compile_all_pipelines() {
                std::strcmp(fn, "poly_a10_gr_apply_norm_h") == 0 ||
                std::strncmp(fn, "poly_a10_gr_inj_v5_", 19) == 0 ||
                std::strncmp(fn, "poly_a10_gr_down_inj_simt_k8_", 29) == 0 ||
-               std::strncmp(fn, "poly_a10_gr_up_simt_k8_", 23) == 0;
+               std::strncmp(fn, "poly_a10_gr_up_simt_k8_", 23) == 0 ||
+               std::strncmp(fn, "poly_a10_gr_up_simt_q6_K_", 25) == 0;
     };
     int bad = 0;
     for (const auto& pc : kAllPipelines) {
@@ -268,6 +275,561 @@ int check_compile_all_pipelines() {
     if (bad == 0) {
         std::printf("PASS compile-check: %zu/%zu gr_a10.metal pipelines compiled (poly_gr_a10_simt + poly_gr_a10 MPP)\n",
                     std::size(kAllPipelines), std::size(kAllPipelines));
+    }
+    return bad;
+}
+
+int test_sk2_4sg_policy_and_zero_compile(bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL sk2_4sg policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    p::metal_gr_a10_sk2_4sg_set_override(-1);
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_GR_A10_SK2_4SG");
+    const bool expect_default = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().gr_a10_sk2_4sg);
+    expect(md::gr_a10_sk2_4sg_flag_on() == expect_default,
+           "default flag must match explicit env or Apple10 Pro 64G+ non-Muse tier default");
+    if (!expect_default) {
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "default OFF must keep metal_gr_a10_sk2_4sg_enabled() == false");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "default OFF must compile 0 poly_gr_a10_sk2_4sg pipelines");
+    }
+
+    if (env_tri < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, 16);
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        expect(md::gr_a10_sk2_4sg_flag_on(), "pro_20c_64g non-Muse autotune=1 must enable sk2_4sg flag");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_sk2_4sg_flag_on(), "AUTOTUNE=0 must disable sk2_4sg flag");
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "AUTOTUNE=0 must disable sk2_4sg enabled()");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "AUTOTUNE=0 must compile 0 poly_gr_a10_sk2_4sg pipelines");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::gr_a10_sk2_4sg_flag_on(), "FORCE_M3=1 must disable sk2_4sg flag");
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "FORCE_M3=1 must disable sk2_4sg enabled()");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "FORCE_M3=1 must compile 0 poly_gr_a10_sk2_4sg pipelines");
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_metal_muse_glimmer_override_for_test(1);
+        expect(!md::gr_a10_sk2_4sg_flag_on(), "MuseGlimmer must disable sk2_4sg flag");
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "MuseGlimmer must disable sk2_4sg enabled()");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "MuseGlimmer must compile 0 poly_gr_a10_sk2_4sg pipelines");
+        md::set_metal_muse_glimmer_override_for_test(0);
+
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            expect(!md::gr_a10_sk2_4sg_flag_on(), "non-Pro tier must keep sk2_4sg flag OFF");
+            expect(!p::metal_gr_a10_sk2_4sg_enabled(), "non-Pro tier must keep sk2_4sg enabled() OFF");
+            expect(!md::gr_a10_sk2_4sg_ready_probed(), "non-Pro tier must compile 0 poly_gr_a10_sk2_4sg pipelines");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    p::metal_gr_a10_sk2_4sg_set_override(0);
+    expect(!md::gr_a10_sk2_4sg_flag_on(), "override(0) -> false");
+    expect(!p::metal_gr_a10_sk2_4sg_enabled(), "override(0) must disable sk2_4sg");
+    expect(!md::gr_a10_sk2_4sg_ready_probed(), "override(0) must not probe/compile sk2_4sg pipelines");
+
+    p::metal_gr_a10_sk2_4sg_set_override(1);
+    expect(md::gr_a10_sk2_4sg_flag_on(), "override(1) -> true");
+
+    if (!is_a10) {
+        p::metal_dense_a10_set_override(1);
+        p::metal_gr_a10_set_override(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "non-Apple10 must fail closed");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "non-Apple10 must not probe/compile sk2_4sg");
+        p::warm_gr_a10_pipelines();
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "non-Apple10 warm must not compile sk2_4sg");
+        expect(md::gr_a10_scratch_allocated_bytes() == 0, "non-Apple10 must allocate 0 scratch bytes");
+        p::metal_gr_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    } else {
+        p::metal_dense_a10_set_override(0);
+        p::metal_gr_a10_set_override(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "dense_a10=0 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "dense_a10=0 must not compile sk2_4sg");
+
+        p::metal_dense_a10_set_override(1);
+        p::metal_gr_a10_set_override(0);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "gr_a10=0 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "gr_a10=0 must not compile sk2_4sg");
+
+        p::metal_gr_a10_set_override(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_gr_a10_sk2_4sg_enabled(), "force_m3=1 must disable sk2_4sg");
+        expect(!md::gr_a10_sk2_4sg_ready_probed(), "force_m3=1 must not compile sk2_4sg");
+        md::set_metal_force_m3_override_for_test(-1);
+
+        p::metal_gr_a10_set_override(-1);
+        p::metal_dense_a10_set_override(-1);
+    }
+
+    p::metal_gr_a10_sk2_4sg_set_override(-1);
+    if (bad == 0) {
+        std::printf("PASS sk2_4sg policy & zero-compile checks (is_a10=%d)\n", int(is_a10));
+    }
+    return bad;
+}
+
+int test_sk2_4sg_parity_and_icb(g::Stream s, bool is_a10) {
+    if (md::mm_backend() != md::MmBackend::Metal4Mpp) {
+        std::printf("SKIP gr_a10_sk2_4sg compile-check & parity: Metal 4 MPP unavailable (mm_backend=%s)\n",
+                    md::mm_backend_name());
+        return 0;
+    }
+    int bad = 0;
+    // Compile-check dedicated lazy gr_a10_sk2_4sg.metal pipelines on all Metal 4-capable Macs.
+    {
+        const auto& src = md::gr_a10_sk2_4sg_source();
+        static constexpr const char* kNames[] = {
+            "poly_a10_gr_down_inj_sk2_ksg8_k8",
+            "poly_a10_gr_up_v5_reduce_sk2_4sg_k8",
+        };
+        for (const char* name : kNames) {
+            std::string err;
+            auto* pso = g::metal::pipeline("poly_gr_a10_sk2_4sg", src.c_str(), name, err, /*fast_math=*/true);
+            if (!pso) {
+                std::printf("FAIL compile poly_gr_a10_sk2_4sg::%s: %s\n", name, err.c_str());
+                ++bad;
+            }
+        }
+    }
+    if (!is_a10) {
+        if (bad == 0) {
+            std::printf("PASS compile-check: 2/2 gr_a10_sk2_4sg.metal pipelines compiled\n");
+        }
+        return bad;
+    }
+
+    struct Sk2Guard {
+        Sk2Guard() {
+            p::metal_dense_a10_set_override(1);
+            p::metal_gr_a10_set_override(1);
+            p::metal_gr_a10_set_v5_override(1);
+            p::metal_gr_a10_set_sk_fuse_override(0);
+            p::metal_gr_a10_widem_set_override(0);
+            p::metal_gr_a10_sk2_4sg_set_override(1);
+        }
+        ~Sk2Guard() {
+            p::metal_gr_a10_sk2_4sg_set_override(-1);
+            p::metal_gr_a10_widem_set_override(-1);
+            p::metal_gr_a10_set_sk_fuse_override(-1);
+            p::metal_gr_a10_set_v5_override(-1);
+            p::metal_gr_a10_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    if (!p::metal_gr_a10_sk2_4sg_enabled()) {
+        std::printf("FAIL Apple10: metal_gr_a10_sk2_4sg_enabled() returned false\n");
+        return bad + 1;
+    }
+    p::warm_gr_a10_pipelines();
+
+    std::mt19937 rng(20260504u);
+    constexpr int hc = 4;
+    constexpr int hc_lr = 256;
+    constexpr float eps = 1e-6f;
+    float worst_mix_rel = 0.0f;
+    float worst_inj_rel = 0.0f;
+    int checks = 0;
+
+    // 1) Full metal_gr_a10_read parity across n_embd={1024, 2048}, rows={7, 8, 10, 12, 16},
+    //    has_inj={false, true}, separate_inj={false, true}, out_xh={nullptr, non-null}.
+    for (int n_embd : {1024, 2048}) {
+        const int hc_dim = hc * n_embd;
+        auto wd_fused = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto w_inj_sep = make_q8_weight(hc_dim, hc, rng, 0.08f);
+        auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 1.0f);
+
+        Buffer d_wd(wd_fused.raw.size()), d_wi(w_inj_sep.raw.size()), d_wu(wu.raw.size()), d_wn(wn);
+        d_wd.put(wd_fused.raw.data(), wd_fused.raw.size());
+        d_wi.put(w_inj_sep.raw.data(), w_inj_sep.raw.size());
+        d_wu.put(wu.raw.data(), wu.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd.ptr, hc_dim, hc_lr + hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wi.ptr, hc_dim, hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+
+        ScopedPlanarPackReg r_wd(d_wd.ptr, wd_fused.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
+        ScopedPlanarPackReg r_wi(d_wi.ptr, w_inj_sep.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc);
+        ScopedPlanarPackReg r_wu(d_wu.ptr, wu.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        for (int rows : {7, 8, 10, 12, 16}) {
+            for (bool has_inj : {false, true}) {
+                for (bool want_xh : {false, true}) {
+                    const bool sep_inj = has_inj && ((rows == 7 || rows == 12) && want_xh);
+                    const bool apply = ((rows & 1) == 0);
+                    auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+                    auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+                    auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
+
+                    std::vector<float> r_ref, inj_ref, mix_ref;
+                    run_fp64_gr_ref(r0, bo, pinj, wn, wd_fused.fp32, w_inj_sep.fp32, wu.fp32,
+                                    apply, has_inj, sep_inj, n_embd, hc, hc_lr, rows, eps,
+                                    r_ref, inj_ref, mix_ref);
+
+                    Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
+                    Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+                    Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+                    ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+                    ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+
+                    void* out_xh_dev = nullptr;
+                    const uint64_t c0 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+                    const bool ok = p::metal_gr_a10_read(
+                        8, d_wd.ptr, sep_inj ? 8 : 0, sep_inj ? d_wi.ptr : nullptr, has_inj,
+                        8, d_wu.ptr, d_r.as(), apply ? d_bo.as() : nullptr, apply ? d_pinj.as() : nullptr,
+                        d_wn.as(), d_mix.as(), has_inj ? d_inj.as() : nullptr,
+                        want_xh ? &out_xh_dev : nullptr,
+                        n_embd, hc, hc_lr, rows, eps, s);
+                    ck(g::stream_synchronize(s));
+                    const uint64_t c1 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+
+                    if (!ok || c1 != c0 + 1ULL || (want_xh && out_xh_dev == nullptr)) {
+                        std::printf("FAIL sk2_4sg E=%d r=%d inj=%d sep=%d xh=%d: ok=%d cnt=%llu->%llu xh_ptr=%p\n",
+                                    n_embd, rows, int(has_inj), int(sep_inj), int(want_xh),
+                                    int(ok), (unsigned long long) c0, (unsigned long long) c1, out_xh_dev);
+                        ++bad;
+                        continue;
+                    }
+                    const auto got_mix = d_mix.read(size_t(rows) * size_t(n_embd));
+                    const auto em = eval_l2_err(got_mix, mix_ref);
+                    worst_mix_rel = std::max(worst_mix_rel, em.rel_err);
+                    if (!em.finite || em.rel_err > 1.5e-2f) {
+                        std::printf("FAIL sk2_4sg mix E=%d r=%d inj=%d xh=%d: finite=%d rel=%.3e abs=%.3e\n",
+                                    n_embd, rows, int(has_inj), int(want_xh), int(em.finite), em.rel_err, em.max_abs);
+                        ++bad;
+                    }
+                    if (has_inj) {
+                        const auto got_inj = d_inj.read(size_t(rows) * size_t(hc));
+                        const auto ei = eval_l2_err(got_inj, inj_ref);
+                        worst_inj_rel = std::max(worst_inj_rel, ei.rel_err);
+                        if (!ei.finite || ei.rel_err > 1.5e-2f) {
+                            std::printf("FAIL sk2_4sg inj E=%d r=%d sep=%d: finite=%d rel=%.3e abs=%.3e\n",
+                                        n_embd, rows, int(sep_inj), int(ei.finite), ei.rel_err, ei.max_abs);
+                            ++bad;
+                        }
+                    }
+                    if (want_xh && out_xh_dev) {
+                        std::vector<uint16_t> got_xh(size_t(rows) * size_t(n_embd));
+                        ck(g::memcpy_sync(got_xh.data(), out_xh_dev, got_xh.size() * sizeof(uint16_t), g::kDeviceToHost));
+                        std::vector<float> got_xh_f(got_xh.size());
+                        for (size_t i = 0; i < got_xh.size(); ++i) got_xh_f[i] = ggml_fp16_to_fp32(got_xh[i]);
+                        const auto ex = eval_l2_err(got_xh_f, got_mix);
+                        if (!ex.finite || ex.rel_err > 2e-3f) {
+                            std::printf("FAIL sk2_4sg out_xh E=%d r=%d: finite=%d rel=%.3e\n",
+                                        n_embd, rows, int(ex.finite), ex.rel_err);
+                            ++bad;
+                        }
+                    }
+                    ++checks;
+                }
+            }
+        }
+
+        // Guard check: rows in {4, 5, 6} must NOT route through sk2_4sg in metal_gr_a10_read
+        // (M=5,6 stay on faster simt_k8_ksg4); direct gr_a10_sk2_4sg_raw still works at rows=5,6.
+        for (int r_low : {4, 5, 6}) {
+            auto r0 = rand_vec(size_t(r_low) * size_t(hc_dim), rng, 0.8f);
+            Buffer d_r(r0), d_mix(size_t(r_low) * size_t(n_embd) * sizeof(float)),
+                   d_inj(size_t(r_low) * size_t(hc) * sizeof(float));
+            const uint64_t c0 = md::gr_a10_sk2_4sg_dispatch_count_for_test();
+            const bool ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                 d_r.as(), nullptr, nullptr, d_wn.as(), d_mix.as(), d_inj.as(),
+                                                 nullptr, n_embd, hc, hc_lr, r_low, eps, s);
+            ck(g::stream_synchronize(s));
+            if (!ok || md::gr_a10_sk2_4sg_dispatch_count_for_test() != c0) {
+                std::printf("FAIL sk2_4sg guard rows=%d E=%d: ok=%d cnt_delta=%llu\n",
+                            r_low, n_embd, int(ok),
+                            (unsigned long long)(md::gr_a10_sk2_4sg_dispatch_count_for_test() - c0));
+                ++bad;
+            }
+            if (r_low >= 5 && n_embd == 2048) {
+                // Direct kernel parity at rows=5,6 (verifying partial-tile safety below production row gate).
+                std::vector<float> r_ref, inj_ref, mix_ref, empty_bo, empty_pi;
+                run_fp64_gr_ref(r0, empty_bo, empty_pi, wn, wd_fused.fp32, w_inj_sep.fp32, wu.fp32,
+                                false, true, false, n_embd, hc, hc_lr, r_low, eps,
+                                r_ref, inj_ref, mix_ref);
+                Buffer d_r2(r0);
+                Buffer d_xnh(size_t(r_low) * size_t(hc_dim) * sizeof(uint16_t));
+                Buffer d_part(2ULL * size_t(r_low) * size_t(hc_lr + hc) * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, size_t(r_low) * size_t(n_embd) * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, size_t(r_low) * size_t(hc) * sizeof(float), s));
+                md::gr_a10_norm_write_h_raw(d_r2.as(), nullptr, nullptr, d_wn.as(), d_xnh.ptr,
+                                            n_embd, r_low, eps, s);
+                md::gr_a10_sk2_4sg_raw(d_wd.ptr, nullptr, true, d_wu.ptr, d_xnh.ptr, d_part.as(),
+                                       d_mix.as(), d_inj.as(), nullptr, n_embd, hc, hc_lr, r_low, s);
+                ck(g::stream_synchronize(s));
+                const auto em = eval_l2_err(d_mix.read(size_t(r_low) * size_t(n_embd)), mix_ref);
+                const auto ei = eval_l2_err(d_inj.read(size_t(r_low) * size_t(hc)), inj_ref);
+                if (!em.finite || em.rel_err > 1.5e-2f || !ei.finite || ei.rel_err > 1.5e-2f) {
+                    std::printf("FAIL sk2_4sg direct r=%d E=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                                r_low, n_embd, em.rel_err, ei.rel_err);
+                    ++bad;
+                }
+                ++checks;
+            }
+        }
+    }
+
+    // 2) Tail-bounds parity for n_embd={2064, 2055}:
+    //    - metal_gr_a10_read rejects n_embd=2064 cleanly (hc_dim=8256 % 2048 != 0) without dispatching sk2_4sg.
+    //    - Direct poly_a10_gr_up_v5_reduce_sk2_4sg_k8 verifies v0/v1 and col<n_embd guards at n_embd=2064 & 2055!
+    {
+        for (int n_embd : {2064, 2055}) {
+            const int rows = 8;
+            const int hc_dim = hc * n_embd;
+            auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+            Buffer d_wu(wu.raw.size());
+            d_wu.put(wu.raw.data(), wu.raw.size());
+            p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+            ck(g::stream_synchronize(s));
+
+            auto part_f = rand_vec(2ULL * size_t(rows) * size_t(hc_lr + hc), rng, 1.5f);
+            auto xn_f = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+            std::vector<uint16_t> xn_u16(xn_f.size());
+            std::vector<float> xn_q(xn_f.size());
+            for (size_t i = 0; i < xn_f.size(); ++i) {
+                xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
+                xn_q[i] = ggml_fp16_to_fp32(xn_u16[i]);
+            }
+            Buffer d_part(part_f), d_xnh(xn_u16.size() * sizeof(uint16_t));
+            d_xnh.put(xn_u16.data(), xn_u16.size() * sizeof(uint16_t));
+            Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+            Buffer d_xh(size_t(rows) * size_t(n_embd) * sizeof(uint16_t));
+            Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+            ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+            ck(g::memset_async(d_xh.ptr,  0xFF, size_t(rows) * size_t(n_embd) * sizeof(uint16_t), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+
+            struct UpSk2Args {
+                const void* w_up;
+                const void* down_part;
+                const void* xn_h;
+                float* out_mixed;
+                void* out_xh;
+                float* out_inj;
+                uint64_t row_bytes;
+                int32_t n_embd;
+                int32_t hc_lr;
+                int32_t hc;
+                int32_t rows;
+            } au{};
+            au.w_up = d_wu.ptr;
+            au.down_part = d_part.ptr;
+            au.xn_h = d_xnh.ptr;
+            au.out_mixed = d_mix.as();
+            au.out_xh = d_xh.ptr;
+            au.out_inj = d_inj.as();
+            au.row_bytes = q::row_bytes(8, hc_lr);
+            au.n_embd = n_embd;
+            au.hc_lr = hc_lr;
+            au.hc = hc;
+            au.rows = rows;
+
+            const void* ptrs[6] = {d_wu.ptr, d_part.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr, d_inj.ptr};
+            const g::metal::Access modes[6] = {
+                g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
+                g::metal::Access::W, g::metal::Access::W, g::metal::Access::W};
+            const size_t sizes[6] = {
+                wu.raw.size(), part_f.size() * 4ULL, xn_u16.size() * 2ULL,
+                size_t(rows) * size_t(n_embd) * 4ULL, size_t(rows) * size_t(n_embd) * 2ULL,
+                size_t(rows) * size_t(hc) * 4ULL};
+            md::dispatch("poly_gr_a10_sk2_4sg", md::gr_a10_sk2_4sg_source(),
+                         "poly_a10_gr_up_v5_reduce_sk2_4sg_k8", au, s,
+                         {uint32_t((n_embd + 15) / 16), 1u, 1u}, 128u,
+                         {ptrs, 6u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
+            ck(g::stream_synchronize(s));
+
+            // FP64 reference for prologue reduction + up + gate-mean + out_inj
+            std::vector<float> ref_mix(size_t(rows) * size_t(n_embd), 0.0f);
+            std::vector<float> ref_inj(size_t(rows) * size_t(hc), 0.0f);
+            const size_t lo_split = size_t(rows) * size_t(hc_lr);
+            const size_t inj_off = 2ULL * lo_split;
+            const size_t inj_split = size_t(rows) * size_t(hc);
+            for (size_t i = 0; i < inj_split; ++i) {
+                ref_inj[i] = float(double(part_f[inj_off + i]) + double(part_f[inj_off + inj_split + i]));
+            }
+            for (int r = 0; r < rows; ++r) {
+                std::vector<double> lo(static_cast<size_t>(hc_lr));
+                for (int k_i = 0; k_i < hc_lr; ++k_i) {
+                    const size_t idx = size_t(r) * size_t(hc_lr) + size_t(k_i);
+                    const double v = (double(part_f[idx]) + double(part_f[lo_split + idx])) * 0.25;
+                    const float silu = std::clamp(float(v * sig64(v)), -65504.0f, 65504.0f);
+                    lo[size_t(k_i)] = double(ggml_fp16_to_fp32(ggml_fp32_to_fp16(silu)));
+                }
+                for (int d = 0; d < n_embd; ++d) {
+                    double acc = 0.0;
+                    for (int c = 0; c < hc; ++c) {
+                        const float* wr = wu.fp32.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(hc_lr);
+                        double gv = 0.0;
+                        for (int k_i = 0; k_i < hc_lr; ++k_i) gv += double(wr[k_i]) * lo[size_t(k_i)];
+                        acc += double(xn_q[(size_t(r) * size_t(hc) + size_t(c)) * size_t(n_embd) + size_t(d)]) * sig64(gv);
+                    }
+                    ref_mix[size_t(r) * size_t(n_embd) + size_t(d)] = float(acc * 0.25);
+                }
+            }
+            const auto em = eval_l2_err(d_mix.read(ref_mix.size()), ref_mix);
+            const auto ei = eval_l2_err(d_inj.read(ref_inj.size()), ref_inj);
+            if (!em.finite || em.rel_err > 1e-2f || !ei.finite || ei.rel_err > 1e-5f) {
+                std::printf("FAIL sk2_4sg up tail n_embd=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                            n_embd, em.rel_err, ei.rel_err);
+                ++bad;
+            }
+            ++checks;
+        }
+    }
+
+    // 3) 3x bit-exact Metal ICB Graph capture & replay (rows=8 & rows=12, n_embd=2048, has_inj=true, out_xh!=nullptr)
+    {
+        constexpr int n_embd = 2048;
+        constexpr int hc_dim = hc * n_embd;
+        auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+        auto wu = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 1.0f);
+        Buffer d_wd(wd.raw.size()), d_wu(wu.raw.size()), d_wn(wn);
+        d_wd.put(wd.raw.data(), wd.raw.size());
+        d_wu.put(wu.raw.data(), wu.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wd.ptr, hc_dim, hc_lr + hc, s);
+        p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+        ScopedPlanarPackReg r_wd(d_wd.ptr, wd.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
+        ScopedPlanarPackReg r_wu(d_wu.ptr, wu.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        for (int rows : {8, 12}) {
+            const size_t r_el = size_t(rows) * size_t(hc_dim);
+            const size_t m_el = size_t(rows) * size_t(n_embd);
+            const size_t i_el = size_t(rows) * size_t(hc);
+            auto r0_a = rand_vec(r_el, rng, 0.8f);
+            auto bo_a = rand_vec(m_el, rng, 0.5f);
+            auto pi_a = rand_vec(i_el, rng, 1.0f);
+            auto r0_b = rand_vec(r_el, rng, 0.9f);
+            auto bo_b = rand_vec(m_el, rng, 0.6f);
+            auto pi_b = rand_vec(i_el, rng, 1.1f);
+
+            Buffer d_r(r0_a), d_bo(bo_a), d_pi(pi_a);
+            Buffer d_mix(m_el * sizeof(float)), d_inj(i_el * sizeof(float));
+            void* xh_ptr = nullptr;
+
+            auto run_eager = [&](const std::vector<float>& ri, const std::vector<float>& bi, const std::vector<float>& pi,
+                                 std::vector<float>& or_, std::vector<float>& om, std::vector<float>& oi,
+                                 std::vector<uint16_t>& oxh) -> bool {
+                d_r.put(ri.data(), r_el * sizeof(float));
+                d_bo.put(bi.data(), m_el * sizeof(float));
+                d_pi.put(pi.data(), i_el * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+                const bool ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                     d_r.as(), d_bo.as(), d_pi.as(), d_wn.as(),
+                                                     d_mix.as(), d_inj.as(), &xh_ptr,
+                                                     n_embd, hc, hc_lr, rows, eps, s);
+                ck(g::stream_synchronize(s));
+                if (!ok || !xh_ptr) return false;
+                or_ = d_r.read(r_el);
+                om = d_mix.read(m_el);
+                oi = d_inj.read(i_el);
+                oxh.resize(m_el);
+                ck(g::memcpy_sync(oxh.data(), xh_ptr, m_el * sizeof(uint16_t), g::kDeviceToHost));
+                return true;
+            };
+
+            std::vector<float> er_a, em_a, ei_a, er_b, em_b, ei_b;
+            std::vector<uint16_t> exh_a, exh_b;
+            if (!run_eager(r0_a, bo_a, pi_a, er_a, em_a, ei_a, exh_a) ||
+                !run_eager(r0_b, bo_b, pi_b, er_b, em_b, ei_b, exh_b)) {
+                std::printf("FAIL sk2_4sg ICB eager r=%d\n", rows);
+                ++bad;
+                continue;
+            }
+
+            d_r.put(r0_a.data(), r_el * sizeof(float));
+            d_bo.put(bo_a.data(), m_el * sizeof(float));
+            d_pi.put(pi_a.data(), i_el * sizeof(float));
+            ck(g::begin_capture(s));
+            const bool cap_ok = p::metal_gr_a10_read(8, d_wd.ptr, 0, nullptr, true, 8, d_wu.ptr,
+                                                     d_r.as(), d_bo.as(), d_pi.as(), d_wn.as(),
+                                                     d_mix.as(), d_inj.as(), &xh_ptr,
+                                                     n_embd, hc, hc_lr, rows, eps, s);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            if (!cap_ok || !xh_ptr) {
+                g::graph_destroy(gr);
+                std::printf("FAIL sk2_4sg ICB capture r=%d\n", rows);
+                ++bad;
+                continue;
+            }
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+
+            for (int rep = 0; rep < 3; ++rep) {
+                const bool use_b = (rep == 2);
+                const auto& ri = use_b ? r0_b : r0_a;
+                const auto& bi = use_b ? bo_b : bo_a;
+                const auto& pi = use_b ? pi_b : pi_a;
+                const auto& er = use_b ? er_b : er_a;
+                const auto& em = use_b ? em_b : em_a;
+                const auto& ei = use_b ? ei_b : ei_a;
+                const auto& exh = use_b ? exh_b : exh_a;
+
+                d_r.put(ri.data(), r_el * sizeof(float));
+                d_bo.put(bi.data(), m_el * sizeof(float));
+                d_pi.put(pi.data(), i_el * sizeof(float));
+                ck(g::memset_async(d_mix.ptr, 0xFF, m_el * sizeof(float), s));
+                ck(g::memset_async(d_inj.ptr, 0xFF, i_el * sizeof(float), s));
+                ck(g::memset_async(xh_ptr,    0xFF, m_el * sizeof(uint16_t), s));
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+
+                auto gr_v = d_r.read(r_el);
+                auto gm_v = d_mix.read(m_el);
+                auto gi_v = d_inj.read(i_el);
+                std::vector<uint16_t> gxh_v(m_el);
+                ck(g::memcpy_sync(gxh_v.data(), xh_ptr, m_el * sizeof(uint16_t), g::kDeviceToHost));
+                if (std::memcmp(gr_v.data(), er.data(), r_el * sizeof(float)) != 0 ||
+                    std::memcmp(gm_v.data(), em.data(), m_el * sizeof(float)) != 0 ||
+                    std::memcmp(gi_v.data(), ei.data(), i_el * sizeof(float)) != 0 ||
+                    std::memcmp(gxh_v.data(), exh.data(), m_el * sizeof(uint16_t)) != 0) {
+                    std::printf("FAIL sk2_4sg ICB replay r=%d rep=%d: mismatch vs eager\n", rows, rep);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 sk2_4sg parity + tail bounds + 3x ICB replay (%d cases, "
+                    "worst_mix_rel=%.3e worst_inj_rel=%.3e)\n",
+                    checks, worst_mix_rel, worst_inj_rel);
     }
     return bad;
 }
@@ -646,78 +1208,57 @@ int test_apple10_policy(g::Stream s) {
     // Must allocate 0 scratch bytes when disabled (before enabling override).
     p::metal_dense_a10_set_override(0);
     p::metal_gr_a10_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
     p::metal_gr_a10_widem_set_override(-1);
     expect(!p::metal_gr_a10_enabled(), "dense_a10 override(0) must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "dense_a10 override(0) must disable gr_a10_v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "dense_a10 override(0) must disable gr_a10_v3_norm");
     expect(!p::metal_gr_a10_widem_enabled(), "dense_a10 override(0) must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when disabled");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "disabled warm_gr_a10_pipelines must allocate 0 bytes");
 
-    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/v3/v3_norm/widem with 0 scratch while dense_a10 stays enabled.
+    // Independent STRATA_METAL_GR_A10=0 ablation: disables gr_a10/widem with 0 scratch while dense_a10 stays enabled.
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(0);
     p::metal_gr_a10_widem_set_override(1);
     expect(p::metal_dense_a10_enabled(), "dense_a10 must stay enabled when gr_a10 is disabled");
     expect(!p::metal_gr_a10_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_v3_norm");
     expect(!p::metal_gr_a10_widem_enabled(), "STRATA_METAL_GR_A10=0 override must disable gr_a10_widem");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 8), "fits must be false when gr_a10=0");
     p::warm_gr_a10_pipelines();
     expect(md::gr_a10_scratch_allocated_bytes() == 0, "gr_a10=0 warm_gr_a10_pipelines must allocate 0 bytes");
     p::metal_gr_a10_widem_set_override(-1);
 
-    // Independent v3 & v3_norm switches
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(0);
     expect(p::metal_gr_a10_enabled(), "override(1) must enable gr_a10 on Apple10");
-    expect(!p::metal_gr_a10_v3_enabled(), "GR_A10_V3=0 must disable v3");
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3=0 must disable v3_norm");
     g::metal::set_optimize(false);
     expect(!p::metal_gr_a10_enabled(), "optimize=false must disable gr_a10");
-    expect(!p::metal_gr_a10_v3_enabled(), "optimize=false must disable gr_a10_v3");
     g::metal::set_optimize(true);
     expect(p::metal_gr_a10_enabled(), "optimize=true must re-enable gr_a10");
 
-    // v1 valid & rejected shapes (GR_A10_V3=0, V5=0, DOWN_INJ_SIMT_K8=0, WIDEM=0 so Apple10 >= 64 GiB tier defaults don't bypass v1 bounds)
+    // Valid & rejected shapes (rows 1..32)
     p::metal_gr_a10_set_v5_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
     p::metal_gr_a10_widem_set_override(0);
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 4), "v1 ne=2048 r=4 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 16), "v1 ne=2048 r=16 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, false, 8, 4096, 4, 256, 15), "v1 ne=4096 r=15 no_inj must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 1), "v3 ne=2048 r=1 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 4), "v3 ne=2048 r=4 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 16), "v3 ne=2048 r=16 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, false, 8, 4096, 4, 256, 15), "v3 ne=4096 r=15 no_inj must fit");
     expect(p::metal_gr_a10_fits(8, 8, reinterpret_cast<const void*>(0x100), true, 8, 384, 4, 256, 8),
-           "v1 sep Q8_0 inj ne=384 must fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 3), "v1 rows=3 must be rejected");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 17), "v1 rows=17 must be rejected");
+           "v3 sep Q8_0 inj ne=384 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 32), "v3 ne=2048 r=32 must fit");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 32, 24), "v3 hc_lr=32 w/ inj r=24 must fit");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 0), "v3 rows=0 must be rejected");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 33), "v3 rows=33 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 2, 256, 8), "hc=2 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 320, 8), "hc_lr=320 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 4128, 4, 256, 8), "n_embd=4128 must be rejected");
     expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2064, 4, 256, 8), "n_embd%32!=0 must be rejected");
     expect(!p::metal_gr_a10_fits(12, 0, nullptr, true, 8, 2048, 4, 256, 8), "down Q4_K must be rejected");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 14, 2048, 4, 256, 8), "up Q6_K must be rejected");
+    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 14, 2048, 4, 256, 8), "up Q6_K hc_lr=256 must fit");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 14, 2048, 4, 32, 8), "up Q6_K hc_lr=32 must be rejected");
+    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 12, 2048, 4, 256, 8), "up Q4_K must be rejected");
     expect(!p::metal_gr_a10_fits(8, 12, reinterpret_cast<const void*>(0x100), true, 8, 2048, 4, 256, 8),
            "sep Q4_K inj must be rejected");
     p::metal_gr_a10_widem_set_override(-1);
-
-    // v3 valid & rejected shapes + V3_NORM switch
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
-    expect(p::metal_gr_a10_v3_enabled(), "GR_A10_V3=1 must enable v3");
-    expect(p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3_NORM=1 must enable v3_norm");
-    p::metal_gr_a10_v3_norm_set_override(0);
-    expect(!p::metal_gr_a10_v3_norm_enabled(), "GR_A10_V3_NORM=0 must disable v3_norm");
-    p::metal_gr_a10_v3_norm_set_override(1);
-
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 1), "v3 ne=2048 r=1 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 32), "v3 ne=2048 r=32 must fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 32, 24), "v3 hc_lr=32 w/ inj r=24 must fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 0), "v3 rows=0 must be rejected");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 2048, 4, 256, 33), "v3 rows=33 must be rejected");
 
     // Partial apply & aliasing guards
     Buffer dummy(4096);
@@ -814,13 +1355,21 @@ int test_apple10_policy(g::Stream s) {
     g::metal::set_optimize(true);
     p::metal_gr_a10_widem_set_override(-1);
 
-    // ALLOW_XQ policy checks (strictly opt-in, default OFF unless STRATA_METAL_GR_A10_ALLOW_XQ=1)
+    // ALLOW_XQ policy checks (tier-aware default + autotune=0 / override rollback)
     p::metal_gr_a10_set_allow_xq_override(-1);
     const int env_allow_xq = md::parse_optional_bool_env("STRATA_METAL_GR_A10_ALLOW_XQ");
-    expect(md::gr_a10_allow_xq_flag_on() == (env_allow_xq == 1),
-           "allow_xq flag default must follow env == 1 (false when unset)");
-    expect(p::metal_gr_a10_allow_xq_enabled() == (env_allow_xq == 1),
-           "metal_gr_a10_allow_xq_enabled() default must follow env == 1 (false when unset)");
+    const bool expect_allow_xq =
+        (env_allow_xq >= 0) ? (env_allow_xq != 0) : md::metal_tier_defaults_now().gr_a10_allow_xq;
+    expect(md::gr_a10_allow_xq_flag_on() == expect_allow_xq,
+           "allow_xq flag default must match env or Apple10 verified tier default");
+    expect(p::metal_gr_a10_allow_xq_enabled() == expect_allow_xq,
+           "metal_gr_a10_allow_xq_enabled() default must match env or Apple10 verified tier default");
+    if (env_allow_xq < 0) {
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gr_a10_allow_xq_flag_on(), "allow_xq autotune=0 must roll flag back to OFF");
+        expect(!p::metal_gr_a10_allow_xq_enabled(), "allow_xq autotune=0 must disable allow_xq");
+        md::set_metal_autotune_override_for_test(-1);
+    }
     p::metal_gr_a10_set_allow_xq_override(0);
     expect(!md::gr_a10_allow_xq_flag_on(), "allow_xq override(0) must set flag OFF");
     expect(!p::metal_gr_a10_allow_xq_enabled(), "allow_xq override(0) must disable allow_xq");
@@ -838,29 +1387,6 @@ int test_apple10_policy(g::Stream s) {
     g::metal::set_optimize(true);
     p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
 
-    // V3=0, V5=1 with hc_dim % 256 != 0 (n_embd=96 -> hc_dim=384) must reject rows=1 and rows=24 (no v1 OOB)
-    p::metal_gr_a10_v3_set_override(0);
-    p::metal_gr_a10_set_v5_override(1);
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 96, 4, 256, 24),
-           "V3=0 V5=1 ne=96 (hc_dim=384) r=24 must not fit");
-    expect(!p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 96, 4, 256, 1),
-           "V3=0 V5=1 ne=96 (hc_dim=384) r=1 must not fit");
-    expect(p::metal_gr_a10_fits(8, 0, nullptr, true, 8, 256, 4, 256, 24),
-           "V3=0 V5=1 ne=256 (hc_dim=1024) r=24 must fit");
-    {
-        Buffer b_r(24 * 384 * sizeof(float)), b_wn(384 * sizeof(float));
-        Buffer b_mix(24 * 96 * sizeof(float)), b_inj(24 * 4 * sizeof(float));
-        expect(!p::metal_gr_a10_read(8, dummy.ptr, 0, nullptr, true, 8, dummy.ptr,
-                                     b_r.as(), nullptr, nullptr, b_wn.as(), b_mix.as(), b_inj.as(), nullptr,
-                                     96, 4, 256, 24, 1e-6f, s),
-               "V3=0 V5=1 ne=96 r=24 must return false (no v1 OOB)");
-        expect(!p::metal_gr_a10_read(8, dummy.ptr, 0, nullptr, true, 8, dummy.ptr,
-                                     b_r.as(), nullptr, nullptr, b_wn.as(), b_mix.as(), b_inj.as(), nullptr,
-                                     96, 4, 256, 1, 1e-6f, s),
-               "V3=0 V5=1 ne=96 r=1 must return false (no v1 fallback)");
-    }
-    p::metal_gr_a10_v3_set_override(1);
-
     // Misaligned Q8_0_K8 weight pointer must be rejected cleanly (never read unaligned uint4)
     {
         const uint8_t* unaligned_w = static_cast<const uint8_t*>(dummy.ptr) + 2;
@@ -875,11 +1401,9 @@ int test_apple10_policy(g::Stream s) {
 
     p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     p::metal_gr_a10_set_override(-1);
     p::metal_dense_a10_set_override(-1);
-    if (bad == 0) std::printf("PASS Apple10 gr_a10 v1, v3, v5 & PAD_ARRIVE policy, disabled zero-VRAM, & eligibility checks\n");
+    if (bad == 0) std::printf("PASS Apple10 gr_a10 v3, v5 & PAD_ARRIVE policy, disabled zero-VRAM, & eligibility checks\n");
     return bad;
 }
 
@@ -1072,7 +1596,7 @@ int test_apple10_full_parity(g::Stream s) {
 }
 
 // 1000-iteration back-to-back Split-K (SK=8) coherence stress test without host sync between iterations.
-int test_apple10_splitk_stress(g::Stream s, bool use_v3, int rows) {
+int test_apple10_splitk_stress(g::Stream s, int rows) {
     constexpr int kIters = 1000;
     constexpr int kSeeds = 32;
     constexpr int n_embd = 2048;
@@ -1080,11 +1604,9 @@ int test_apple10_splitk_stress(g::Stream s, bool use_v3, int rows) {
     constexpr int hc_lr = 256;
     constexpr int hc_dim = hc * n_embd;
     constexpr float eps = 1e-6f;
-    const char* tag = use_v3 ? "v3" : "v1";
+    const char* tag = "v3";
 
-    p::metal_gr_a10_v3_set_override(use_v3 ? 1 : 0);
-
-    std::mt19937 rng(use_v3 ? (9002u + uint32_t(rows)) : 9001u);
+    std::mt19937 rng(9002u + uint32_t(rows));
     auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng);
     auto wu = make_q8_weight(hc_lr, hc_dim, rng);
     auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
@@ -1315,12 +1837,12 @@ int test_apple10_graph_replay(g::Stream s) {
     g::graph_exec_destroy(ex);
     g::graph_destroy(gr);
     if (bad == 0) {
-        std::printf("PASS Apple10 ICB Graph capture & 3x replay (v1 3-step chain, bitwise identical to eager)\n");
+        std::printf("PASS Apple10 ICB Graph capture & 3x replay (v3 3-step chain, bitwise identical to eager)\n");
     }
     return bad;
 }
 
-// Apple10 full parity for v3 (poly_a10_gr_down_v3_fast_q8_0_{m16,m32} + poly_a10_gr_up_v3a_q8_0 + V3_NORM=1):
+// Apple10 full parity for v3 (poly_a10_gr_down_v3_fast_q8_0_{m16,m32} + poly_a10_gr_up_v3a_q8_0 + cached norm):
 // rows={1,4,8,12,15,16,24,32}, SK={1,4,8}, merged & separate w_inj, apply=0/1, out_xh, use_cached_part_ss=0/1, 0xFF poison.
 int test_apple10_v3_parity(g::Stream s) {
     struct Spec {
@@ -1356,9 +1878,6 @@ int test_apple10_v3_parity(g::Stream s) {
     // Exercise hc_lr=32 (1 Q8_0 block -> up_v3a ks=0 empty / ks=1 active) with and without inject across m16 & m32
     specs.push_back({"ne2048_lr32_inj_r8",  2048, 32,  8,  false, true,  false, true,  true,  false});
     specs.push_back({"ne2048_lr32_inj_r24", 2048, 32,  24, true,  true,  true,  true,  true,  false});
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     constexpr float kRelTol = 3e-3f;
     const float eps = 1e-6f;
@@ -1509,8 +2028,6 @@ int test_apple10_v3_parity(g::Stream s) {
         }
     }
 
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 %s full parity: %zu/%zu cases (rows=1..32, SK=1/4/8, fused+sep, part_ss, out_xh), "
                     "worst rel_err mix=%.3e inj=%.3e xh=%.3e\n",
@@ -1528,9 +2045,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     constexpr int n_used = 8;
     constexpr int rows = 24;  // exercises TWO_TILES=true (m32) + atomic Split-K + ICB hazard tracking
     constexpr float eps = 1e-6f;
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     std::mt19937 rng(with_moe_ss ? 8889u : 8881u);
     auto wd0 = make_q8_weight(hc_dim, hc_lr + hc, rng);
@@ -1601,8 +2115,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     ck(g::memset_async(d_mix_dir.ptr, 0xFF, m_elems * sizeof(float), s));
     if (!run_chain(d_r_dir, d_mix_dir, d_inja_dir, d_injf_dir, &xh_dir)) {
         std::printf("FAIL graph_replay (%s): eager chain failed\n", tag);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         return 1;
     }
     ck(g::stream_synchronize(s));
@@ -1620,8 +2132,6 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
     if (!cap_ok) {
         g::graph_destroy(gr);
         std::printf("FAIL graph_replay (%s): capture chain failed\n", tag);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         return 1;
     }
     g::GraphExec ex{};
@@ -1668,192 +2178,11 @@ int test_apple10_v3_graph_replay(g::Stream s, bool with_moe_ss) {
 
     g::graph_exec_destroy(ex);
     g::graph_destroy(gr);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 ICB Graph capture & 3x replay (%s, rows=%d, bitwise identical to eager, all 32 counters == 0)\n",
                     tag, rows);
     }
     return bad;
-}
-
-void run_apple10_bench(g::Stream s) {
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;
-    constexpr int n_out = hc_lr + hc;
-    constexpr int n_used = 8;
-    constexpr int kCopies = 16;  // ~70 MiB total weights to keep DRAM cold across iterations
-    constexpr int kMaxBenchRows = 32;
-    constexpr float eps = 1e-6f;
-
-    std::mt19937 rng(4242u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng);
-    auto wn_one = rand_vec(size_t(hc_dim), rng, 0.25f);
-    for (float& v : wn_one) v += 1.0f;
-
-    std::vector<std::unique_ptr<Buffer>> d_wds, d_wus, d_wns;
-    for (int i = 0; i < kCopies; ++i) {
-        auto bd = std::make_unique<Buffer>(wd_one.raw.size());
-        bd->put(wd_one.raw.data(), wd_one.raw.size());
-        d_wds.push_back(std::move(bd));
-        auto bu = std::make_unique<Buffer>(wu_one.raw.size());
-        bu->put(wu_one.raw.data(), wu_one.raw.size());
-        d_wus.push_back(std::move(bu));
-        d_wns.push_back(std::make_unique<Buffer>(wn_one));
-    }
-
-    auto r0 = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 0.8f);
-    auto bo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto pinj = rand_vec(size_t(kMaxBenchRows) * size_t(hc), rng, 1.2f);
-    auto sh_fo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto sg = rand_vec(size_t(kMaxBenchRows), rng, 1.2f);
-    auto moe_d = rand_vec(size_t(kMaxBenchRows) * size_t(n_used) * size_t(n_embd), rng, 0.4f);
-    auto moe_w = rand_vec(size_t(kMaxBenchRows) * size_t(n_used), rng, 0.4f);
-
-    Buffer d_r(r0), d_bo(bo), d_pinj(pinj), d_sh(sh_fo), d_sg(sg), d_md(moe_d), d_mw(moe_w);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(float));
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * sizeof(float));
-    Buffer d_xnh(size_t(kMaxBenchRows) * size_t(hc_dim) * sizeof(uint16_t));
-    Buffer d_pss(size_t(kMaxBenchRows) * size_t(hc) * size_t(n_embd / 128) * sizeof(float));
-
-    const double w_bytes = double(wd_one.raw.size() + wu_one.raw.size());
-    auto measure_us = [&](auto&& fn) {
-        for (int w = 0; w < 8; ++w) fn(w);
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = 64;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) fn(i);
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    std::printf("\n=== Apple10 GR v1 vs v3 (down_v3_fast + up_v3a) standalone A/B (n_embd=%d, hc=%d, hc_lr=%d, weights=%.2f MiB) ===\n",
-                n_embd, hc, hc_lr, w_bytes / (1024.0 * 1024.0));
-    std::printf("%4s | %5s | %8s | %8s | %7s | %9s | %9s\n",
-                "rows", "apply", "v1_us", "v3_us", "v1/v3", "v1_GB/s", "v3_GB/s");
-
-    for (bool apply : {false, true}) {
-        for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-            auto run_gr = [&](int iter) {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(),
-                    apply ? d_bo.as() : nullptr,
-                    apply ? d_pinj.as() : nullptr,
-                    d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh,
-                    n_embd, hc, hc_lr, rows, eps, s, false);
-            };
-
-            double v1_us = 0.0;
-            if (rows <= 16) {
-                p::metal_gr_a10_v3_set_override(0);
-                v1_us = measure_us(run_gr);
-            }
-            p::metal_gr_a10_v3_set_override(1);
-            const double v3_us = measure_us(run_gr);
-
-            if (rows <= 16) {
-                std::printf("%4d | %5d | %8.1f | %8.1f | %6.2fx | %9.1f | %9.1f\n",
-                            rows, int(apply), v1_us, v3_us, v1_us / v3_us,
-                            w_bytes / v1_us / 1e3, w_bytes / v3_us / 1e3);
-            } else {
-                std::printf("%4d | %5d | %8s | %8.1f | %7s | %9s | %9.1f\n",
-                            rows, int(apply), "n/a", v3_us, "n/a", "n/a", w_bytes / v3_us / 1e3);
-            }
-        }
-    }
-
-    std::printf("\n=== Apple10 Norm+Combine Stage A/B (q4_moe_combine+norm_write_h_a0 vs moe_combine_ss+apply_norm_h) ===\n");
-    std::printf("%4s | %11s | %11s | %7s\n", "rows", "leg_norm_us", "v3_norm_us", "speedup");
-    for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-        const double leg_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            p::q4_moe_combine_gr_write(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-            md::gr_a10_norm_write_h_raw(
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(), d_xnh.ptr, n_embd, rows, eps, s);
-        });
-        const double v3n_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            md::gr_a10_moe_combine_gr_write_ss_raw(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(), d_pinj.as(),
-                nullptr, 0, d_pss.as(), n_embd, n_used, rows, s);
-            md::gr_a10_apply_norm_h_raw(
-                d_r.as(), d_wns[size_t(idx)]->as(), d_pss.as(), d_xnh.ptr, n_embd, rows, eps, s);
-        });
-        std::printf("%4d | %11.1f | %11.1f | %6.2fx\n", rows, leg_us, v3n_us, leg_us / v3n_us);
-    }
-
-    std::printf("\n=== Apple10 End-to-End (moe_combine_gr_write + next-layer gr_read): legacy+v1 vs v3+norm ===\n");
-    std::printf("%4s | %11s | %11s | %11s | %7s | %10s\n",
-                "rows", "leg_v1_us", "v3_leg_us", "v3_norm_us", "speedup", "norm_GB/s");
-    for (int rows : {4, 8, 12, 15, 16, 24, 32}) {
-        const double io_bytes =
-            w_bytes + double(rows) * double(n_embd) * 4.0 * double(n_used + 1 + 4 * 3);
-        double leg_v1_us = 0.0;
-        if (rows <= 16) {
-            p::metal_gr_a10_v3_set_override(0);
-            leg_v1_us = measure_us([&](int iter) {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                p::q4_moe_combine_gr_write(
-                    d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                    nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-                p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-            });
-        }
-        p::metal_gr_a10_v3_set_override(1);
-        p::metal_gr_a10_v3_norm_set_override(1);
-        const double v3_leg_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            p::q4_moe_combine_gr_write(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(),
-                nullptr, nullptr, d_pinj.as(), nullptr, 0, n_embd, n_used, hc, rows, s);
-            p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-        });
-        const double v3_norm_us = measure_us([&](int iter) {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            p::metal_gr_a10_moe_combine_gr_write_ss(
-                d_r.as(), d_sh.as(), d_sg.as(), d_md.as(), d_mw.as(), d_pinj.as(),
-                nullptr, 0, n_embd, n_used, hc, rows, s);
-            p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), nullptr, nullptr, d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, true);
-        });
-        if (rows <= 16) {
-            std::printf("%4d | %11.1f | %11.1f | %11.1f | %6.2fx | %10.1f\n",
-                        rows, leg_v1_us, v3_leg_us, v3_norm_us,
-                        leg_v1_us / v3_norm_us, io_bytes / v3_norm_us / 1e3);
-        } else {
-            std::printf("%4d | %11s | %11.1f | %11.1f | %6.2fx | %10.1f\n",
-                        rows, "n/a", v3_leg_us, v3_norm_us,
-                        v3_leg_us / v3_norm_us, io_bytes / v3_norm_us / 1e3);
-        }
-    }
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
 }
 
 // Apple10 comprehensive parity for gr_a10 v5 (raw Q8_0 & in-place repacked TileQ8_0_K8) vs v3 & FP64 ref.
@@ -1878,36 +2207,34 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
         bool use_cached_ss;
         bool force_v5_off_for_k8;
         bool mixed_k8;
-        bool force_v3_off_for_k8;
     };
 
     std::vector<Spec> specs;
     // Full Qwen4 geometry (hc_dim=8192, hc_lr=256 -> sk=8) across rows={1,4,5,8,12,16,24,31,32}
     for (int r : {1, 4, 5, 8, 12, 16, 24, 31, 32}) {
-        specs.push_back({"ne2048_a0_xh", 2048, 256, r, false, true, false, true, true,  false, false, false, false});
-        specs.push_back({"ne2048_a1_xh", 2048, 256, r, true,  true, false, true, true,  false, false, false, false});
-        specs.push_back({"ne2048_ss_xh", 2048, 256, r, false, true, false, true, true,  true,  false, false, false});
+        specs.push_back({"ne2048_a0_xh", 2048, 256, r, false, true, false, true, true,  false, false, false});
+        specs.push_back({"ne2048_a1_xh", 2048, 256, r, true,  true, false, true, true,  false, false, false});
+        specs.push_back({"ne2048_ss_xh", 2048, 256, r, false, true, false, true, true,  true,  false, false});
     }
     // Separate w_inj, no inject, null out_inj, null out_xh, part_ss
-    specs.push_back({"ne2048_sep_r8",      2048, 256, 8,  false, true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne2048_sep_a1_r24",  2048, 256, 24, true,  true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne2048_sep_ss_r31",  2048, 256, 31, false, true,  true,  true,  true,  true,  false, false, false});
-    specs.push_back({"ne2048_noinj_r12",   2048, 256, 12, false, false, false, false, false, false, false, false, false});
-    specs.push_back({"ne2048_noinj_r32",   2048, 256, 32, true,  false, false, false, true,  false, false, false, false});
-    specs.push_back({"ne2048_nullinj_r16", 2048, 256, 16, true,  true,  false, false, false, false, false, false, false});
-    specs.push_back({"ne2048_ss_r5",       2048, 256, 5,  false, true,  false, true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_r8",      2048, 256, 8,  false, true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_a1_r24",  2048, 256, 24, true,  true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne2048_sep_ss_r31",  2048, 256, 31, false, true,  true,  true,  true,  true,  false, false});
+    specs.push_back({"ne2048_noinj_r12",   2048, 256, 12, false, false, false, false, false, false, false, false});
+    specs.push_back({"ne2048_noinj_r32",   2048, 256, 32, true,  false, false, false, true,  false, false, false});
+    specs.push_back({"ne2048_nullinj_r16", 2048, 256, 16, true,  true,  false, false, false, false, false, false});
+    specs.push_back({"ne2048_ss_r5",       2048, 256, 5,  false, true,  false, true,  true,  true,  false, false});
     // Smaller shape (hc_dim=1024 -> sk=4) and sk=1 shape (hc_dim=512 -> sk=1)
-    specs.push_back({"ne256_sk4_a0_r8",      256, 256, 8,  false, true,  false, true,  true,  false, false, false, false});
-    specs.push_back({"ne256_sk4_a1_r24",     256, 256, 24, true,  true,  true,  true,  true,  false, false, false, false});
-    specs.push_back({"ne256_sk4_noinj_r31",  256, 256, 31, false, false, false, false, false, true,  false, false, false});
-    specs.push_back({"ne128_sk1_a1_r16",     128, 256, 16, true,  true,  false, true,  true,  false, false, false, false});
-    specs.push_back({"ne128_sk1_sep_r32",    128, 256, 32, false, true,  true,  true,  true,  false, false, false, false});
-    // Auto-detect TileQ8_0_K8 when STRATA_METAL_GR_A10_V5=0 (all-K8, mixed raw/K8, AND V3=0 && V5=0 at rows=1 & 24!)
-    specs.push_back({"ne2048_autok8_v5off_r8",        2048, 256, 8,  false, true, false, true, true, false, true, false, false});
-    specs.push_back({"ne2048_autok8_v5off_r24",       2048, 256, 24, true,  true, true,  true, true, false, true, false, false});
-    specs.push_back({"ne2048_mixedk8_v5off_r16",      2048, 256, 16, false, true, true,  true, true, false, true, true,  false});
-    specs.push_back({"ne2048_autok8_v3off_v5off_r1",  2048, 256, 1,  false, true, false, true, true, false, true, false, true});
-    specs.push_back({"ne2048_autok8_v3off_v5off_r24", 2048, 256, 24, true,  true, true,  true, true, false, true, false, true});
+    specs.push_back({"ne256_sk4_a0_r8",      256, 256, 8,  false, true,  false, true,  true,  false, false, false});
+    specs.push_back({"ne256_sk4_a1_r24",     256, 256, 24, true,  true,  true,  true,  true,  false, false, false});
+    specs.push_back({"ne256_sk4_noinj_r31",  256, 256, 31, false, false, false, false, false, true,  false, false});
+    specs.push_back({"ne128_sk1_a1_r16",     128, 256, 16, true,  true,  false, true,  true,  false, false, false});
+    specs.push_back({"ne128_sk1_sep_r32",    128, 256, 32, false, true,  true,  true,  true,  false, false, false});
+    // Auto-detect TileQ8_0_K8 when STRATA_METAL_GR_A10_V5=0 (all-K8 and mixed raw/K8)
+    specs.push_back({"ne2048_autok8_v5off_r1",   2048, 256, 1,  false, true, false, true, true, false, true, false});
+    specs.push_back({"ne2048_autok8_v5off_r8",   2048, 256, 8,  false, true, false, true, true, false, true, false});
+    specs.push_back({"ne2048_autok8_v5off_r24",  2048, 256, 24, true,  true, true,  true, true, false, true, false});
+    specs.push_back({"ne2048_mixedk8_v5off_r16", 2048, 256, 16, false, true, true,  true, true, false, true, true});
 
     constexpr float kRelTol = 3e-3f;
     constexpr float kV3MaxAbsTol = 1e-3f;
@@ -1921,9 +2248,6 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
     float worst_k8_vs_raw = 0.0f;
     float worst_mix_rel = 0.0f;
     float worst_inj_rel = 0.0f;
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
 
     std::mt19937 rng(50505u);
     for (const auto& sp : specs) {
@@ -2000,10 +2324,9 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
             d_mw.put(moe_w.data(), moe_w.size() * sizeof(float));
         }
 
-        auto run_one = [&](bool use_v3, bool use_v5, bool use_k8,
+        auto run_one = [&](bool use_v5, bool use_k8,
                            std::vector<float>& out_r, std::vector<float>& out_mix,
                            std::vector<float>& out_inj, std::vector<uint16_t>& out_xh_u16) -> bool {
-            p::metal_gr_a10_v3_set_override(use_v3 ? 1 : 0);
             p::metal_gr_a10_set_v5_override(use_v5 ? 1 : 0);
 
             ScopedPlanarPackReg reg_d, reg_u, reg_i;
@@ -2069,7 +2392,7 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v3, mix_v3, inj_v3;
         std::vector<uint16_t> xh_v3;
-        if (!run_one(/*use_v3=*/true, /*use_v5=*/false, /*use_k8=*/false, r_v3, mix_v3, inj_v3, xh_v3)) {
+        if (!run_one(/*use_v5=*/false, /*use_k8=*/false, r_v3, mix_v3, inj_v3, xh_v3)) {
             std::printf("FAIL v5_parity %s r=%d: v3 baseline returned false\n", sp.tag, sp.rows);
             ++bad;
             continue;
@@ -2077,7 +2400,7 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v5r, mix_v5r, inj_v5r;
         std::vector<uint16_t> xh_v5r;
-        if (!run_one(/*use_v3=*/true, /*use_v5=*/true, /*use_k8=*/false, r_v5r, mix_v5r, inj_v5r, xh_v5r)) {
+        if (!run_one(/*use_v5=*/true, /*use_k8=*/false, r_v5r, mix_v5r, inj_v5r, xh_v5r)) {
             std::printf("FAIL v5_parity %s r=%d: v5 raw returned false\n", sp.tag, sp.rows);
             ++bad;
             continue;
@@ -2085,10 +2408,10 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
 
         std::vector<float> r_v5k, mix_v5k, inj_v5k;
         std::vector<uint16_t> xh_v5k;
-        if (!run_one(/*use_v3=*/!sp.force_v3_off_for_k8, /*use_v5=*/!sp.force_v5_off_for_k8, /*use_k8=*/true,
+        if (!run_one(/*use_v5=*/!sp.force_v5_off_for_k8, /*use_k8=*/true,
                      r_v5k, mix_v5k, inj_v5k, xh_v5k)) {
-            std::printf("FAIL v5_parity %s r=%d: v5 K8 (v3_off=%d v5_off=%d) returned false\n",
-                        sp.tag, sp.rows, int(sp.force_v3_off_for_k8), int(sp.force_v5_off_for_k8));
+            std::printf("FAIL v5_parity %s r=%d: v5 K8 (v5_off=%d) returned false\n",
+                        sp.tag, sp.rows, int(sp.force_v5_off_for_k8));
             ++bad;
             continue;
         }
@@ -2158,8 +2481,6 @@ int test_apple10_v5_parity(g::Stream s, int pad_arrive) {
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 v5 full parity (pad_arrive=%d, %d x2 raw+K8 cases, rows=1..32, sk=1/4/8, auto-K8, part_ss, out_xh): "
                     "worst mix_vs_v3=%.3e k8_vs_raw=%.3e mix_rel=%.3e inj_rel=%.3e\n",
@@ -2179,7 +2500,6 @@ int test_apple10_v5_splitk_stress(g::Stream s, bool use_k8, int rows, int pad_ar
     constexpr float eps = 1e-6f;
     const char* fmt_lbl = use_k8 ? "Q8_0_K8" : "raw_Q8_0";
 
-    p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2292,7 +2612,6 @@ int test_apple10_v5_splitk_stress(g::Stream s, bool use_k8, int rows, int pad_ar
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     return bad;
 }
 
@@ -2307,8 +2626,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     constexpr float eps = 1e-6f;
     const char* fmt_lbl = use_k8 ? "Q8_0_K8" : "raw_Q8_0";
 
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(0);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2483,8 +2800,6 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 ICB Graph capture & 3x replay (v5 %s, ss=%d, pad=%d, rows=%d, bitwise identical, counters==0)\n",
                     fmt_lbl, int(with_moe_ss), pad_arrive, rows);
@@ -2492,167 +2807,7 @@ int test_apple10_v5_graph_replay(g::Stream s, bool use_k8, bool with_moe_ss, int
     return bad;
 }
 
-// SLC-cold (>= 160 MiB rotating GR weights) A/B bench: v3 raw vs v5 raw vs v5 Q8_0_K8.
-int run_apple10_v5_cold_bench(g::Stream s) {
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;
-    constexpr int n_out = hc_lr + hc;
-    constexpr int kCopies = 40;  // 40 * 4.283 MiB = 171.3 MiB >= 160 MiB SLC-cold rotation
-    constexpr int kMaxBenchRows = 32;
-    constexpr float eps = 1e-6f;
-
-    std::mt19937 rng(51515u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng);
-    auto wn_one = rand_vec(size_t(hc_dim), rng, 0.25f);
-    for (float& v : wn_one) v += 1.0f;
-
-    std::vector<std::unique_ptr<Buffer>> d_wds, d_wus, d_wns;
-    d_wds.reserve(kCopies);
-    d_wus.reserve(kCopies);
-    d_wns.reserve(kCopies);
-    for (int i = 0; i < kCopies; ++i) {
-        auto bd = std::make_unique<Buffer>(wd_one.raw.size());
-        bd->put(wd_one.raw.data(), wd_one.raw.size());
-        d_wds.push_back(std::move(bd));
-        auto bu = std::make_unique<Buffer>(wu_one.raw.size());
-        bu->put(wu_one.raw.data(), wu_one.raw.size());
-        d_wus.push_back(std::move(bu));
-        d_wns.push_back(std::make_unique<Buffer>(wn_one));
-    }
-
-    auto r0 = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 0.8f);
-    auto bo = rand_vec(size_t(kMaxBenchRows) * size_t(n_embd), rng, 0.5f);
-    auto pinj = rand_vec(size_t(kMaxBenchRows) * size_t(hc), rng, 1.2f);
-    Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * sizeof(float));
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * sizeof(float));
-
-    const double w_bytes = double(wd_one.raw.size() + wu_one.raw.size());
-    const double total_mib = (w_bytes * double(kCopies)) / (1024.0 * 1024.0);
-    int bad = 0;
-    auto measure_us = [&](const char* lbl, int rows, auto&& fn) {
-        for (int w = 0; w < kCopies; ++w) {
-            if (!fn(w)) {
-                std::printf("FAIL v5_cold_bench (%s M=%d): metal_gr_a10_read returned false during warmup iter=%d\n",
-                            lbl, rows, w);
-                ++bad;
-                return 0.0;
-            }
-        }
-        ck(g::stream_synchronize(s));
-        double best = 1e30;
-        constexpr int reps = kCopies * 2;
-        for (int rd = 0; rd < 3; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < reps; ++i) {
-                if (!fn(i)) {
-                    std::printf("FAIL v5_cold_bench (%s M=%d): metal_gr_a10_read returned false during timed rd=%d iter=%d\n",
-                                lbl, rows, rd, i);
-                    ++bad;
-                    return 0.0;
-                }
-            }
-            ck(g::stream_synchronize(s));
-            const double us = std::chrono::duration<double, std::micro>(
-                                  std::chrono::steady_clock::now() - t0).count() / reps;
-            best = std::min(best, us);
-        }
-        return best;
-    };
-
-    const int bench_rows[] = {4, 8, 12, 16, 28, 32};
-    constexpr size_t kN = std::size(bench_rows);
-    double v3_us[kN]{};
-    double v5r_p0[kN]{}, v5r_p1[kN]{};
-    double v5k_p0[kN]{}, v5k_p1[kN]{};
-
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
-    p::metal_gr_a10_set_v5_gz2_override(0);
-    p::metal_gr_a10_set_down_inj_simt_k8_override(0);
-
-    for (size_t ri = 0; ri < kN && bad == 0; ++ri) {
-        const int rows = bench_rows[ri];
-        auto run_gr = [&](int iter) -> bool {
-            const int idx = iter % kCopies;
-            void* xh = nullptr;
-            return p::metal_gr_a10_read(
-                8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                d_r.as(), d_bo.as(), d_pinj.as(), d_wns[size_t(idx)]->as(),
-                d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-        };
-        p::metal_gr_a10_set_v5_override(0);
-        p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-        v3_us[ri] = measure_us("v3_raw", rows, run_gr);
-        if (bad) break;
-        p::metal_gr_a10_set_v5_override(1);
-        p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-        v5r_p0[ri] = measure_us("v5_raw_p0", rows, run_gr);
-        if (bad) break;
-        p::metal_gr_a10_set_pad_arrive_override_for_test(1);
-        v5r_p1[ri] = measure_us("v5_raw_p1", rows, run_gr);
-    }
-
-    // Repack all 40 weight copies in-place on GPU to TileQ8_0_K8 (0 extra VRAM) and register.
-    std::vector<std::unique_ptr<ScopedPlanarPackReg>> regs;
-    if (bad == 0) {
-        regs.reserve(kCopies * 2);
-        for (int i = 0; i < kCopies; ++i) {
-            p::repack_q8_0_to_k8_inplace_gpu(d_wds[size_t(i)]->ptr, hc_dim, n_out, s);
-            p::repack_q8_0_to_k8_inplace_gpu(d_wus[size_t(i)]->ptr, hc_lr, hc_dim, s);
-            regs.push_back(std::make_unique<ScopedPlanarPackReg>(
-                d_wds[size_t(i)]->ptr, wd_one.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, n_out));
-            regs.push_back(std::make_unique<ScopedPlanarPackReg>(
-                d_wus[size_t(i)]->ptr, wu_one.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim));
-        }
-        ck(g::stream_synchronize(s));
-
-        p::metal_gr_a10_set_v5_override(1);
-        for (size_t ri = 0; ri < kN && bad == 0; ++ri) {
-            const int rows = bench_rows[ri];
-            auto run_gr = [&](int iter) -> bool {
-                const int idx = iter % kCopies;
-                void* xh = nullptr;
-                return p::metal_gr_a10_read(
-                    8, d_wds[size_t(idx)]->ptr, 0, nullptr, true, 8, d_wus[size_t(idx)]->ptr,
-                    d_r.as(), d_bo.as(), d_pinj.as(), d_wns[size_t(idx)]->as(),
-                    d_mix.as(), d_inj.as(), &xh, n_embd, hc, hc_lr, rows, eps, s, false);
-            };
-            p::metal_gr_a10_set_pad_arrive_override_for_test(0);
-            v5k_p0[ri] = measure_us("v5_k8_p0", rows, run_gr);
-            if (bad) break;
-            p::metal_gr_a10_set_pad_arrive_override_for_test(1);
-            v5k_p1[ri] = measure_us("v5_k8_p1", rows, run_gr);
-        }
-    }
-
-    if (bad == 0) {
-        std::printf("\n=== Apple10 SLC-Cold GR v5 PAD_ARRIVE=0 vs 1 A/B (%.1f MiB rotating, n_embd=%d, hc=%d, hc_lr=%d, apply=1) ===\n",
-                    total_mib, n_embd, hc, hc_lr);
-        std::printf("%4s | %8s | %9s | %9s | %9s | %9s\n",
-                    "M", "v3_raw", "r_sk8_p0", "r_sk8_p1", "k8_sk8p0", "k8_sk8p1");
-        for (size_t ri = 0; ri < kN; ++ri) {
-            std::printf("%4d | %7.1fus | %8.1fus | %8.1fus | %8.1fus | %8.1fus\n",
-                        bench_rows[ri], v3_us[ri],
-                        v5r_p0[ri], v5r_p1[ri], v5k_p0[ri], v5k_p1[ri]);
-        }
-    }
-
-    p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
-    p::metal_gr_a10_set_v5_gz2_override(-1);
-    p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
-    p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
-    return bad;
-}
-
 int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
-    p::metal_gr_a10_v3_set_override(1);
-    p::metal_gr_a10_v3_norm_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_v5_gz2_override(1);
     p::metal_gr_a10_set_down_inj_simt_k8_override(0);
@@ -2977,8 +3132,6 @@ int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
     p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
     p::metal_gr_a10_set_v5_gz2_override(-1);
     p::metal_gr_a10_set_v5_override(-1);
-    p::metal_gr_a10_v3_norm_set_override(-1);
-    p::metal_gr_a10_v3_set_override(-1);
     if (bad == 0) {
         std::printf("PASS Apple10 gr_a10 v5_gz2 parity (pad_arrive=%d, %d cases, raw+K8, out_xh, hc_lr=32, sep_inj, 16-iter stress, ICB 3x, down_arrive all 0)\n",
                     pad_arrive, checks);
@@ -2987,40 +3140,8 @@ int test_apple10_v5_gz2_parity(g::Stream s, int pad_arrive) {
 }
 
 // =================================================================================================
-// Line 32B: Pure-SIMT TileQ8_0_K8 GR Down+Inject & 0-TGSM GR Up parity + --bench-l32 microbench
+// Line 32B: Pure-SIMT TileQ8_0_K8 GR Down+Inject & 0-TGSM GR Up parity
 // =================================================================================================
-
-struct L32DownRawArgs {
-    const void* w_down = nullptr;
-    const void* w_inj = nullptr;
-    void* xn_h = nullptr;
-    void* lo_h = nullptr;
-    float* out_inj = nullptr;
-    void* down_part = nullptr;
-    void* down_arrive = nullptr;
-    uint64_t row_bytes = 0;
-    int32_t hc_dim = 0;
-    int32_t hc_lr = 0;
-    int32_t n_out = 0;
-    int32_t rows = 0;
-    int32_t sk = 1;
-    uint32_t arrive_stride = 1u;
-};
-static_assert(sizeof(L32DownRawArgs) == 88);
-
-struct L32UpRawArgs {
-    const void* w_up = nullptr;
-    void* lo_h = nullptr;
-    const void* xn_h = nullptr;
-    float* out_mixed = nullptr;
-    void* out_xh = nullptr;
-    uint64_t row_bytes = 0;
-    int32_t n_embd = 0;
-    int32_t hc_lr = 0;
-    int32_t rows = 0;
-    int32_t pad = 0;
-};
-static_assert(sizeof(L32UpRawArgs) == 64);
 
 int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
     int bad = 0;
@@ -3366,12 +3487,17 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
     // 4. Apple10 metal_gr_a10_read integration + 0 extra VRAM + ICB 3x replay.
     if (is_a10) {
         struct SkFuseGuard {
-            SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
-            ~SkFuseGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+            SkFuseGuard() {
+                p::metal_gr_a10_set_sk_fuse_override(0);
+                p::metal_gr_a10_sk2_4sg_set_override(0);
+            }
+            ~SkFuseGuard() {
+                p::metal_gr_a10_sk2_4sg_set_override(-1);
+                p::metal_gr_a10_set_sk_fuse_override(-1);
+            }
         } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(1);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(0);
         p::warm_gr_a10_pipelines();
@@ -3506,10 +3632,9 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
             ++bad;
         }
 
-        // M2 contract check: V3=0, V5=0, SIMT_K8=1 with RAW Q8_0 weights (unregistered, e.g. --dense-requant)
+        // M2 contract check: V5=0, SIMT_K8=1 with RAW Q8_0 weights (unregistered, e.g. --dense-requant)
         // must agree between metal_gr_a10_fits() and metal_gr_a10_read() for rows=2 and rows=24 (v5 fallback).
         {
-            p::metal_gr_a10_v3_set_override(0);
             p::metal_gr_a10_set_v5_override(0);
             p::metal_gr_a10_set_down_inj_simt_k8_override(1);
             Buffer d_wd_raw(wd.raw.size()), d_wu_raw(wu.raw.size());
@@ -3560,7 +3685,6 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
         }
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }
@@ -3570,210 +3694,6 @@ int test_down_inj_simt_k8_parity(g::Stream s, bool is_a10) {
                     down_checks, up_checks, int(is_a10));
     }
     return bad;
-}
-
-int run_l32_bench(g::Stream s, bool is_a10) {
-    constexpr int kLayers = 10;
-    constexpr int n_embd = 2048;
-    constexpr int hc = 4;
-    constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;  // 8192
-    constexpr int n_out = hc_lr + hc;    // 260
-    constexpr int kMaxBenchRows = 32;
-    constexpr int kWarm = 5;
-    constexpr int kIters = 40;
-    std::mt19937 rng(320032u);
-
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng, 0.08f);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
-    const uint64_t down_rb = q::row_bytes(8, hc_dim);
-    const uint64_t up_rb = q::row_bytes(8, hc_lr);
-    const size_t merged_inj_off = size_t(hc_lr) * size_t(down_rb);
-
-    std::vector<std::unique_ptr<Buffer>> wd_raw(kLayers), wd_k8(kLayers), wu_raw(kLayers), wu_k8(kLayers);
-    for (int l = 0; l < kLayers; ++l) {
-        wd_raw[size_t(l)] = std::make_unique<Buffer>(wd_one.raw.size());
-        wd_raw[size_t(l)]->put(wd_one.raw.data(), wd_one.raw.size());
-        wd_k8[size_t(l)] = std::make_unique<Buffer>(wd_one.raw.size());
-        wd_k8[size_t(l)]->put(wd_one.raw.data(), wd_one.raw.size());
-        p::repack_q8_0_to_k8_inplace_gpu(wd_k8[size_t(l)]->ptr, hc_dim, n_out, s);
-
-        wu_raw[size_t(l)] = std::make_unique<Buffer>(wu_one.raw.size());
-        wu_raw[size_t(l)]->put(wu_one.raw.data(), wu_one.raw.size());
-        wu_k8[size_t(l)] = std::make_unique<Buffer>(wu_one.raw.size());
-        wu_k8[size_t(l)]->put(wu_one.raw.data(), wu_one.raw.size());
-        p::repack_q8_0_to_k8_inplace_gpu(wu_k8[size_t(l)]->ptr, hc_lr, hc_dim, s);
-    }
-    ck(g::stream_synchronize(s));
-
-    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
-    auto lo_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_lr), rng, 1.0f);
-    std::vector<uint16_t> xn_u16(xn_f.size()), lo_u16(lo_f.size());
-    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
-    for (size_t i = 0; i < lo_f.size(); ++i) lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
-    Buffer d_xnh(xn_u16.size() * 2ULL), d_loh(lo_u16.size() * 2ULL);
-    d_xnh.put(xn_u16.data(), xn_u16.size() * 2ULL);
-    d_loh.put(lo_u16.data(), lo_u16.size() * 2ULL);
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * 4ULL);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * 4ULL);
-    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * 2ULL);
-    Buffer d_part(size_t(32) * 8ULL * 512ULL * 4ULL);
-    Buffer d_arrive(32ULL * 32ULL * 4ULL);
-    ck(g::memset_async(d_arrive.ptr, 0, 32ULL * 32ULL * 4ULL, s));
-    ck(g::stream_synchronize(s));
-
-    auto bench_us = [&](auto&& fn) {
-        for (int w = 0; w < kWarm; ++w) {
-            for (int l = 0; l < kLayers; ++l) fn(l);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kIters; ++it) {
-            for (int l = 0; l < kLayers; ++l) fn(l);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::micro>(t1 - t0).count() / double(kIters * kLayers);
-    };
-
-    const double down_bytes = double(wd_one.raw.size());
-    const double up_bytes = double(wu_one.raw.size());
-
-    std::printf("\n=== Line 32B SLC-Cold GR Down+Inject (10 layers, n_embd=%d, hc_dim=%d, n_out=%d, is_a10=%d) ===\n",
-                n_embd, hc_dim, n_out, int(is_a10));
-    std::printf("%-4s | %-18s | %9s | %8s | %8s\n", "M", "variant", "us/call", "GB/s", "vs_ref");
-
-    for (int rows : {6, 8, 16, 20, 32}) {
-        double ref_us = 0.0;
-        const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-        const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-        const size_t w0_b = size_t(down_rb) * size_t(hc_lr);
-        const size_t part_b = 16ULL * 8ULL * (rows > 16 ? 512ULL : 256ULL) * 4ULL;
-        const size_t arr_b = 16ULL * 4ULL;
-
-        // Pre-M rotating cold-cache warmup (10x10 layers) to stabilize GPU clocks & SLC before first variant.
-        for (int w = 0; w < 10; ++w) {
-            for (int l = 0; l < kLayers; ++l) {
-                md::gr_a10_down_inj_simt_k8_raw(
-                    wd_k8[size_t(l)]->ptr, nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                    hc_dim, hc, hc_lr, rows, s);
-            }
-        }
-        ck(g::stream_synchronize(s));
-
-        if (is_a10) {
-            for (bool is_k8 : {false, true}) {
-                const char* dk = is_k8
-                    ? (rows > 16 ? "poly_a10_gr_down_v5_q8_k8_m32" : "poly_a10_gr_down_v5_q8_k8_m16")
-                    : (rows > 16 ? "poly_a10_gr_down_v5_q8_0_m32" : "poly_a10_gr_down_v5_q8_0_m16");
-                auto run_v5 = [&](int l) {
-                    const void* wd_p = is_k8 ? wd_k8[size_t(l)]->ptr : wd_raw[size_t(l)]->ptr;
-                    const void* wi_p = static_cast<const uint8_t*>(wd_p) + merged_inj_off;
-                    g::metal::ParallelScope par(s, true);
-                    md::gr_a10_inj_v5_raw(is_k8, wi_p, d_xnh.ptr, d_inj.as(), hc_dim, hc, rows, s, false);
-                    L32DownRawArgs ad{};
-                    ad.w_down = wd_p;
-                    ad.xn_h = d_xnh.ptr;
-                    ad.lo_h = d_loh.ptr;
-                    ad.down_part = d_part.ptr;
-                    ad.down_arrive = d_arrive.ptr;
-                    ad.row_bytes = down_rb;
-                    ad.hc_dim = hc_dim;
-                    ad.hc_lr = hc_lr;
-                    ad.n_out = hc_lr;
-                    ad.rows = rows;
-                    ad.sk = 8;
-                    ad.arrive_stride = 1u;
-                    const void* ptrs[5] = {wd_p, d_xnh.ptr, d_loh.ptr, d_part.ptr, d_arrive.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::W,
-                        g::metal::Access::RW, g::metal::Access::RW};
-                    const size_t sizes[5] = {w0_b, xn_b, lo_b, part_b, arr_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), dk, ad, s,
-                                 {uint32_t(hc_lr / 16), 8u, 1u}, 128u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                };
-                const double us = bench_us(run_v5);
-                if (!is_k8) ref_us = us;
-                const double gbps = (down_bytes + double(xn_b + lo_b)) / (us * 1e3);
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                            rows, is_k8 ? "v5_k8_sk8" : "v5_raw_sk8", us, gbps, ref_us / us);
-            }
-        }
-
-        const double prod_us = bench_us([&](int l) {
-            md::gr_a10_down_inj_simt_k8_raw(
-                wd_k8[size_t(l)]->ptr, nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                hc_dim, hc, hc_lr, rows, s);
-        });
-        if (ref_us <= 0.0) ref_us = prod_us;
-        const double prod_gbps = (down_bytes + double(xn_b + lo_b)) / (prod_us * 1e3);
-        std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                    rows, "simt_k8(prod)", prod_us, prod_gbps, ref_us / prod_us);
-    }
-
-    std::printf("\n=== Line 32B SLC-Cold GR Up + Gate-Mean (10 layers, n_embd=%d, hc_lr=%d, is_a10=%d) ===\n",
-                n_embd, hc_lr, int(is_a10));
-    std::printf("%-4s | %-18s | %9s | %8s | %8s\n", "M", "variant", "us/call", "GB/s", "vs_ref");
-
-    for (int rows : {6, 8, 16, 20, 32}) {
-        double ref_us = 0.0;
-        const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-        const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-        const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-        const double io_b = up_bytes + double(lo_b + xn_b + out_b + xh_b);
-
-        if (rows <= 8) {
-            for (int w = 0; w < 10; ++w) {
-                for (int l = 0; l < kLayers; ++l) {
-                    md::gr_a10_up_simt_k8_raw(wu_k8[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                              d_mix.as(), d_xh.ptr, n_embd, hc_lr, rows, s);
-                }
-            }
-            ck(g::stream_synchronize(s));
-        }
-
-        if (is_a10) {
-            for (bool is_k8 : {false, true}) {
-                const char* uk = is_k8 ? "poly_a10_gr_up_v5_q8_k8" : "poly_a10_gr_up_v5_q8_0";
-                const double us = bench_us([&](int l) {
-                    const void* wu_p = is_k8 ? wu_k8[size_t(l)]->ptr : wu_raw[size_t(l)]->ptr;
-                    L32UpRawArgs au{};
-                    au.w_up = wu_p;
-                    au.lo_h = d_loh.ptr;
-                    au.xn_h = d_xnh.ptr;
-                    au.out_mixed = d_mix.as();
-                    au.out_xh = d_xh.ptr;
-                    au.row_bytes = up_rb;
-                    au.n_embd = n_embd;
-                    au.hc_lr = hc_lr;
-                    au.rows = rows;
-                    const void* ptrs[5] = {wu_p, d_loh.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
-                        g::metal::Access::W, g::metal::Access::W};
-                    const size_t sizes[5] = {wu_one.raw.size(), lo_b, xn_b, out_b, xh_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), uk, au, s,
-                                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                });
-                if (!is_k8) ref_us = us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                            rows, is_k8 ? "up_v5_k8" : "up_v5_raw", us, io_b / (us * 1e3), ref_us / us);
-            }
-        }
-        if (rows <= 8) {
-            const double us = bench_us([&](int l) {
-                md::gr_a10_up_simt_k8_raw(wu_k8[size_t(l)]->ptr, d_loh.ptr, d_xnh.ptr,
-                                          d_mix.as(), d_xh.ptr, n_embd, hc_lr, rows, s);
-            });
-            if (ref_us <= 0.0) ref_us = us;
-            std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %7.2fx\n",
-                        rows, "up_simt_k8", us, io_b / (us * 1e3), ref_us / us);
-        }
-    }
-    return 0;
 }
 
 int test_apple9_gr_simt_k8_standalone(g::Stream s) {
@@ -3973,7 +3893,7 @@ int test_apple9_gr_simt_k8_standalone(g::Stream s) {
 }
 
 // =================================================================================================
-// Apple10 Wide-M (M=9..16) TileQ8_0_K8 GR Down+Inject (exact 12-row) & Pipelined Up Parity + Bench
+// Apple10 Wide-M (M=9..16) TileQ8_0_K8 GR Down+Inject (exact 12-row) & Pipelined Up Parity
 // =================================================================================================
 
 int test_widem_parity(g::Stream s, bool is_a10) {
@@ -4253,7 +4173,6 @@ int test_widem_parity(g::Stream s, bool is_a10) {
         } sk_fuse_guard;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(1);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(1);
         p::metal_gr_a10_widem_set_override(0);
@@ -4528,7 +4447,6 @@ int test_widem_parity(g::Stream s, bool is_a10) {
         p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }
@@ -4550,7 +4468,6 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
             p::metal_gr_a10_set_allow_xq_override(-1);
             p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
             p::metal_gr_a10_set_v5_override(-1);
-            p::metal_gr_a10_v3_set_override(-1);
             p::metal_gr_a10_set_override(-1);
             p::metal_dense_a10_set_override(-1);
         }
@@ -4559,7 +4476,6 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
     int bad = 0;
     p::metal_dense_a10_set_override(1);
     p::metal_gr_a10_set_override(1);
-    p::metal_gr_a10_v3_set_override(1);
     p::metal_gr_a10_set_v5_override(1);
     p::metal_gr_a10_set_allow_xq_override(1);
 
@@ -4876,286 +4792,204 @@ int test_apple10_allow_xq_out_xh_null_parity(g::Stream s) {
     return bad;
 }
 
-// DRAM-cold (>= 420 MiB rotating pools, 200 layers) benchmark for Apple10 wide-M GR kernels (simt_1pass_r12 + up_v5_pipe).
-int run_widem_bench(g::Stream s, bool is_a10) {
-    constexpr int kLayers = 200;  // down: 200 * 2.158 MiB = 431.6 MiB; up: 200 * 2.125 MiB = 425.0 MiB (>= 420 MiB)
+WeightQ8 make_q6k_weight(int n_in, int n_out, std::mt19937& rng, float scale = 0.08f) {
+    WeightQ8 w;
+    const size_t total = size_t(n_out) * size_t(n_in);
+    auto src = rand_vec(total, rng, scale);
+    ggml_quantize_init(GGML_TYPE_Q6_K);
+    const size_t rb = q::row_bytes(14, n_in);
+    w.raw.resize(size_t(n_out) * rb);
+    w.fp32.resize(total);
+    std::vector<float> imp(size_t(n_in), 1.0f);
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, src.data(), w.raw.data(), 0, n_out, n_in, imp.data());
+    ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(w.raw.data(), w.fp32.data(), total);
+    return w;
+}
+
+int test_apple10_up_q6_k_parity(g::Stream s) {
+    struct Guard {
+        ~Guard() {
+            p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
+            p::metal_gr_a10_set_v5_override(-1);
+            p::metal_gr_a10_set_override(-1);
+            p::metal_dense_a10_set_override(-1);
+        }
+    } guard;
+
+    p::metal_dense_a10_set_override(1);
+    p::metal_gr_a10_set_override(1);
+    p::metal_gr_a10_set_v5_override(1);
+
+    int bad = 0;
     constexpr int n_embd = 2048;
     constexpr int hc = 4;
     constexpr int hc_lr = 256;
-    constexpr int hc_dim = hc * n_embd;  // 8192
-    constexpr int n_out = hc_lr + hc;    // 260
-    constexpr int kMaxBenchRows = 16;
-    constexpr int kRounds = 5;
-    constexpr double kCallsPerRd = 81.0;
+    constexpr int hc_dim = hc * n_embd;
+    constexpr float eps = 1e-6f;
+    constexpr float kRelTol = 1.5e-2f;
+    std::mt19937 rng(20260606u);
 
-    static constexpr int kSweepM[] = {6, 8, 10, 12, 16};
-    constexpr size_t kNM = std::size(kSweepM);
+    auto wd = make_q8_weight(hc_dim, hc_lr + hc, rng, 0.08f);
+    auto wu = make_q6k_weight(hc_lr, hc_dim, rng, 0.08f);
+    auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+    for (float& v : wn) v += 1.0f;
 
-    std::mt19937 rng(340299u);
-    auto wd_one = make_q8_weight(hc_dim, n_out, rng, 0.08f);
-    auto wu_one = make_q8_weight(hc_lr, hc_dim, rng, 0.08f);
-    const size_t wd_bytes = wd_one.raw.size();
-    const size_t wu_bytes = wu_one.raw.size();
-    const uint64_t up_rb = q::row_bytes(8, hc_lr);
+    Buffer d_wd_raw(wd.raw.size()), d_wd_k8(wd.raw.size()), d_wu(wu.raw.size()), d_wn(wn);
+    d_wd_raw.put(wd.raw.data(), wd.raw.size());
+    d_wd_k8.put(wd.raw.data(), wd.raw.size());
+    d_wu.put(wu.raw.data(), wu.raw.size());
+    p::repack_q8_0_to_k8_inplace_gpu(d_wd_k8.ptr, hc_dim, hc_lr + hc, s);
+    ck(g::stream_synchronize(s));
+    ScopedPlanarPackReg reg_wd(d_wd_k8.ptr, wd.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, hc_lr + hc);
 
-    auto xn_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_dim), rng, 1.0f);
-    auto lo_f = rand_vec(size_t(kMaxBenchRows) * size_t(hc_lr), rng, 1.0f);
-    std::vector<uint16_t> xn_u16(xn_f.size()), lo_u16(lo_f.size());
-    for (size_t i = 0; i < xn_f.size(); ++i) xn_u16[i] = ggml_fp32_to_fp16(xn_f[i]);
-    for (size_t i = 0; i < lo_f.size(); ++i) lo_u16[i] = ggml_fp32_to_fp16(lo_f[i]);
-    Buffer d_xnh(xn_u16.size() * 2ULL), d_loh(lo_u16.size() * 2ULL);
-    d_xnh.put(xn_u16.data(), xn_u16.size() * 2ULL);
-    d_loh.put(lo_u16.data(), lo_u16.size() * 2ULL);
-    Buffer d_inj(size_t(kMaxBenchRows) * size_t(hc) * 4ULL);
-    Buffer d_mix(size_t(kMaxBenchRows) * size_t(n_embd) * 4ULL);
-    Buffer d_xh(size_t(kMaxBenchRows) * size_t(n_embd) * 2ULL);
+    int checks = 0;
+    float worst_mix = 0.0f;
+    for (bool use_k8 : {false, true}) {
+        p::metal_gr_a10_set_down_inj_simt_k8_override(use_k8 ? 1 : 0);
+        const void* wd_p = use_k8 ? d_wd_k8.ptr : d_wd_raw.ptr;
+        for (int rows : {1, 2, 4, 8, 12, 16, 24}) {
+            const bool apply = ((rows & 1) == 0);
+            auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 0.8f);
+            auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+            auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
 
-    auto bench_median_us = [&](auto&& fn) {
-        for (int l = 0; l < kLayers; ++l) fn(l);
-        ck(g::stream_synchronize(s));
+            std::vector<float> r_ref, inj_ref, mix_ref;
+            run_fp64_gr_ref(r0, bo, pinj, wn, wd.fp32, {}, wu.fp32,
+                            apply, /*has_inject=*/true, /*separate_inj=*/false,
+                            n_embd, hc, hc_lr, rows, eps, r_ref, inj_ref, mix_ref);
 
-        double rds[kRounds]{};
-        for (int rd = 0; rd < kRounds; ++rd) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int l = 0; l < kLayers; ++l) fn(l);
+            const size_t mix_el = size_t(rows) * size_t(n_embd);
+            const size_t inj_el = size_t(rows) * size_t(hc);
+            const size_t xq_b = k::native_q8_1_bytes(n_embd * rows, 1);
+
+            Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
+            Buffer d_mix(mix_el * sizeof(float)), d_inj(inj_el * sizeof(float)), d_xq(xq_b);
+            ck(g::memset_async(d_mix.ptr, 0xFF, mix_el * sizeof(float), s));
+            ck(g::memset_async(d_inj.ptr, 0xFF, inj_el * sizeof(float), s));
+            ck(g::memset_async(d_xq.ptr,  0xFF, xq_b, s));
+
+            void* out_xh = nullptr;
+            const bool ok = p::metal_gr_a10_read(
+                8, wd_p, 0, nullptr, true, 14, d_wu.ptr,
+                d_r.as(), apply ? d_bo.as() : nullptr, apply ? d_pinj.as() : nullptr,
+                d_wn.as(), d_mix.as(), d_inj.as(), &out_xh,
+                n_embd, hc, hc_lr, rows, eps, s, /*use_cached_part_ss=*/false, d_xq.ptr);
             ck(g::stream_synchronize(s));
-            const auto t1 = std::chrono::steady_clock::now();
-            rds[rd] = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(kLayers);
+            if (!ok || !out_xh || !md::gr_a10_down_arrive_all_zero()) {
+                std::printf("FAIL up_q6k k8=%d r=%d: ok=%d xh=%p arrive_zero=%d\n",
+                            int(use_k8), rows, int(ok), out_xh, int(md::gr_a10_down_arrive_all_zero()));
+                ++bad;
+                continue;
+            }
+            const auto got_mix = d_mix.read(mix_el);
+            const auto got_inj = d_inj.read(inj_el);
+            const auto em = eval_l2_err(got_mix, mix_ref);
+            const auto ei = eval_l2_err(got_inj, inj_ref);
+            worst_mix = std::max(worst_mix, em.rel_err);
+            if (!em.finite || em.rel_err >= kRelTol || !ei.finite || ei.rel_err >= kRelTol) {
+                std::printf("FAIL up_q6k k8=%d r=%d: mix_rel=%.3e inj_rel=%.3e\n",
+                            int(use_k8), rows, em.rel_err, ei.rel_err);
+                ++bad;
+                continue;
+            }
+            std::vector<uint16_t> xh_u16(mix_el);
+            ck(g::memcpy_sync(xh_u16.data(), out_xh, mix_el * sizeof(uint16_t), g::kDeviceToHost));
+            std::vector<float> xh_f(mix_el);
+            for (size_t i = 0; i < mix_el; ++i) xh_f[i] = ggml_fp16_to_fp32(xh_u16[i]);
+            const auto ex = eval_l2_err(xh_f, got_mix);
+            if (!ex.finite || ex.rel_err >= 2e-3f) {
+                std::printf("FAIL up_q6k out_xh k8=%d r=%d: rel=%.3e\n", int(use_k8), rows, ex.rel_err);
+                ++bad;
+                continue;
+            }
+            ++checks;
         }
-        std::sort(rds, rds + kRounds);
-        return rds[kRounds / 2];
-    };
+    }
 
-    double dn_prod[kNM]{}, dn_widem[kNM]{};
-    double up_prod[kNM]{}, up_widem[kNM]{};
-
-    // ---- Stage 1: DRAM-cold gr_down_inj [260, 8192] pool (>= 420 MiB) ----
+    // ICB capture + mutated-input replay for TileQ8_0_K8 down + Q6_K up (rows=8)
     {
-        const size_t pool_bytes = size_t(kLayers) * wd_bytes;
-        Buffer wd_pool(pool_bytes);
-        if (void* hv = g::host_view(wd_pool.ptr)) {
-            auto* dst = static_cast<uint8_t*>(hv);
-            for (int l = 0; l < kLayers; ++l) {
-                std::memcpy(dst + size_t(l) * wd_bytes, wd_one.raw.data(), wd_bytes);
-            }
+        p::metal_gr_a10_set_down_inj_simt_k8_override(1);
+        const int rows = 8;
+        const size_t r_el = size_t(rows) * size_t(hc_dim);
+        const size_t m_el = size_t(rows) * size_t(n_embd);
+        const size_t i_el = size_t(rows) * size_t(hc);
+        auto r0_a = rand_vec(r_el, rng, 0.8f);
+        auto r0_b = rand_vec(r_el, rng, 0.9f);
+
+        Buffer d_re(r0_a), d_me(m_el * sizeof(float)), d_ie(i_el * sizeof(float));
+        p::metal_gr_a10_read(8, d_wd_k8.ptr, 0, nullptr, true, 14, d_wu.ptr,
+                             d_re.as(), nullptr, nullptr, d_wn.as(), d_me.as(), d_ie.as(), nullptr,
+                             n_embd, hc, hc_lr, rows, eps, s);
+        ck(g::stream_synchronize(s));
+        auto exp_a = d_me.read(m_el);
+        d_re.put(r0_b.data(), r_el * sizeof(float));
+        p::metal_gr_a10_read(8, d_wd_k8.ptr, 0, nullptr, true, 14, d_wu.ptr,
+                             d_re.as(), nullptr, nullptr, d_wn.as(), d_me.as(), d_ie.as(), nullptr,
+                             n_embd, hc, hc_lr, rows, eps, s);
+        ck(g::stream_synchronize(s));
+        auto exp_b = d_me.read(m_el);
+
+        Buffer d_rg(r0_a), d_mg(m_el * sizeof(float)), d_ig(i_el * sizeof(float));
+        ck(g::begin_capture(s));
+        const bool cok = p::metal_gr_a10_read(8, d_wd_k8.ptr, 0, nullptr, true, 14, d_wu.ptr,
+                                              d_rg.as(), nullptr, nullptr, d_wn.as(), d_mg.as(), d_ig.as(), nullptr,
+                                              n_embd, hc, hc_lr, rows, eps, s);
+        g::Graph gr{};
+        ck(g::end_capture(s, &gr));
+        if (!cok) {
+            g::graph_destroy(gr);
+            std::printf("FAIL up_q6k ICB capture returned false\n");
+            ++bad;
         } else {
-            for (int l = 0; l < kLayers; ++l) {
-                ck(g::memcpy_sync(static_cast<uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes,
-                                  wd_one.raw.data(), wd_bytes, g::kHostToDevice));
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            d_rg.put(r0_a.data(), r_el * sizeof(float));
+            ck(g::memset_async(d_mg.ptr, 0xFF, m_el * sizeof(float), s));
+            ck(g::graph_launch(ex, s));
+            ck(g::stream_synchronize(s));
+            auto got_a = d_mg.read(m_el);
+            d_rg.put(r0_b.data(), r_el * sizeof(float));
+            ck(g::memset_async(d_mg.ptr, 0xFF, m_el * sizeof(float), s));
+            ck(g::graph_launch(ex, s));
+            ck(g::stream_synchronize(s));
+            auto got_b = d_mg.read(m_el);
+            if (std::memcmp(got_a.data(), exp_a.data(), m_el * sizeof(float)) != 0 ||
+                std::memcmp(got_b.data(), exp_b.data(), m_el * sizeof(float)) != 0 ||
+                std::memcmp(got_a.data(), got_b.data(), m_el * sizeof(float)) == 0) {
+                std::printf("FAIL up_q6k ICB replay mismatch\n");
+                ++bad;
             }
-        }
-        p::repack_q8_0_to_k8_inplace_gpu(wd_pool.ptr, hc_dim, n_out, s, kLayers, wd_bytes);
-        ck(g::stream_synchronize(s));
-
-        auto layer_ptr = [&](int l) -> const void* {
-            return static_cast<const uint8_t*>(wd_pool.ptr) + size_t(l) * wd_bytes;
-        };
-
-        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_down_inj_simt_k8_raw(
-                layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                hc_dim, hc, hc_lr, 6, s);
-        }
-        ck(g::stream_synchronize(s));
-
-        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Down+Inject [260, 8192] "
-                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
-                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
-        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
-                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
-
-        for (size_t mi = 0; mi < kNM; ++mi) {
-            const int rows = kSweepM[mi];
-            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-            const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
-            const double io_b = double(wd_bytes + xn_b + lo_b + inj_b);
-
-            const double p_us = bench_median_us([&](int l) {
-                md::gr_a10_down_inj_simt_k8_raw(
-                    layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                    hc_dim, hc, hc_lr, rows, s);
-            });
-            dn_prod[mi] = p_us;
-            dn_widem[mi] = p_us;
-            std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                        rows, "prod_simt_k8", p_us, io_b / (p_us * 1e3), p_us * kCallsPerRd / 1e3, 1.0);
-
-            if (rows == 12) {
-                const double r12_us = bench_median_us([&](int l) {
-                    md::gr_a10_down_inj_simt_k8_r12_raw(
-                        layer_ptr(l), nullptr, true, d_xnh.ptr, d_loh.ptr, d_inj.as(),
-                        hc_dim, hc, hc_lr, rows, s);
-                });
-                dn_widem[mi] = r12_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "simt_1pass_r12",
-                            r12_us, io_b / (r12_us * 1e3), r12_us * kCallsPerRd / 1e3, p_us / r12_us);
-            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
         }
     }
 
-    // ---- Stage 2: DRAM-cold gr_up [8192, 256] pool (>= 420 MiB) ----
-    {
-        const size_t pool_bytes = size_t(kLayers) * wu_bytes;
-        Buffer wu_pool(pool_bytes);
-        if (void* hv = g::host_view(wu_pool.ptr)) {
-            auto* dst = static_cast<uint8_t*>(hv);
-            for (int l = 0; l < kLayers; ++l) {
-                std::memcpy(dst + size_t(l) * wu_bytes, wu_one.raw.data(), wu_bytes);
-            }
-        } else {
-            for (int l = 0; l < kLayers; ++l) {
-                ck(g::memcpy_sync(static_cast<uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes,
-                                  wu_one.raw.data(), wu_bytes, g::kHostToDevice));
-            }
-        }
-        p::repack_q8_0_to_k8_inplace_gpu(wu_pool.ptr, hc_lr, hc_dim, s, kLayers, wu_bytes);
-        ck(g::stream_synchronize(s));
-
-        auto layer_ptr = [&](int l) -> const void* {
-            return static_cast<const uint8_t*>(wu_pool.ptr) + size_t(l) * wu_bytes;
-        };
-
-        // Full pool warmup pass before M=6 so first-touch page faults and GPU clock ramp do not distort M=6.
-        for (int l = 0; l < kLayers; ++l) {
-            md::gr_a10_up_simt_k8_raw(
-                layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                n_embd, hc_lr, 6, s);
-        }
-        ck(g::stream_synchronize(s));
-
-        std::printf("\n=== Apple10 GR Wide-M DRAM-Cold Up + Gate-Mean [8192, 256] "
-                    "(%d layers = %.1f MiB, is_a10=%d) ===\n",
-                    kLayers, double(pool_bytes) / (1024.0 * 1024.0), int(is_a10));
-        std::printf("%-4s | %-18s | %9s | %8s | %10s | %8s\n",
-                    "M", "variant", "us/call", "GB/s", "81x ms/rd", "vs_prod");
-
-        for (size_t mi = 0; mi < kNM; ++mi) {
-            const int rows = kSweepM[mi];
-            const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
-            const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
-            const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
-            const size_t xh_b = 2ULL * size_t(rows) * size_t(n_embd);
-            const double io_b = double(wu_bytes + lo_b + xn_b + out_b + xh_b);
-
-            double ref_us = 0.0;
-            if (rows <= 8) {
-                const double ps_us = bench_median_us([&](int l) {
-                    md::gr_a10_up_simt_k8_raw(
-                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                        n_embd, hc_lr, rows, s);
-                });
-                ref_us = ps_us;
-                up_prod[mi] = ps_us;
-                up_widem[mi] = ps_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "prod_up_simt_k8", ps_us, io_b / (ps_us * 1e3), ps_us * kCallsPerRd / 1e3, 1.0);
-            }
-
-            if (is_a10) {
-                const double pv_us = bench_median_us([&](int l) {
-                    const void* wu_p = layer_ptr(l);
-                    L32UpRawArgs au{};
-                    au.w_up = wu_p;
-                    au.lo_h = d_loh.ptr;
-                    au.xn_h = d_xnh.ptr;
-                    au.out_mixed = d_mix.as();
-                    au.out_xh = d_xh.ptr;
-                    au.row_bytes = up_rb;
-                    au.n_embd = n_embd;
-                    au.hc_lr = hc_lr;
-                    au.rows = rows;
-                    const void* ptrs[5] = {wu_p, d_loh.ptr, d_xnh.ptr, d_mix.ptr, d_xh.ptr};
-                    const g::metal::Access modes[5] = {
-                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
-                        g::metal::Access::W, g::metal::Access::W};
-                    const size_t sizes[5] = {wu_bytes, lo_b, xn_b, out_b, xh_b};
-                    md::dispatch("poly_gr_a10", md::gr_a10_source(), "poly_a10_gr_up_v5_q8_k8", au, s,
-                                 {uint32_t((n_embd + 15) / 16), 1u, 1u}, 256u,
-                                 {ptrs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
-                });
-                if (ref_us <= 0.0) {
-                    ref_us = pv_us;
-                    up_prod[mi] = pv_us;
-                }
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "prod_up_v5_k8", pv_us, io_b / (pv_us * 1e3), pv_us * kCallsPerRd / 1e3, ref_us / pv_us);
-
-                const double pipe_us = bench_median_us([&](int l) {
-                    md::gr_a10_up_v5_k8_pipe_raw(
-                        layer_ptr(l), d_loh.ptr, d_xnh.ptr, d_mix.as(), d_xh.ptr,
-                        n_embd, hc_lr, rows, s);
-                });
-                if (rows >= 9) up_widem[mi] = pipe_us;
-                std::printf("%-4d | %-18s | %7.2fus | %6.1fGB | %8.3fms | %7.2fx\n",
-                            rows, "up_v5_pipe", pipe_us, io_b / (pipe_us * 1e3), pipe_us * kCallsPerRd / 1e3, ref_us / pipe_us);
-            }
-        }
+    if (bad == 0) {
+        std::printf("PASS Apple10 Q6_K GR Up (raw+K8 down, rows=1..24 + out_xh + out_xq + ICB, %d cases, worst_rel=%.3e)\n",
+                    checks, worst_mix);
     }
-
-    // ---- Stage 3: Combined 81x (down + up) ms/rd summary ----
-    std::printf("\n=== Apple10 GR Wide-M Combined 81x (down + up) ms/rd Summary (simt_1pass_r12@12 + up_v5_pipe@9..16) ===\n");
-    std::printf("%-4s | %9s | %9s | %10s\n", "M", "prod_ms", "widem_ms", "delta");
-    for (size_t mi = 0; mi < kNM; ++mi) {
-        if (!is_a10 && kSweepM[mi] > 8) {
-            std::printf("%-4d | %9s | %9s | %10s\n", kSweepM[mi], "n/a", "n/a", "(A10 MPP)");
-            continue;
-        }
-        const double prod_ms = (dn_prod[mi] + up_prod[mi]) * kCallsPerRd / 1e3;
-        const double widem_ms = (dn_widem[mi] + up_widem[mi]) * kCallsPerRd / 1e3;
-        std::printf("%-4d | %7.3fms | %7.3fms | %+8.3fms\n",
-                    kSweepM[mi], prod_ms, widem_ms, widem_ms - prod_ms);
-    }
-    return 0;
+    return bad;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    bool do_bench_l32 = false;
-    bool do_bench_widem = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-        if (std::string_view(argv[i]) == "--bench-l32") do_bench_l32 = true;
-        if (std::string_view(argv[i]) == "--bench-widem") do_bench_widem = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
 
     int bad = 0;
     const bool is_a10 = md::is_apple10();
-    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v3=%d, v3_norm=%d, v5=%d, simt_k8=%d, widem=%d\n",
+    std::printf("gr_a10_parity: is_apple10=%d, optimize=%d, dense_a10=%d, gr_a10=%d, v5=%d, simt_k8=%d, widem=%d\n",
                 int(is_a10), int(g::metal::optimize()), int(p::metal_dense_a10_enabled()),
-                int(p::metal_gr_a10_enabled()), int(p::metal_gr_a10_v3_enabled()),
-                int(p::metal_gr_a10_v3_norm_enabled()), int(p::gr_a10_v5_enabled()),
+                int(p::metal_gr_a10_enabled()), int(p::gr_a10_v5_enabled()),
                 int(p::metal_gr_a10_down_inj_simt_k8_enabled()),
                 int(p::metal_gr_a10_widem_enabled()));
 
-    if (do_bench_l32) {
-        bad += check_compile_all_pipelines();
-        if (bad == 0) bad += run_l32_bench(s, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
-        return bad == 0 ? 0 : 1;
-    }
-    if (do_bench_widem) {
-        bad += check_compile_all_pipelines();
-        if (bad == 0) bad += run_widem_bench(s, is_a10);
-        ck(g::stream_destroy(s));
-        std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);
-        return bad == 0 ? 0 : 1;
-    }
-
     if (!is_a10) {
-        if (p::metal_gr_a10_enabled() || p::metal_gr_a10_v3_enabled() ||
-            p::metal_gr_a10_v3_norm_enabled() || p::gr_a10_v5_enabled() ||
+        if (p::metal_gr_a10_enabled() || p::gr_a10_v5_enabled() ||
             p::metal_gr_a10_allow_xq_enabled()) {
-            std::printf("FAIL non-Apple10: gr_a10/v3/v3_norm/v5/allow_xq enabled returned true\n");
+            std::printf("FAIL non-Apple10: gr_a10/v5/allow_xq enabled returned true\n");
             ++bad;
         }
         p::warm_gr_a10_pipelines();
@@ -5180,44 +5014,37 @@ int main(int argc, char** argv) {
             std::printf("FAIL non-Apple10: metal_gr_a10_moe_combine_gr_write_ss returned true\n");
             ++bad;
         }
-        // Toggle every override (v3, v3_norm, v5, pad_arrive, gz2) on non-Apple10 and verify 0 extra VRAM & disabled gates
-        for (int v3_ov : {0, 1}) {
-            for (int nm_ov : {0, 1}) {
-                for (int v5_ov : {0, 1}) {
-                    for (int pad_ov : {0, 1}) {
-                        for (int gz2_ov : {0, 1}) {
-                            p::metal_gr_a10_set_override(1);
-                            p::metal_gr_a10_v3_set_override(v3_ov);
-                            p::metal_gr_a10_v3_norm_set_override(nm_ov);
-                            p::metal_gr_a10_set_v5_override(v5_ov);
-                            p::metal_gr_a10_set_pad_arrive_override_for_test(pad_ov);
-                            p::metal_gr_a10_set_v5_gz2_override(gz2_ov);
-                            if (p::metal_gr_a10_enabled() || p::metal_gr_a10_v3_enabled() ||
-                                p::metal_gr_a10_v3_norm_enabled() || p::gr_a10_v5_enabled() ||
-                                p::metal_gr_a10_pad_arrive_enabled() || p::metal_gr_a10_v5_gz2_enabled()) {
-                                std::printf("FAIL non-Apple10: override enabled gr_a10 (v3=%d nm=%d v5=%d pad=%d gz2=%d)\n",
-                                            v3_ov, nm_ov, v5_ov, pad_ov, gz2_ov);
-                                ++bad;
-                            }
-                            if (md::gr_a10_pad_arrive_flag_on() != (pad_ov != 0)) {
-                                std::printf("FAIL non-Apple10: pad_arrive flag mismatch (%d != %d)\n",
-                                            int(md::gr_a10_pad_arrive_flag_on()), pad_ov);
-                                ++bad;
-                            }
-                            if (md::gr_a10_v5_gz2_flag_on() != (gz2_ov != 0)) {
-                                std::printf("FAIL non-Apple10: v5_gz2 flag mismatch (%d != %d)\n",
-                                            int(md::gr_a10_v5_gz2_flag_on()), gz2_ov);
-                                ++bad;
-                            }
-                            p::warm_gr_a10_pipelines();
-                            if (md::gr_a10_scratch_allocated_bytes() != 0 ||
-                                md::gr_a10_down_arrive_tiles() != 0) {
-                                std::printf("FAIL non-Apple10: allocated %zu bytes (tiles=%u) under overrides\n",
-                                            md::gr_a10_scratch_allocated_bytes(),
-                                            md::gr_a10_down_arrive_tiles());
-                                ++bad;
-                            }
-                        }
+        // Toggle every override (v5, pad_arrive, gz2) on non-Apple10 and verify 0 extra VRAM & disabled gates
+        for (int v5_ov : {0, 1}) {
+            for (int pad_ov : {0, 1}) {
+                for (int gz2_ov : {0, 1}) {
+                    p::metal_gr_a10_set_override(1);
+                    p::metal_gr_a10_set_v5_override(v5_ov);
+                    p::metal_gr_a10_set_pad_arrive_override_for_test(pad_ov);
+                    p::metal_gr_a10_set_v5_gz2_override(gz2_ov);
+                    if (p::metal_gr_a10_enabled() || p::gr_a10_v5_enabled() ||
+                        p::metal_gr_a10_pad_arrive_enabled() || p::metal_gr_a10_v5_gz2_enabled()) {
+                        std::printf("FAIL non-Apple10: override enabled gr_a10 (v5=%d pad=%d gz2=%d)\n",
+                                    v5_ov, pad_ov, gz2_ov);
+                        ++bad;
+                    }
+                    if (md::gr_a10_pad_arrive_flag_on() != (pad_ov != 0)) {
+                        std::printf("FAIL non-Apple10: pad_arrive flag mismatch (%d != %d)\n",
+                                    int(md::gr_a10_pad_arrive_flag_on()), pad_ov);
+                        ++bad;
+                    }
+                    if (md::gr_a10_v5_gz2_flag_on() != (gz2_ov != 0)) {
+                        std::printf("FAIL non-Apple10: v5_gz2 flag mismatch (%d != %d)\n",
+                                    int(md::gr_a10_v5_gz2_flag_on()), gz2_ov);
+                        ++bad;
+                    }
+                    p::warm_gr_a10_pipelines();
+                    if (md::gr_a10_scratch_allocated_bytes() != 0 ||
+                        md::gr_a10_down_arrive_tiles() != 0) {
+                        std::printf("FAIL non-Apple10: allocated %zu bytes (tiles=%u) under overrides\n",
+                                    md::gr_a10_scratch_allocated_bytes(),
+                                    md::gr_a10_down_arrive_tiles());
+                        ++bad;
                     }
                 }
             }
@@ -5266,13 +5093,11 @@ int main(int argc, char** argv) {
         p::metal_gr_a10_set_allow_xq_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
-        std::printf("PASS non-Apple10 policy & zero-VRAM gates (0 bytes allocated across v1/v3/v5/pad_arrive overrides)\n");
+        std::printf("PASS non-Apple10 policy & zero-VRAM gates (0 bytes allocated across v3/v5/pad_arrive overrides)\n");
 
         // Live GPU parity for pure-Metal kernels (norm_write_h + moe_combine_ss + apply_norm_h + inj_v5_{q8_0,q8_k8}),
-        // Apple9+ standalone SIMT K8 end-to-end read, q4_gr_* Q8_0_K8 safe rejection, and compile-check all 18 MSL pipelines.
+        // Apple9+ standalone SIMT K8 end-to-end read, q4_gr_* Q8_0_K8 safe rejection, and compile-check all 16 MSL pipelines.
         bad += test_apple9_gr_simt_k8_standalone(s);
         bad += test_norm_write_h_parity(s);
         bad += test_moe_combine_ss_and_apply_norm_parity(s);
@@ -5280,11 +5105,11 @@ int main(int argc, char** argv) {
         bad += test_down_inj_simt_k8_parity(s, /*is_a10=*/false);
         bad += test_widem_parity(s, /*is_a10=*/false);
         bad += test_q4_gr_q8_k8_safe_reject(s);
+        bad += test_sk2_4sg_policy_and_zero_compile(false);
+        bad += test_sk2_4sg_parity_and_icb(s, /*is_a10=*/false);
         bad += check_compile_all_pipelines();
-        if (do_bench) {
-            bad += run_l32_bench(s, /*is_a10=*/false);
-        }
     } else {
+        bad += test_sk2_4sg_policy_and_zero_compile(true);
         bad += test_apple10_policy(s);
         // Check initial warm_gr_a10_pipelines() exact scratch bytes/stride/tiles while scratch is still 0 bytes
         // (before test_down_inj_simt_k8_parity allocates an intermediate 16-tile buffer under v5=0).
@@ -5319,27 +5144,30 @@ int main(int argc, char** argv) {
         bad += test_q4_gr_q8_k8_safe_reject(s);
         bad += check_compile_all_pipelines();
 
-        // Existing Checkpoint #3 v1 parity, stress & graph replay (intact!)
-        // Pin SK_FUSE=0 across v1/v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v1/v3/v5/v5_gz2
-        // so default-ON SK_FUSE/WIDEM do not intercept rows 9..16 before those paths execute.
+        // Pin SK_FUSE=0 and SK2_4SG=0 across v3/v5/v5_gz2/widem integration sections and WIDEM=0 across v3/v5/v5_gz2
+        // so default-ON SK_FUSE/WIDEM (or env SK2_4SG=1) do not intercept rows before those paths execute.
         struct SkFuseIsolateGuard {
-            SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(0); }
-            ~SkFuseIsolateGuard() { p::metal_gr_a10_set_sk_fuse_override(-1); }
+            SkFuseIsolateGuard() {
+                p::metal_gr_a10_set_sk_fuse_override(0);
+                p::metal_gr_a10_sk2_4sg_set_override(0);
+            }
+            ~SkFuseIsolateGuard() {
+                p::metal_gr_a10_sk2_4sg_set_override(-1);
+                p::metal_gr_a10_set_sk_fuse_override(-1);
+            }
         } sk_fuse_iso;
         p::metal_dense_a10_set_override(1);
         p::metal_gr_a10_set_override(1);
-        p::metal_gr_a10_v3_set_override(0);
         p::metal_gr_a10_set_v5_override(0);
         p::metal_gr_a10_set_down_inj_simt_k8_override(0);
         p::metal_gr_a10_widem_set_override(0);
         bad += test_apple10_full_parity(s);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/false, /*rows=*/8);
         bad += test_apple10_graph_replay(s);
 
-        // v3 (down_v3_fast + up_v3a + V3_NORM=1) full parity, Split-K stress (m16 & m32), & ICB 3x replay
+        // v3 (down_v3_fast + up_v3a + cached norm) full parity, Split-K stress (m16 & m32), & ICB 3x replay
         bad += test_apple10_v3_parity(s);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/true, /*rows=*/8);
-        bad += test_apple10_splitk_stress(s, /*use_v3=*/true, /*rows=*/24);
+        bad += test_apple10_splitk_stress(s, /*rows=*/8);
+        bad += test_apple10_splitk_stress(s, /*rows=*/24);
         bad += test_apple10_v3_graph_replay(s, /*with_moe_ss=*/false);
         bad += test_apple10_v3_graph_replay(s, /*with_moe_ss=*/true);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
@@ -5367,19 +5195,18 @@ int main(int argc, char** argv) {
         // Apple10 STRATA_METAL_GR_A10_ALLOW_XQ out_xh == nullptr + Q8_1 roundtrip + ICB replay (rows=4,8,16)
         bad += test_apple10_allow_xq_out_xh_null_parity(s);
 
-        if (do_bench) {
-            run_apple10_bench(s);
-            bad += run_apple10_v5_cold_bench(s);
-            bad += run_l32_bench(s, /*is_a10=*/true);
-        }
+        // Apple10 Q6_K GR Up (TileQ8_0_K8 & raw Q8_0 down, rows=1..24 + out_xh + out_xq + ICB)
+        bad += test_apple10_up_q6_k_parity(s);
+
+        // Apple10 STRATA_METAL_GR_A10_SK2_4SG parity, tail-bounds, & 3x ICB replay
+        bad += test_sk2_4sg_parity_and_icb(s, /*is_a10=*/true);
+
         p::metal_gr_a10_set_allow_xq_override(-1);
         p::metal_gr_a10_widem_set_override(-1);
         p::metal_gr_a10_set_pad_arrive_override_for_test(-1);
         p::metal_gr_a10_set_down_inj_simt_k8_override(-1);
         p::metal_gr_a10_set_v5_gz2_override(-1);
         p::metal_gr_a10_set_v5_override(-1);
-        p::metal_gr_a10_v3_norm_set_override(-1);
-        p::metal_gr_a10_v3_set_override(-1);
         p::metal_gr_a10_set_override(-1);
         p::metal_dense_a10_set_override(-1);
     }

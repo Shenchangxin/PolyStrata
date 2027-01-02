@@ -6,6 +6,7 @@
 #include "launch.hpp"
 #include "moe_mpp.hpp"
 #include "moe_prof_bytes.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -104,6 +107,7 @@ struct PlanarRegistry {
     std::mutex mu;
     std::vector<PlanarEntry> entries;
     std::atomic<bool> active_all{false};
+    std::atomic<bool> active_q4k_n16{false};
 };
 
 PlanarRegistry& registry() {
@@ -122,11 +126,14 @@ bool entries_strided_disjoint(const PlanarEntry& x, const PlanarEntry& y) noexce
 
 void refresh_registry_flags_locked(PlanarRegistry& r) noexcept {
     uintptr_t cur_max = 0;
+    bool any_q4k_n16 = false;
     for (auto& e : r.entries) {
         if (e.hi > cur_max) cur_max = e.hi;
         e.prefix_max_hi = cur_max;
+        if (e.fmt == PlanarPackFormat::Q4_K_N16) any_q4k_n16 = true;
     }
     r.active_all.store(!r.entries.empty(), std::memory_order_release);
+    r.active_q4k_n16.store(any_q4k_n16, std::memory_order_release);
 }
 
 const std::string& repack_raw_source() {
@@ -152,15 +159,23 @@ const std::string& repack_a10_source() {
     return src;
 }
 
+const std::string& repack_q6k_n16_a10_source() {
+    static const std::string src = metal_detail::read_source(STRATA_POLY_REPACK_Q6K_N16_SOURCE);
+    return src;
+}
+
 bool env_is_one(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v && std::string_view(v) == "1";
+    return strata::poly::env::env_flag_default(name, false, strata::poly::env::BoolParse::ExactOne);
 }
 
 std::atomic<int> g_override_planar_q6k_tm32_ft1{-1};
 std::atomic<int> g_override_q6n8_wide_head{-1};
 std::atomic<int> g_override_q6n8_wide_head_r256{-1};
 std::atomic<int> g_override_planar_moe_n16{-1};
+std::atomic<int> g_override_head_q6k_n16{-1};
+std::atomic<int> g_override_q6_n16_m1_mode{0};
+std::atomic<int> g_override_muse_planar_q4k_n16{-1};
+std::atomic<int> g_override_muse_planar_q4k_n16_head{-1};
 
 inline uint32_t cpu_rd32(const uint8_t* p) noexcept {
     uint32_t v = 0;
@@ -510,10 +525,15 @@ void metal_planar_pack_clear_registry() {
     std::lock_guard<std::mutex> lk(r.mu);
     r.entries.clear();
     r.active_all.store(false, std::memory_order_release);
+    r.active_q4k_n16.store(false, std::memory_order_release);
+}
+
+bool metal_planar_q4k_n16_registry_active() noexcept {
+    return registry().active_q4k_n16.load(std::memory_order_acquire);
 }
 
 PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_in_out,
-                                               int64_t* n_out_out) noexcept {
+                                               int64_t* n_out_out, const void** base_out) noexcept {
     if (!dev_ptr) return PlanarPackFormat::None;
     auto& r = registry();
     if (!r.active_all.load(std::memory_order_acquire)) return PlanarPackFormat::None;
@@ -530,18 +550,34 @@ PlanarPackFormat metal_planar_pack_query_entry(const void* dev_ptr, int64_t* n_i
         }
         if (n_in_out) *n_in_out = it->n_in;
         if (n_out_out) *n_out_out = it->n_out;
+        if (base_out) {
+            const uintptr_t elem_base = (it->stride_bytes != 0ULL)
+                ? (it->lo + ((addr - it->lo) / it->stride_bytes) * it->stride_bytes)
+                : it->lo;
+            *base_out = reinterpret_cast<const void*>(elem_base);
+        }
         return it->fmt;
     }
     return PlanarPackFormat::None;
 }
 
 PlanarPackFormat metal_planar_pack_query(const void* dev_ptr) noexcept {
-    return metal_planar_pack_query_entry(dev_ptr, nullptr, nullptr);
+    return metal_planar_pack_query_entry(dev_ptr, nullptr, nullptr, nullptr);
 }
 
 int metal_planar_q8_k8_mode() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q8_K8");
+    if (!raw) {
+        const int mode = metal_detail::metal_tier_defaults_now().planar_q8_k8_mode;
+        if (mode == kPlanarQ8K8Off) return kPlanarQ8K8Off;
+        try {
+            return (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp)
+                       ? mode
+                       : kPlanarQ8K8Off;
+        } catch (...) {
+            return kPlanarQ8K8Off;
+        }
+    }
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ8K8Off;
@@ -553,8 +589,7 @@ int metal_planar_q8_k8_mode() noexcept {
 }
 
 static bool metal_planar_q8_k8_explicit_set() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    return raw != nullptr && *raw != '\0';
+    return strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q8_K8") != nullptr;
 }
 
 bool metal_planar_q8_k8_explicit_off() noexcept {
@@ -602,11 +637,21 @@ bool metal_planar_q8_k8_allowed(bool metal_optimize, bool has_dense_requant, boo
 
 namespace {
 
-const char* select_q8_k8_mmvq_kernel(int rows) noexcept {
+const char* select_q8_k8_mmvq_kernel(int rows, bool ksg4) noexcept {
+    if (ksg4) {
+        if (rows <= 1) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r1";
+        if (rows == 2) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r2";
+        if (rows <= 4) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r4";
+        return "poly_mmvq_q8_0_k8_q8_1_ksg4_r8";
+    }
     if (rows <= 1) return "poly_mmvq_q8_0_k8_q8_1_r1";
     if (rows == 2) return "poly_mmvq_q8_0_k8_q8_1_r2";
     if (rows <= 4) return "poly_mmvq_q8_0_k8_q8_1_r4";
     return "poly_mmvq_q8_0_k8_q8_1_r8";
+}
+
+inline bool q8_k8_mmvq_use_ksg4(int ni, uint64_t total_no) noexcept {
+    return (ni >= 1024) && (total_no > 0ULL) && (total_no <= 8192ULL);
 }
 
 }  // namespace
@@ -623,7 +668,8 @@ void planar_q8_k8_mmvq(const void* w_k8, const void* x_q8_1, float* y, int ni, i
     }
     const size_t x_row = kernels::native_q8_1_bytes(ni);
     const size_t w_b = size_t(no) * size_t(ni / 256) * 272ULL;
-    const uint32_t gx = uint32_t((uint64_t(no) + 3ULL) / 4ULL);
+    const bool ksg4 = q8_k8_mmvq_use_ksg4(ni, uint64_t(no));
+    const uint32_t gx = ksg4 ? uint32_t(no) : uint32_t((uint64_t(no) + 3ULL) / 4ULL);
     for (int at = 0; at < rows; at += 8) {
         const int chunk = std::min(8, rows - at);
         PlanarQ8Args a{};
@@ -646,7 +692,7 @@ void planar_q8_k8_mmvq(const void* w_k8, const void* x_q8_1, float* y, int ni, i
         }
         const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
         const size_t sizes[3] = {w_b, x_b, y_b};
-        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk), a, stream,
+        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk, ksg4), a, stream,
                                {gx, 1u, 1u}, 128u, {a.p, 3u, true, nullptr, modes, sizes, true}, 0,
                                /*fast_math=*/false);
     }
@@ -671,7 +717,8 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
     }
     const size_t row_b = size_t(ni / 256) * 272ULL;
     const size_t x_row = kernels::native_q8_1_bytes(ni);
-    const uint32_t gx = uint32_t((total_no + 3ULL) / 4ULL);
+    const bool ksg4 = q8_k8_mmvq_use_ksg4(ni, total_no);
+    const uint32_t gx = ksg4 ? uint32_t(total_no) : uint32_t((total_no + 3ULL) / 4ULL);
     for (int at = 0; at < rows; at += 8) {
         const int chunk = std::min(8, rows - at);
         PlanarQ8Args a{};
@@ -702,15 +749,25 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
             metal_prof_hint(gpu::metal::ProfCat::GemvDecode, bytes,
                             2ULL * total_no * uint64_t(ni) * uint64_t(chunk));
         }
-        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk), a, stream,
+        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk, ksg4), a, stream,
                                {gx, 1u, 1u}, 128u, {a.p, size_t(3 * m.count), true, nullptr, modes, sizes, true}, 0,
                                /*fast_math=*/false);
     }
 }
 
 int metal_planar_q6k_mode() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_PLANAR_Q6K");
-    if (!raw || !*raw) return metal_detail::metal_tier_defaults_now().planar_q6k_mode;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q6K");
+    if (!raw) {
+        const int mode = metal_detail::metal_tier_defaults_now().planar_q6k_mode;
+        if (mode == kPlanarQ6KOff) return kPlanarQ6KOff;
+        try {
+            return (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp)
+                       ? mode
+                       : kPlanarQ6KOff;
+        } catch (...) {
+            return kPlanarQ6KOff;
+        }
+    }
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (s == "0" || s == "off" || s == "false" || s == "no") return kPlanarQ6KOff;
@@ -864,11 +921,58 @@ void metal_planar_q6_n8_guard_table(const char* entry_point, int ggml_type,
     }
 }
 
-bool metal_planar_moe_n16_flag_on() noexcept {
+static bool planar_moe_ieq_ascii(const char* raw, const char* lit) noexcept {
+    if (!raw) return false;
+    for (size_t i = 0;; ++i) {
+        unsigned char a = static_cast<unsigned char>(raw[i]);
+        unsigned char b = static_cast<unsigned char>(lit[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != b) return false;
+        if (b == 0) return true;
+    }
+}
+
+int metal_planar_moe_n16_mode() noexcept {
     const int ov = g_override_planar_moe_n16.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16");
-    return env == 1;
+    if (ov >= 0) return (ov >= 2) ? 2 : ov;
+    static const int env = []() noexcept {
+        const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_MOE_N16");
+        if (!raw) return -1;
+        if (planar_moe_ieq_ascii(raw, "0") || planar_moe_ieq_ascii(raw, "off") ||
+            planar_moe_ieq_ascii(raw, "false") || planar_moe_ieq_ascii(raw, "no")) {
+            return 0;
+        }
+        if (planar_moe_ieq_ascii(raw, "1") || planar_moe_ieq_ascii(raw, "on") ||
+            planar_moe_ieq_ascii(raw, "true") || planar_moe_ieq_ascii(raw, "yes")) {
+            return 1;
+        }
+        if (planar_moe_ieq_ascii(raw, "2") || planar_moe_ieq_ascii(raw, "midbatch")) {
+            return 2;
+        }
+        return 0;
+    }();
+    if (env >= 0) return env;
+    const auto td = metal_detail::metal_tier_defaults_now();
+    if (!td.planar_moe_n16) return 0;
+    if (const char* q6k_raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PLANAR_Q6K")) {
+        if (planar_moe_ieq_ascii(q6k_raw, "moe")) return 0;
+    }
+    if (metal_detail::metal_force_m3_enabled()) return 0;
+    try {
+        return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp
+                   ? (td.planar_moe_n16_midbatch ? 2 : 1)
+                   : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool metal_planar_moe_n16_flag_on() noexcept {
+    return metal_planar_moe_n16_mode() >= 1;
+}
+
+bool metal_planar_moe_n16_midbatch_flag_on() noexcept {
+    return metal_planar_moe_n16_mode() >= 2;
 }
 
 void metal_planar_moe_n16_set_override(int v) noexcept {
@@ -884,6 +988,71 @@ bool metal_planar_moe_n16_enabled() noexcept {
     } catch (...) {
         return false;
     }
+}
+
+bool metal_head_q6k_n16_flag_on() noexcept {
+    const int ov = g_override_head_q6k_n16.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return strata::poly::env::env_tri("STRATA_METAL_HEAD_Q6K_N16") == 1;
+}
+
+void metal_head_q6k_n16_set_override(int v) noexcept {
+    g_override_head_q6k_n16.store(v, std::memory_order_relaxed);
+}
+
+bool metal_head_q6k_n16_enabled() noexcept {
+    if (!metal_head_q6k_n16_flag_on()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    if ((metal_planar_q6k_mode() & kPlanarQ6KHead) == 0) return false;
+    try {
+        return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+               metal_detail::coop_k4();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool metal_head_q6k_n16_ready() noexcept {
+    if (!metal_detail::is_apple10() || !metal_detail::coop_k4()) return false;
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const bool fm = metal_fast_math_enabled();
+            const auto& rpk_src = repack_source();
+            auto* pr = strata::poly::metal_detail::pipeline(
+                "poly_repack_q8", rpk_src.c_str(), "poly_repack_q6_k_n16_inplace", err, false);
+            if (!pr || gpu::metal::max_threads(pr) < 256u) return false;
+            auto* pq = strata::poly::metal_detail::pipeline(
+                "poly_repack_q8", rpk_src.c_str(), "poly_mul_q6_k_n16_q8_1", err, fm);
+            if (!pq || gpu::metal::max_threads(pq) < 128u) return false;
+            const auto& n16_src = repack_q6k_n16_a10_source();
+            struct ReqKernel {
+                const char* name;
+                uint32_t min_th;
+            };
+            static constexpr ReqKernel kKernels[] = {
+                {"poly_a10_q6_k_n16_gemm_k2",           64u},
+                {"poly_a10_q6_k_n16_gemm_k4",          128u},
+                {"poly_a10_q6_k_n16_gemm_tm32_k2",      64u},
+                {"poly_a10_q6_k_n16_gemm_m1_k2",        64u},
+                {"poly_a10_q6_k_n16_gemm_idx_k2",       64u},
+                {"poly_a10_q6_k_n16_gemm_idx_k4",      128u},
+                {"poly_a10_q6_k_n16_gemm_tm32_idx_k2",  64u},
+            };
+            for (const auto& k : kKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(
+                    "poly_repack_q6k_n16_a10", n16_src.c_str(), k.name, err, fm);
+                if (!p || gpu::metal::max_threads(p) < k.min_th) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
 }
 
 bool metal_planar_moe_n16_eligible(const void* ptr, int ggml_type, int64_t n_in, int64_t n_out) noexcept {
@@ -1414,10 +1583,106 @@ void repack_n16_inplace_gpu_impl(void* dev_ptr, int64_t n_in, int64_t n_out, voi
 
 }  // namespace
 
+bool metal_muse_planar_q4k_n16_flag_on() noexcept {
+    const int ov = g_override_muse_planar_q4k_n16.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().muse_planar_q4k_n16;
+}
+
+bool metal_muse_planar_q4k_n16_enabled() noexcept {
+    if (!metal_muse_planar_q4k_n16_flag_on()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::mm_backend_is_m4()) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    if (!metal_detail::mm_rows(256)) return false;
+    if (!metal_dense_a10_enabled()) return false;
+    return metal_dense_a10_q4k_n16_pipelines_ready();
+}
+
+void set_muse_planar_q4k_n16_for_test(int mode) noexcept {
+    g_override_muse_planar_q4k_n16.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_muse_planar_q4k_n16_head_flag_on() noexcept {
+    const int ov = g_override_muse_planar_q4k_n16_head.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().muse_planar_q4k_n16_head;
+}
+
+bool metal_muse_planar_q4k_n16_head_enabled() noexcept {
+    if (!metal_muse_planar_q4k_n16_head_flag_on()) return false;
+    return metal_muse_planar_q4k_n16_enabled();
+}
+
+void set_muse_planar_q4k_n16_head_for_test(int mode) noexcept {
+    g_override_muse_planar_q4k_n16_head.store(mode, std::memory_order_relaxed);
+}
+
+bool metal_planar_q4k_n16_shape_eligible(int64_t n_in, int64_t n_out) noexcept {
+    return n_in >= 256 && n_in <= kPlanarQ4kN16MaxNi && (n_in % 256) == 0 &&
+           n_out >= 16 && n_out <= (int64_t(INT_MAX) / 2) && (n_out % 16) == 0;
+}
+
+[[noreturn]] void metal_planar_q4k_n16_abort_unsupported(const char* where, const void* w) noexcept {
+    std::fprintf(stderr,
+                 "FATAL: TileQ4K_N16 tensor %p passed to non-planar Metal dispatch entry '%s'. "
+                 "Aborting to prevent silent misread (disable with STRATA_METAL_AUTOTUNE=0).\n",
+                 w, where ? where : "<unknown>");
+    std::fflush(stderr);
+    std::abort();
+}
+
 void repack_q4_k_to_n16_cpu(const void* src_gguf, void* dst_n16, int64_t n_in, int64_t n_out) {
     repack_n16_cpu_impl(src_gguf, dst_n16, n_in, n_out, 144ULL,
                         &repack_q4_k_stripe_to_n16, &repack_q4_k_to_n16_inplace_cpu,
                         "repack_q4_k_to_n16_cpu");
+}
+
+void repack_q4_k_to_n16_cpu_mt(const void* src_raw, void* dst_n16, int64_t n_in, int64_t n_out) {
+    if (!src_raw || !dst_n16 || n_in < 256 || (n_in % 256) != 0 || n_out < 16 || (n_out % 16) != 0) {
+        throw std::invalid_argument("repack_q4_k_to_n16_cpu_mt: bad arguments");
+    }
+    if (src_raw == dst_n16) {
+        repack_q4_k_to_n16_inplace_cpu(dst_n16, n_in, n_out);
+        return;
+    }
+    const size_t nb = size_t(n_in / 256);
+    const size_t n_stripes = size_t(n_out) / 16ULL;
+    const size_t stripe_bytes = 16ULL * nb * 144ULL;
+    const size_t total_bytes = n_stripes * stripe_bytes;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = std::min<size_t>({size_t(8), n_stripes, size_t(hw > 0 ? hw : 4u)});
+    if (n_stripes < 64ULL || total_bytes < (4ULL << 20) || n_threads <= 1ULL) {
+        repack_q4_k_to_n16_cpu(src_raw, dst_n16, n_in, n_out);
+        return;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(src_raw);
+    uint8_t* dst = static_cast<uint8_t*>(dst_n16);
+    auto worker = [&](size_t t) noexcept {
+        const size_t g0 = (n_stripes * t) / n_threads;
+        const size_t g1 = (n_stripes * (t + 1ULL)) / n_threads;
+        for (size_t g = g0; g < g1; ++g) {
+            repack_q4_k_stripe_to_n16(src + g * stripe_bytes, dst + g * stripe_bytes, nb);
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads - 1ULL);
+    struct ThreadJoinGuard {
+        std::vector<std::thread>& vec;
+        ~ThreadJoinGuard() {
+            for (auto& th : vec) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } join_guard{threads};
+    for (size_t t = 1ULL; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    worker(0ULL);
 }
 
 void repack_q4_k_to_n16_inplace_cpu(void* buf, int64_t n_in, int64_t n_out) {
@@ -2394,6 +2659,169 @@ void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int
     }
 }
 
+namespace {
+
+void dispatch_q6_n16_f16_impl(bool is_indexed, const void* w_n16,
+                              const int32_t* row_ids, int no, int no_full,
+                              const void* x_f16, float* y_f32,
+                              int ni, int rows, void* stream, bool fast_math) {
+    if (!w_n16 || !x_f16 || !y_f32 || ni < 256 || (ni % 256) != 0 ||
+        no <= 0 || no_full < 16 || (no_full % 16) != 0 || rows <= 0) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f16: bad arguments");
+    }
+    if (!is_indexed && (no < 16 || (no % 16) != 0)) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f16: no must be a positive multiple of 16");
+    }
+    if ((reinterpret_cast<uintptr_t>(w_n16) & 15ULL) != 0ULL) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f16: w_n16 must be 16-byte aligned");
+    }
+    if ((reinterpret_cast<uintptr_t>(x_f16) & 7ULL) != 0ULL) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f16: x_f16 must be 8-byte aligned");
+    }
+    if (is_indexed) {
+        if (!row_ids) throw std::invalid_argument("planar_q6_n16_gemm_f16_indexed: row_ids must not be null");
+        if ((reinterpret_cast<uintptr_t>(row_ids) & 3ULL) != 0ULL) {
+            throw std::invalid_argument("planar_q6_n16_gemm_f16_indexed: row_ids must be 4-byte aligned");
+        }
+    }
+    if (metal_planar_pack_registry_active()) {
+        int64_t n_out_reg = 0;
+        if (metal_planar_pack_query_entry(w_n16, nullptr, &n_out_reg) == PlanarPackFormat::Q6_K_N16 &&
+            n_out_reg > 0 && ((n_out_reg & 15) != 0 || (!is_indexed && no != n_out_reg && (no & 15) != 0))) {
+            metal_planar_moe_n16_abort_unsupported("planar_q6_n16_gemm_f16(unaligned row slice)", w_n16);
+        }
+    }
+    if (!metal_detail::is_apple10() || !metal_detail::coop_k4()) {
+        throw std::runtime_error("planar_q6_n16_gemm_f16: requires Apple10 Metal 4 MPP");
+    }
+
+    const int nb = ni / 256;
+    const int ksg = (nb <= 2) ? 2 : 4;
+    const uint32_t gx = uint32_t((no + 15) / 16);
+    const size_t w_res_b = size_t(no_full) * size_t(nb) * 210ULL;
+    const uint64_t w_prof_b = uint64_t(no) * uint64_t(nb) * 210ULL;
+    const size_t ids_b = is_indexed ? (size_t(no) * sizeof(int32_t)) : 0ULL;
+    const auto& src = repack_q6k_n16_a10_source();
+
+    for (int r0 = 0; r0 < rows; r0 += 32) {
+        const int chunk = std::min(32, rows - r0);
+        const void* const x_chunk = static_cast<const uint16_t*>(x_f16) + size_t(r0) * size_t(ni);
+        float* const y_chunk = y_f32 + size_t(r0) * size_t(no);
+
+        PlanarGemmF16Args a{};
+        a.w = w_n16;
+        a.x = x_chunk;
+        a.y = y_chunk;
+        a.ids = row_ids;
+        a.ni = ni;
+        a.no = no;
+        a.no_full = no_full;
+        a.rows = chunk;
+        a.sk = 1;
+        a.n_active = 1;
+        a.grid_x = int32_t(gx);
+
+        const size_t x_b = size_t(chunk) * size_t(ni) * 2ULL;
+        const size_t y_b = size_t(chunk) * size_t(no) * sizeof(float);
+        const void* refs[4]{};
+        gpu::metal::Access modes[4]{};
+        size_t sizes[4]{};
+        size_t nres = 0;
+        refs[nres] = w_n16;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = w_res_b;
+        refs[nres] = x_chunk; modes[nres] = gpu::metal::Access::R; sizes[nres++] = x_b;
+        refs[nres] = y_chunk; modes[nres] = gpu::metal::Access::W; sizes[nres++] = y_b;
+        if (is_indexed) {
+            refs[nres] = row_ids; modes[nres] = gpu::metal::Access::R; sizes[nres++] = ids_b;
+        }
+
+        if (__builtin_expect(metal_prof_any_active(), 0)) {
+            metal_prof_hint(gpu::metal::ProfCat::GemvDecode,
+                            w_prof_b + uint64_t(x_b) + uint64_t(y_b) + uint64_t(ids_b),
+                            2ULL * uint64_t(chunk) * uint64_t(ni) * uint64_t(no));
+        }
+
+        char kname[64];
+        uint32_t threads = uint32_t(ksg * 32);
+        if (!is_indexed && chunk == 1) {
+            const int m1_mode = g_override_q6_n16_m1_mode.load(std::memory_order_relaxed);
+            if (m1_mode == 1) {
+                std::snprintf(kname, sizeof kname, "poly_a10_q6_k_n16_gemm_m1_k2");
+                threads = 64u;
+            } else if (m1_mode == 2) {
+                std::snprintf(kname, sizeof kname, "poly_a10_q6_k_n16_gemm_m1_k4");
+                threads = 128u;
+            } else if (m1_mode == 3) {
+                std::snprintf(kname, sizeof kname, "poly_a10_q6_k_n16_gemm_k%d", ksg);
+                threads = uint32_t(ksg * 32);
+            } else {
+                // Hardware-measured fastest M=1 mode on Apple10: 2-SG (64 th/TG, 128 B TGSM).
+                std::snprintf(kname, sizeof kname, "poly_a10_q6_k_n16_gemm_m1_k2");
+                threads = 64u;
+            }
+        } else if (chunk > 16) {
+            // Dual-accumulator TM32 runs K_SG=2 (64 th/TG, 2 KiB TGSM) to preserve occupancy (-0.23 ms @ M=20).
+            std::snprintf(kname, sizeof kname,
+                          is_indexed ? "poly_a10_q6_k_n16_gemm_tm32_idx_k2" : "poly_a10_q6_k_n16_gemm_tm32_k2");
+            threads = 64u;
+        } else {
+            std::snprintf(kname, sizeof kname,
+                          is_indexed ? "poly_a10_q6_k_n16_gemm_idx_k%d" : "poly_a10_q6_k_n16_gemm_k%d",
+                          ksg);
+        }
+
+        metal_detail::dispatch("poly_repack_q6k_n16_a10", src, kname, a, stream,
+                               {gx, 1u, 1u}, threads,
+                               {refs, nres, true, nullptr, modes, sizes}, 0, fast_math);
+    }
+}
+
+}  // namespace
+
+void planar_q6_n16_gemm_f16(const void* w_n16, const void* x_f16, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math) {
+    dispatch_q6_n16_f16_impl(false, w_n16, nullptr, no, no, x_f16, y_f32, ni, rows, stream, fast_math);
+}
+
+void planar_q6_n16_gemm_f16_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const void* x_f16, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math) {
+    dispatch_q6_n16_f16_impl(true, w_n16, row_ids, n_sel, no_full, x_f16, y_f32, ni, rows, stream, fast_math);
+}
+
+void planar_q6_n16_gemm_f32(const void* w_n16, const float* x_f32, float* y_f32,
+                            int ni, int no, int rows, void* stream, bool fast_math) {
+    if (!w_n16 || !x_f32 || !y_f32 || ni < 256 || (ni % 256) != 0 || no < 16 || (no % 16) != 0 || rows <= 0) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f32: bad arguments");
+    }
+    if (metal_planar_pack_registry_active()) {
+        int64_t n_out_reg = 0;
+        if (metal_planar_pack_query_entry(w_n16, nullptr, &n_out_reg) == PlanarPackFormat::Q6_K_N16 &&
+            n_out_reg > 0 && no != n_out_reg && ((n_out_reg & 15) != 0 || (no & 15) != 0)) {
+            metal_planar_moe_n16_abort_unsupported("planar_q6_n16_gemm_f32(unaligned row slice)", w_n16);
+        }
+    }
+    for (int at = 0; at < rows; at += 32) {
+        const int chunk = std::min(32, rows - at);
+        void* xh = convert_f32_x_to_f16(x_f32 + size_t(at) * size_t(ni), ni, chunk, stream);
+        planar_q6_n16_gemm_f16(w_n16, xh, y_f32 + size_t(at) * size_t(no), ni, no, chunk, stream, fast_math);
+    }
+}
+
+void planar_q6_n16_gemm_f32_indexed(const void* w_n16, const int32_t* row_ids, int n_sel, int no_full,
+                                    const float* x_f32, float* y_f32,
+                                    int ni, int rows, void* stream, bool fast_math) {
+    if (!w_n16 || !row_ids || !x_f32 || !y_f32 || ni < 256 || (ni % 256) != 0 ||
+        n_sel <= 0 || no_full < 16 || (no_full % 16) != 0 || rows <= 0) {
+        throw std::invalid_argument("planar_q6_n16_gemm_f32_indexed: bad arguments");
+    }
+    for (int at = 0; at < rows; at += 32) {
+        const int chunk = std::min(32, rows - at);
+        void* xh = convert_f32_x_to_f16(x_f32 + size_t(at) * size_t(ni), ni, chunk, stream);
+        planar_q6_n16_gemm_f16_indexed(w_n16, row_ids, n_sel, no_full, xh,
+                                       y_f32 + size_t(at) * size_t(n_sel), ni, chunk, stream, fast_math);
+    }
+}
+
 namespace metal_detail {
 
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
@@ -2441,11 +2869,37 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
                 }
             }
         }
+        static constexpr const char* kN16Kernels[10] = {
+            "poly_a10_q6_k_n16_gemm_k2",
+            "poly_a10_q6_k_n16_gemm_k4",
+            "poly_a10_q6_k_n16_gemm_tm32_k2",
+            "poly_a10_q6_k_n16_gemm_tm32_k4",
+            "poly_a10_q6_k_n16_gemm_m1_k2",
+            "poly_a10_q6_k_n16_gemm_m1_k4",
+            "poly_a10_q6_k_n16_gemm_idx_k2",
+            "poly_a10_q6_k_n16_gemm_idx_k4",
+            "poly_a10_q6_k_n16_gemm_tm32_idx_k2",
+            "poly_a10_q6_k_n16_gemm_tm32_idx_k4",
+        };
+        const auto& n16_src = repack_q6k_n16_a10_source();
+        for (bool fm : {false, true}) {
+            for (const char* k : kN16Kernels) {
+                std::string err;
+                if (!strata::poly::metal_detail::pipeline("poly_repack_q6k_n16_a10", n16_src.c_str(), k, err, fm)) {
+                    if (err_out) *err_out = std::string(k) + " (fm=" + (fm ? "1" : "0") + "): " + err;
+                    return false;
+                }
+            }
+        }
         return true;
     }
 #endif
     if (err_out) *err_out = "skipped (macOS < 26.0)";
     return true;
+}
+
+void planar_q6_n16_m1_mode_set_override(int mode) noexcept {
+    g_override_q6_n16_m1_mode.store(mode, std::memory_order_relaxed);
 }
 
 }  // namespace metal_detail

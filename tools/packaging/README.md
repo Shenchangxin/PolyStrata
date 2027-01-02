@@ -13,6 +13,8 @@ qualify every GPU, model or feature on its platform.
 | --- | --- |
 | Build an engine package | [ENGINE-COMPONENT.md](ENGINE-COMPONENT.md#building-a-package) |
 | Build the Terminal archive | [The Terminal archive](#the-terminal-archive) |
+| Build self-contained PolyStrata release bundles & manifest | [PolyStrata release bundles and manifest](#polystrata-release-bundles-and-manifest) |
+| Publish a PolyStrata distribution release (Pre-release → macOS sign/notarize → Publish → Homebrew) | [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) |
 | Sign and publish a release | [UPDATES.md](UPDATES.md#releasing) |
 | Test an update against a local feed | [UPDATES.md](UPDATES.md#testing-locally) |
 
@@ -116,3 +118,81 @@ For an offline rehearsal, serve the output directory over loopback HTTP (or poin
 the local directory). The builder's `release-assets.json` provides the same asset name, size, and checksum fields
 as GitHub. That file is for local rehearsal. GitHub releases use GitHub's own metadata. The builder does not upload
 or publish any files.
+
+## PolyStrata release bundles and manifest
+
+`tools/packaging/package_polystrata_bundle.py` builds and verifies the self-contained release archives consumed by
+`polystrata-install.sh` (Linux and macOS) and `polystrata-install.ps1` (Windows). All four platforms share the same
+bundle layout (`bin/`, `engine/`, `terminal/`, `share/completions/`, optional `python/`, `VERSION`, `BUILD.json`,
+`LICENSE`) and filter local compiled/cache leftovers (`*.so`, `*.pyd`, `*.dylib`, `*.dll`, `*.o`, `*.a`,
+`__pycache__`, `.pytest_cache`, `*.egg-info`) out of `terminal/` without touching bundled `python/` or `engine/`
+libraries.
+
+Build one bundle per platform (pass `--python-runtime <dir-or-archive>` to embed a local CPython runtime, or
+`--skip-python` to fall back to system Python 3.10+ on the target host):
+
+```bash
+# Linux x86_64 -> dist/polystrata-linux-x86_64.tar.gz (+ .sha256)
+python3 tools/packaging/package_polystrata_bundle.py \
+  --platform linux-x86_64 --engine-dir /path/to/linux-x86_64-engine --out dist --no-manifest
+
+# Linux aarch64 (GB10 / Grace / ARM64) -> dist/polystrata-linux-aarch64.tar.gz (+ .sha256)
+python3 tools/packaging/package_polystrata_bundle.py \
+  --platform linux-aarch64 --engine-dir /path/to/linux-aarch64-engine --out dist --no-manifest
+
+# Windows x86_64 -> dist/polystrata-windows-x86_64.zip (+ .sha256)
+python3 tools/packaging/package_polystrata_bundle.py \
+  --platform windows-x86_64 --engine-dir /path/to/windows-x86_64-engine --out dist --no-manifest
+
+# macOS arm64 -> dist/polystrata-macos-arm64.tar.gz (+ .sha256)
+python3 tools/packaging/package_polystrata_bundle.py \
+  --platform macos-arm64 --engine-dir /path/to/macos-arm64-engine --out dist --no-manifest
+```
+
+Verify any built bundle archive directly without unpacking:
+
+```bash
+python3 tools/packaging/package_polystrata_bundle.py --verify dist/polystrata-linux-x86_64.tar.gz
+python3 tools/packaging/package_polystrata_bundle.py --verify dist/polystrata-windows-x86_64.zip
+```
+
+Generate the unified `polystrata-manifest.txt` and `SHA256SUMS.txt` across all built bundles in `dist/` (works on
+partial or full platform sets; add `--require-all` to enforce all four platforms):
+
+```bash
+python3 tools/packaging/generate_polystrata_manifest.py --dir dist --version 0.2.20
+```
+
+Re-running `generate_polystrata_manifest.py` over the same directory is idempotent: it ignores existing `.sha256`
+sidecars, `polystrata-manifest.txt`, `SHA256SUMS.txt`, and installer scripts, and rejects unknown or duplicate
+platform archives. The emitted files match `polystrata-install.sh`, `polystrata-install.ps1`,
+`.github/workflows/sign-macos-polystrata.yml`, and `.github/workflows/homebrew-tap.yml`.
+
+### Release acceptance and release notes
+
+`tools/packaging/release_accept.py` is a zero-dependency Python CLI for isolated release verification and release notes
+generation on macOS, Linux, and Windows. It reuses `tools/packaging/binary_deps.py` and runs checks in a stripped stock
+OS environment (no `STRATA_*`, `POLYSTRATA_*`, `CUDA_*`, `LD_LIBRARY_PATH`, `DYLD_*`, or `PYTHONPATH` overrides):
+
+```bash
+# 1. Check host RAM/swap/GPU idle state (exits 2 if an explicit threshold fails)
+python3 tools/packaging/release_accept.py preflight --min-free-ram-gib 12 --out-json preflight.json
+
+# 2. Verify an installed bundle (archive checksums, binary_deps, CLI doctor/update, engine smoke, OS runtime checks)
+python3 tools/packaging/release_accept.py verify \
+  --install-dir /path/to/polystrata --expected-version 0.2.20 \
+  --archive dist/polystrata-macos-arm64.tar.gz --manifest dist/polystrata-manifest.txt \
+  --check-metal4-weak --out-json verify.json
+
+# 3. Render Two-Tier Pyramid release notes from structured JSON inputs (--example-schema prints the template)
+python3 tools/packaging/release_accept.py render-notes --example-schema
+python3 tools/packaging/release_accept.py render-notes \
+  --tag v0.2.20 --commit <40-hex-sha> --prev-tag v0.2.19 \
+  --input results.json --manifest dist/polystrata-manifest.txt --out RELEASE_NOTES.md --strict
+```
+
+Run its unit tests without a GPU or network:
+
+```bash
+python3 -m unittest tools/packaging/test_release_accept.py -v
+```

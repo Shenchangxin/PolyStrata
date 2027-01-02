@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import itertools
 import json
+from json.encoder import encode_basestring as _encode_json_str
 import math
 import logging
 import os
@@ -274,13 +275,18 @@ _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
 _EFFORT_MISTRAL = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
                    "low": "low", "medium": "high", "high": "high",
                    "xhigh": "max", "max": "max", "maximum": "max"}
+# Meta Muse Glimmer 1.5: chat_template.jinja requires reasoning_effort in ('low', 'medium', 'high', 'xhigh');
+# "none"/"off"/"minimal" map to its lightest effort, low.
+_EFFORT_MUSE_GLIMMER = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+                        "low": "low", "medium": "medium", "high": "high",
+                        "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): the Qwen table,
-    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py), or
-    Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99)."""
+    Qwen4's (off/low/high/xhigh), Hy4-Flash's (its template knows no_think, high and max: serve/hy4_dialect.py),
+    Inkling 2's (minimal, low, medium, high, xhigh, max, or 0..0.99), or Muse Glimmer's (low/medium/high/xhigh)."""
     global _FAMILY
     _FAMILY = family
     EFFORT.clear()
@@ -297,6 +303,9 @@ def use_family(family: str | None) -> None:
     if family == "mistral":
         EFFORT.update(_EFFORT_MISTRAL)
         return
+    if family == "muse_glimmer":
+        EFFORT.update(_EFFORT_MUSE_GLIMMER)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -305,14 +314,14 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
-        if _FAMILY == "mistral":
+        if _FAMILY in ("mistral", "muse_glimmer"):
             return {"reasoning_effort": "low"}
         return {"enable_thinking": False}
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
         return {"enable_thinking": False} if mode == "no_think" else {"reasoning_effort": mode}
-    if _FAMILY == "mistral":
+    if _FAMILY in ("mistral", "muse_glimmer"):
         key = str(value).strip().lower()
         if key in EFFORT:
             return {"reasoning_effort": EFFORT[key]}
@@ -336,7 +345,8 @@ def effort_kwargs(value) -> dict:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high, xhigh, max or 0..0.99")
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        allowed = "none, low, medium, high or xhigh" if "xhigh" in EFFORT else "none, low, medium or high"
+        raise ValueError(f"unknown reasoning effort {value!r}: use {allowed}")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
@@ -1327,9 +1337,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if not isinstance(ctk, dict):
         raise ValueError("chat_template_kwargs must be an object")
     for k, v in ctk.items():
-        if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
+        if k == "enable_thinking":
+            if not v:
+                kwargs = {"enable_thinking": False}
+            elif v is True:
+                kwargs["enable_thinking"] = True
+        elif k in ("reasoning_effort", "thinking_mode") and kwargs.get("enable_thinking") is not False:
             kwargs.update(effort_kwargs(v))
     # #25: earlier turns keep their thinking (Qwen3.6's template), as llama.cpp's --chat-template-kwargs passes it
     if isinstance(ctk.get("preserve_thinking"), bool):
@@ -1569,6 +1582,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive"):
+        kwargs["enable_thinking"] = True
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 
@@ -3530,6 +3545,9 @@ class OutputParser:
         self._pending_call = -1
         self._cached_func_end = -1
         self._scan_parts = []        # consumed call body, kept in chunks until the final call needs the whole text
+        self._whole_fast = False     # O(N) chunked buffering for state=="json" and self.whole (GLM/DSML/Gemma/LFM2)
+        self._whole_tail = ""
+        self._whole_stop = ""
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
         self.ss = "name"             # name -> between -> str|raw -> ... -> function_done -> done
         self.scall = None            # the ToolCall being streamed (its id is reused by the final event)
@@ -3547,6 +3565,9 @@ class OutputParser:
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
+        self._whole_fast = False
+        self._whole_tail = ""
+        self._whole_stop = ""
         if not self._scan_parts:
             return
         prefix = "".join(self._scan_parts)
@@ -3565,14 +3586,28 @@ class OutputParser:
             self._cached_func_end += shift
         self._scan_parts.clear()
 
+    def _park_whole_buf(self, stop_tag: str) -> None:
+        """Park buffered `state=="json"` / `self.whole` call text in `_scan_parts` so streaming deltas
+        append in O(1) and scan only a `<= max(len(stop_tag)-1, 10)` overlap tail until a closer arrives."""
+        if self._held or self._final or not self.buf:
+            return
+        s = self.buf
+        self._scan_parts.append(s)
+        self.buf = ""
+        keep = max(len(stop_tag) - 1, 10)
+        tail = s[-keep:] if len(s) > keep else s
+        lt = tail.find("<")
+        self._whole_tail = tail[lt:] if lt >= 0 else ""
+        self._whole_stop = stop_tag
+        self._whole_fast = True
+
     def _compact_scan_body(self) -> None:
         """Move streamed, consumed call text out of the string that grows on every token."""
         cut = self.sp
         if self.ss == "str" and self.sval_started:
-            # the open string value is walked from its start (param_end over buf[svstart:]) each time a closer may have arrived: its text stays in
-            # self.buf, so only what lies before it can move out (cutting at sp left svstart negative: buf[svstart:] then read the end of the
-            # buffer, and the value's </parameter> was not seen once the scan position passed 4096)
-            cut = min(cut, self.svstart)
+            # Keep _PREFIX_LOOKBACK tail bytes in self.buf so lookback scans stay exact;
+            # _scan() calls _restore_scan_body() before param_end() whenever a closer appears.
+            cut = self.sp - _PREFIX_LOOKBACK
         if cut < 4096:
             return
         self._scan_parts.append(self.buf[:cut])
@@ -3765,7 +3800,7 @@ class OutputParser:
                         continue
                     if pname is not None and self.sdeclared.get(pname) == "string":
                         self.sset.add(pname)
-                        args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
+                        args(("" if self.sfirst else ",") + _encode_json_str(pname) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
                     else:
@@ -3786,14 +3821,19 @@ class OutputParser:
                     self.svstart = self.sp
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
-                end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
-                end = end - (self.sp - self.svstart) if end >= 0 else end
+                if any(c in rest for c in closers):
+                    self._restore_scan_body()
+                    rest = self.buf[self.sp:]
+                    end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
+                                    names=self.snames, closer=self.scloser)
+                    end = end - (self.sp - self.svstart) if end >= 0 else end
+                else:
+                    end = -1
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
-                    args(json.dumps(value, ensure_ascii=False)[1:-1] + '"')
+                    args(_encode_json_str(value)[1:-1] + '"')
                     self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
@@ -3803,7 +3843,7 @@ class OutputParser:
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
-                    args(json.dumps(rest[:safe], ensure_ascii=False)[1:-1])
+                    args(_encode_json_str(rest[:safe])[1:-1])
                     self.sp += safe
                 return out
             elif self.ss == "raw":
@@ -3972,6 +4012,25 @@ class OutputParser:
             self._track(text)
 
     def feed(self, delta: str) -> list[Event]:
+        if self._whole_fast:
+            if not delta:
+                return []
+            stop_tag = self._whole_stop
+            win = (self._whole_tail + delta) if self._whole_tail else delta
+            if (
+                "<" not in win
+                or (
+                    stop_tag not in win
+                    and (not self.schemas or ("<function=" not in win and "<tool" not in win))
+                )
+            ):
+                self._scan_parts.append(delta)
+                keep = max(len(stop_tag) - 1, 10)
+                tail = win[-keep:] if len(win) > keep else win
+                lt = tail.find("<")
+                self._whole_tail = tail[lt:] if lt >= 0 else ""
+                return []
+            self._restore_scan_body()
         if not self._held and not self.buf and delta and (
             "<" not in delta or (self.plain_content and self.state == "content" and not self.opening)
         ):
@@ -3993,13 +4052,62 @@ class OutputParser:
                     )
                 ):
                     return [Event("content", self._track(delta))]
+        if (
+            self.state == "call"
+            and type(self) is OutputParser
+            and self.stream_tools
+            and not self.whole
+            and not self._held
+            and not self._final
+            and self.ss == "str"
+            and self.sval_started
+            and self.scloser is None
+            and self._pending_call < 0
+            and self._cached_func_end < 0
+            and delta
+            and "<" not in delta
+            and not delta.endswith("\n")
+        ):
+            buf_len = len(self.buf)
+            sp = self.sp
+            if (
+                (sp == buf_len or (sp == buf_len - 1 and buf_len > 0 and self.buf[-1] == "\n"))
+                and self._function_end_checked == buf_len
+                and (self.bare or self._call_end_checked == buf_len)
+            ):
+                tail11 = self.buf[-11:]
+                if (
+                    "<" not in tail11
+                    or ("</" not in tail11 and "<t" not in tail11 and "<f" not in tail11)
+                ) and (
+                    not self.schemas
+                    or (
+                        self.buf.find("<function=", max(0, buf_len - _PREFIX_LOOKBACK)) < 0
+                        and self.buf.find("<tool", max(0, buf_len - _PREFIX_LOOKBACK)) < 0
+                    )
+                ):
+                    emit = delta if sp == buf_len else ("\n" + delta)
+                    tail11 = ""
+                    buf = self.buf
+                    self.buf = ""
+                    buf += delta
+                    self.buf = buf
+                    buf = ""
+                    new_len = buf_len + len(delta)
+                    self.sp = new_len
+                    self._function_end_checked = new_len
+                    if not self.bare:
+                        self._call_end_checked = new_len
+                    if new_len >= 4096 + _PREFIX_LOOKBACK:
+                        self._compact_scan_body()
+                    return [Event("tool_args", _encode_json_str(emit)[1:-1], call=self.scall)]
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
-        if not (self.plain_content and self.state == "content") and self.schemas and delta and (
-            "<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]
-        ):
-            self._held = self._prefixed(len(delta))
+        if not (self.plain_content and self.state == "content") and self.schemas and delta:
+            pstart = max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK)
+            if self.buf.find("<function=", pstart) >= 0 or self.buf.find("<tool", pstart) >= 0:
+                self._held = self._prefixed(len(delta))
         return self._feed()
 
     def _feed(self) -> list[Event]:
@@ -4368,6 +4476,7 @@ class OutputParser:
                 # arrived and it names a declared tool; anything else is the text it is
                 i = self.buf.find(CALL_END)
                 if i < 0:
+                    self._park_whole_buf(CALL_END)
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
                 if call is None:
@@ -4386,6 +4495,8 @@ class OutputParser:
                         out.append(Event("tool_start", call=self.scall))
                 i = end_of(self.buf)
                 if i < 0:
+                    if not self.stream_tools or self.scall is not None:
+                        self._park_whole_buf(self.call_stop)
                     return out
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(self.call_stop):]
@@ -4623,27 +4734,64 @@ def _held_tail(text: str, tags) -> int:
     return 0
 
 
+_INK_CALL_TAIL_KEEP = max(len(INK_END), len(INK_MSG)) - 1
+_INK_STR_RE = re.compile(r'["\\]')
+
+
+def _advance_json_str(text: str, start: int, stop: int, in_str: bool, esc: bool) -> tuple[bool, bool]:
+    """Advance JSON-string `(in_str, esc)` state over `text[start:stop]` using C-level scans."""
+    k = start
+    str_search = _INK_STR_RE.search
+    find = text.find
+    while k < stop:
+        if in_str:
+            if esc:
+                esc = False
+                k += 1
+                continue
+            m = str_search(text, k, stop)
+            if m is None:
+                break
+            pos = m.start()
+            if text[pos] == "\\":
+                if pos + 1 < stop:
+                    k = pos + 2
+                else:
+                    esc = True
+                    break
+            else:
+                in_str = False
+                k = pos + 1
+        else:
+            pos = find('"', k, stop)
+            if pos < 0:
+                break
+            in_str = True
+            k = pos + 1
+    return in_str, esc
+
+
 def _in_json_string(text: str) -> bool:
     """Whether JSON text that `text` starts ends inside a string."""
-    in_str = esc = False
-    for c in text:
-        if esc:
-            esc = False
-        elif in_str and c == "\\":
-            esc = True
-        elif c == '"':
-            in_str = not in_str
-    return in_str
+    return _advance_json_str(text, 0, len(text), False, False)[0]
 
 
 def _ink_call_end(s: str, final: bool) -> tuple[int, int] | None:
     """Where a call block's body `s` ends, as (index, length of the tag there): the first <|end_message|> or next
     message start outside the JSON's strings; None if there is none yet."""
     ends = sorted([(i, len(INK_END)) for i in _find_all(s, INK_END)] + [(i, 0) for i in _find_all(s, INK_MSG)])
+    if not ends:
+        return None
+    in_str = False
+    esc = False
+    cur = 0
     for i, n in ends:
-        if not _in_json_string(s[:i]):
+        if i > cur:
+            in_str, esc = _advance_json_str(s, cur, i, in_str, esc)
+            cur = i
+        if not in_str:
             return i, n
-    return ends[0] if ends and final else None
+    return ends[0] if final else None
 
 
 def _find_all(s: str, tag: str):
@@ -4672,7 +4820,12 @@ class InklingOutputParser(OutputParser):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
                          plain_content=plain_content)
-        self.ink = ""            # the text not read yet
+        self._ink = ""           # the text not read yet
+        self._call_parts: list[str] = []
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
         # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
         # must not think), so the reply starts inside its text block
         self.mode = "content" if opened else "between"
@@ -4681,6 +4834,28 @@ class InklingOutputParser(OutputParser):
     # The state the server reads (Service._run) for each mode: "reasoning" in a thinking block, "content" between
     # blocks (a forced call's opening goes there once the thinking is closed), "text" inside a text block
     STATES = {"between": "content", "header": "header", "reasoning": "reasoning", "content": "text", "call": "call"}
+
+    @property
+    def ink(self) -> str:
+        if self._call_parts:
+            joined = self._ink + "".join(self._call_parts)
+            if self.mode == "call":
+                self._ink = ""
+                self._call_parts = [joined]
+                return joined
+            self._ink = joined
+            self._call_parts.clear()
+        return self._ink
+
+    @ink.setter
+    def ink(self, value: str) -> None:
+        self._ink = value
+        if self._call_parts:
+            self._call_parts.clear()
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
 
     @property
     def state(self) -> str:
@@ -4693,19 +4868,78 @@ class InklingOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.ink
+        return not self._ink and not self._call_parts
+
+    def _reset_call_scan(self) -> None:
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
+
+    def _take_call_ink(self) -> str:
+        if self._call_parts:
+            s = self._ink + "".join(self._call_parts)
+            self._call_parts.clear()
+            self._ink = ""
+            return s
+        s = self._ink
+        self._ink = ""
+        return s
+
+    def _scan_call_delta(self, delta: str) -> bool:
+        """Advance O(len(delta)) incremental JSON-string & end-tag tracker; returns True iff an outside-string
+        `<|end_message|>` or `<|message_model|>` arrived."""
+        win = (self._call_tail + delta) if self._call_tail else delta
+        n = len(win)
+        has_tag = "<" in win and (INK_END in win or INK_MSG in win)
+        if has_tag:
+            ends = sorted(
+                [(i, len(INK_END)) for i in _find_all(win, INK_END)]
+                + [(i, 0) for i in _find_all(win, INK_MSG)]
+            )
+            in_str = self._call_in_str
+            esc = self._call_esc
+            cur = 0
+            for i, _ in ends:
+                if i > cur:
+                    in_str, esc = _advance_json_str(win, cur, i, in_str, esc)
+                    cur = i
+                if not in_str:
+                    return True
+        if n > _INK_CALL_TAIL_KEEP:
+            safe_end = n - _INK_CALL_TAIL_KEEP
+            self._call_in_str, self._call_esc = _advance_json_str(
+                win, 0, safe_end, self._call_in_str, self._call_esc
+            )
+            self._call_tail = win[safe_end:]
+        else:
+            self._call_tail = win
+        return False
 
     def feed(self, delta: str) -> list[Event]:
+        if self.mode == "call" and self._call_scanning:
+            if not delta:
+                return []
+            self._call_parts.append(delta)
+            if not self._scan_call_delta(delta):
+                return []
+            self._ink = self._take_call_ink()
+            self._reset_call_scan()
+            return self._read(False)
         if self.plain_content and self.mode == "content":
-            if self.ink:
-                delta, self.ink = self.ink + delta, ""
+            if self._ink:
+                delta, self._ink = self._ink + delta, ""
             return [Event("content", delta)] if delta else []
-        if not self.ink and delta and self.mode in ("reasoning", "content") and "<" not in delta:
+        if not self._ink and not self._call_parts and delta and self.mode in ("reasoning", "content") and "<" not in delta:
             return [Event(self.mode, delta)]
-        self.ink += delta
+        if delta:
+            self._ink += delta
         return self._read(False)
 
     def finish(self, reason: str | None = None) -> list[Event]:
+        if self._call_parts:
+            self._ink = self._take_call_ink()
+            self._reset_call_scan()
         return self._read(True)
 
     def _call(self, body: str) -> list[Event]:
@@ -4737,16 +4971,17 @@ class InklingOutputParser(OutputParser):
     def _read(self, final: bool) -> list[Event]:
         out: list[Event] = []
         while True:
-            s = self.ink
+            s = self._ink
             if self.mode == "between":
                 if s.startswith(INK_STOP):
-                    self.ink = s[len(INK_STOP):]
+                    self._ink = s[len(INK_STOP):]
                     continue
                 if s.startswith(INK_MSG):
-                    self.ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
+                    self._ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
                     continue
                 if s.startswith(INK_TOOL_JSON):
-                    self.ink, self.mode, self.header = s[len(INK_TOOL_JSON):], "call", ""
+                    self._ink, self.mode, self.header = s[len(INK_TOOL_JSON):], "call", ""
+                    self._reset_call_scan()
                     continue
                 at = min((i for i in (s.find(INK_MSG), s.find(INK_STOP), s.find(INK_TOOL_JSON)) if i >= 0), default=-1)
                 text = s if at < 0 else s[:at]
@@ -4754,10 +4989,10 @@ class InklingOutputParser(OutputParser):
                 text = text[:len(text) - hold]
                 if text.strip():                 # written outside a block: the answer's text
                     out.append(Event("content", text))
-                self.ink = s[len(text):]
+                self._ink = s[len(text):]
                 if at < 0:
                     if final:
-                        self.ink = ""
+                        self._ink = ""
                     return out
                 continue
             if self.mode == "header":
@@ -4776,53 +5011,74 @@ class InklingOutputParser(OutputParser):
                         continue
                     return out
                 at, tag = min(found)
-                self.header, self.ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
-                if self.mode == "call" and self.stream_tools:
-                    # the call is announced once its header names it, as the other forms do when the name is
-                    # complete; its arguments follow whole when the block ends (_call)
-                    name = self.aliases.get(self.header.strip(), self.header.strip())
-                    if name and self._callable(name):
-                        self.scall = ToolCall(name, {})
-                        out.append(Event("tool_start", call=self.scall))
+                self.header, self._ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
+                if self.mode == "call":
+                    self._reset_call_scan()
+                    if self.stream_tools:
+                        # the call is announced once its header names it, as the other forms do when the name is
+                        # complete; its arguments follow whole when the block ends (_call)
+                        name = self.aliases.get(self.header.strip(), self.header.strip())
+                        if name and self._callable(name):
+                            self.scall = ToolCall(name, {})
+                            out.append(Event("tool_start", call=self.scall))
                 continue
             if self.plain_content and self.mode == "content":
                 if s:
                     out.append(Event("content", s))
-                    self.ink = ""
+                    self._ink = ""
                 return out
-            # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out).
-            # upstream #10163: if the model omits both <|end_message|> and <|message_model|> between reasoning and a tool
-            # call, stop the reasoning block right before <|content_invoke_tool_json|> so the call still parses.
+            if self.mode == "call":
+                # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
+                # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
+                # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
+                end = _ink_call_end(s, final) if (INK_END in s or INK_MSG in s) else None
+                if end is None and not final:
+                    if s:
+                        self._call_parts = [s]
+                        self._ink = ""
+                        n_s = len(s)
+                        if n_s > _INK_CALL_TAIL_KEEP:
+                            safe_end = n_s - _INK_CALL_TAIL_KEEP
+                            self._call_in_str, self._call_esc = _advance_json_str(s, 0, safe_end, False, False)
+                            self._call_tail = s[safe_end:]
+                        else:
+                            self._call_in_str = False
+                            self._call_esc = False
+                            self._call_tail = s
+                    else:
+                        self._call_parts.clear()
+                        self._call_in_str = False
+                        self._call_esc = False
+                        self._call_tail = ""
+                    self._call_scanning = True
+                    return out
+                body = s if end is None else s[:end[0]]
+                out += self._call(body.strip())
+                self._reset_call_scan()
+                self._ink, self.mode = s[end[0] + end[1]:] if end is not None else "", "between"
+                if end is None:
+                    return out
+                continue
+            # inside a reasoning/content block: its text up to <|end_message|> (or the next message's start, where the
+            # end was left out). upstream #10163: if the model omits both <|end_message|> and <|message_model|> between
+            # reasoning and a tool call, stop the reasoning block right before <|content_invoke_tool_json|> so the call
+            # still parses.
             end_cands = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
             if self.mode == "reasoning":
                 tj = s.find(INK_TOOL_JSON)
                 if tj >= 0:
                     end_cands.append((tj, 0))
             end = min(end_cands) if end_cands else None
-            if self.mode == "call":
-                # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
-                # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
-                # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
-                if not final and INK_END not in s and INK_MSG not in s:
-                    return out
-                end = _ink_call_end(s, final)
-                if end is None and not final:
-                    return out
-                body = s if end is None else s[:end[0]]
-                out += self._call(body.strip())
-            else:
-                text = s if end is None else s[:end[0]]
-                hold_tags = (INK_END, INK_MSG, INK_TOOL_JSON) if self.mode == "reasoning" else (INK_END, INK_MSG)
-                hold = 0 if final or end is not None else _held_tail(text, hold_tags)
-                text = text[:len(text) - hold]
-                if text:
-                    out.append(Event(self.mode, text))
-                if end is None:
-                    self.ink = "" if final else s[len(text):]
-                    return out
-            self.ink, self.mode = s[end[0] + end[1]:] if end is not None else "", "between"
+            text = s if end is None else s[:end[0]]
+            hold_tags = (INK_END, INK_MSG, INK_TOOL_JSON) if self.mode == "reasoning" else (INK_END, INK_MSG)
+            hold = 0 if final or end is not None else _held_tail(text, hold_tags)
+            text = text[:len(text) - hold]
+            if text:
+                out.append(Event(self.mode, text))
             if end is None:
+                self._ink = "" if final else s[len(text):]
                 return out
+            self._ink, self.mode = s[end[0] + end[1]:], "between"
 
 
 class Hy4OutputParser(OutputParser):
@@ -4896,9 +5152,151 @@ MISTRAL_THINK_OPEN = "[THINK]"
 MISTRAL_THINK_END = "[/THINK]"
 MISTRAL_TOOL_CALLS = "[TOOL_CALLS]"
 MISTRAL_ARGS = "[ARGS]"
+_MISTRAL_TAGS = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
+_MISTRAL_JSON_STR_RE = re.compile(r'["\\]')
+_MISTRAL_JSON_OUT_RE = re.compile(r'["{}\[\]]')
+_MISTRAL_PAIR = {"}": "{", "]": "["}
+_MISTRAL_CLOSE = {"{": "}", "[": "]"}
 
 
-def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)):
+def _mistral_apply_inserts(stripped: str, end_rel: int, inserts: list[tuple[int, str]]) -> str:
+    fixed = []
+    last = 0
+    for at, ch in inserts:
+        fixed.append(stripped[last:at] + ch)
+        last = at
+    fixed.append(stripped[last:end_rel])
+    return "".join(fixed)
+
+
+class _MistralJsonScanner:
+    """O(N) incremental JSON object scanner for Mistral `[ARGS]{...}` payloads.
+
+    Uses C-level regex scans (`_MISTRAL_JSON_STR_RE` / `_MISTRAL_JSON_OUT_RE`) over each incoming chunk
+    instead of rescanning from index 0 on every token, while pausing at any trailing `[` outside a string
+    that could still complete a follow-on tag in `tags`. All returned `end` / `cut` / `inserts` positions
+    are relative to `stripped = s[ws:]`.
+    """
+
+    __slots__ = ("tags", "max_tag_len", "ws_done", "ws", "stack", "inserts",
+                 "in_str", "esc", "stripped_len", "pending", "pending_off")
+
+    def __init__(self, tags: tuple[str, ...] = _MISTRAL_TAGS):
+        self.tags = tags
+        self.max_tag_len = max((len(t) for t in tags), default=0)
+        self.ws_done = False
+        self.ws = 0
+        self.stack: list[str] = []
+        self.inserts: list[tuple[int, str]] = []
+        self.in_str = False
+        self.esc = False
+        self.stripped_len = 0
+        self.pending = ""
+        self.pending_off = 0
+
+    def advance(self, chunk: str, final: bool) -> tuple[int, list[tuple[int, str]] | None, int]:
+        if not self.ws_done:
+            if not chunk:
+                return -1, None, -1
+            stripped = chunk.lstrip()
+            self.ws += len(chunk) - len(stripped)
+            if not stripped:
+                return -1, None, -1
+            self.ws_done = True
+            if stripped[0] != "{":
+                return -2, None, -1
+            chunk = stripped
+
+        if self.pending:
+            text = self.pending + chunk
+            base_off = self.pending_off
+            self.pending = ""
+        else:
+            text = chunk
+            base_off = self.stripped_len
+        self.stripped_len += len(chunk)
+
+        n = len(text)
+        k = 0
+        str_search = _MISTRAL_JSON_STR_RE.search
+        out_search = _MISTRAL_JSON_OUT_RE.search
+        stack = self.stack
+        inserts = self.inserts
+        tags = self.tags
+        max_tag_len = self.max_tag_len
+        in_str = self.in_str
+        esc = self.esc
+
+        while k < n:
+            if in_str:
+                if esc:
+                    esc = False
+                    k += 1
+                    continue
+                m = str_search(text, k)
+                if m is None:
+                    break
+                pos = m.start()
+                if text[pos] == "\\":
+                    if pos + 1 < n:
+                        k = pos + 2
+                    else:
+                        esc = True
+                        break
+                else:
+                    in_str = False
+                    k = pos + 1
+                continue
+
+            m = out_search(text, k)
+            if m is None:
+                break
+            pos = m.start()
+            c = text[pos]
+            if c == '"':
+                in_str = True
+                k = pos + 1
+            elif c == "{":
+                stack.append("{")
+                k = pos + 1
+            elif c == "[":
+                for t in tags:
+                    if text.startswith(t, pos):
+                        self.in_str = False
+                        self.esc = False
+                        return -3, None, base_off + pos
+                if not final and (n - pos) < max_tag_len:
+                    tail = text[pos:]
+                    for t in tags:
+                        if t.startswith(tail):
+                            self.pending = tail
+                            self.pending_off = base_off + pos
+                            self.in_str = False
+                            self.esc = False
+                            return -1, None, -1
+                stack.append("[")
+                k = pos + 1
+            else:
+                want = _MISTRAL_PAIR[c]
+                if want not in stack:
+                    self.in_str = False
+                    self.esc = False
+                    return -2, None, -1
+                while stack[-1] != want:
+                    inserts.append((base_off + pos, _MISTRAL_CLOSE[stack.pop()]))
+                stack.pop()
+                if not stack:
+                    self.in_str = False
+                    self.esc = False
+                    return base_off + pos + 1, (inserts if inserts else None), -1
+                k = pos + 1
+
+        self.in_str = in_str
+        self.esc = esc
+        return -1, None, -1
+
+
+def _mistral_json_object(s: str, tags=_MISTRAL_TAGS):
     """The arguments of a call: `s` starts (after whitespace) with `{`.  Returns (end, fixed, cut):
       * (-2, None, -1)   not a JSON object, or a closer has no opener of its kind;
       * (-1, None, -1)   still open;
@@ -4909,51 +5307,15 @@ def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, M
                          wrote `}]}` for `]}]}` (Mistral 5 Nano Preview does this now and then); only the brackets of
                          the other kind on top of the stack are closed directly before the closer it wrote.
     """
-    i = 0
-    while i < len(s) and s[i].isspace():
-        i += 1
-    if i >= len(s):
-        return -1, None, -1
-    if s[i] != "{":
-        return -2, None, -1
-    stack = []
-    inserts = []
-    in_str = esc = False
-    pair = {"}": "{", "]": "["}
-    close = {"{": "}", "[": "]"}
-    for k in range(i, len(s)):
-        c = s[k]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c in "{[":
-            if c == "[" and any(s.startswith(t, k) for t in tags):
-                return -3, None, k
-            stack.append(c)
-        elif c in "}]":
-            if pair[c] not in stack:
-                return -2, None, -1
-            while stack[-1] != pair[c]:
-                inserts.append((k, close[stack.pop()]))
-            stack.pop()
-            if not stack:
-                if not inserts:
-                    return k + 1, None, -1
-                fixed = []
-                last = i
-                for at, ch in inserts:
-                    fixed.append(s[last:at] + ch)
-                    last = at
-                fixed.append(s[last:k + 1])
-                return k + 1, "".join(fixed), -1
-    return -1, None, -1
+    sc = _MistralJsonScanner(tags)
+    end_rel, inserts, cut_rel = sc.advance(s, True)
+    if end_rel == -3:
+        return -3, None, sc.ws + cut_rel
+    if end_rel < 0:
+        return end_rel, None, -1
+    if not inserts:
+        return sc.ws + end_rel, None, -1
+    return sc.ws + end_rel, _mistral_apply_inserts(s[sc.ws:], end_rel, inserts), -1
 
 
 def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
@@ -4961,6 +5323,8 @@ def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
     if not text:
         return 0
     max_hold = max(len(t) for t in tags) - 1
+    if max_hold <= 0 or text.find("[", max(0, len(text) - max_hold)) < 0:
+        return 0
     for n in range(min(len(text), max_hold), 0, -1):
         if any(t.startswith(text[-n:]) for t in tags):
             return n
@@ -4994,6 +5358,9 @@ class MistralOutputParser(OutputParser):
         self._mode = "content"
         self._call_name = ""
         self._call_raw = ""
+        self._buf = ""
+        self._json_parts: list[str] = []
+        self._json_scanner: _MistralJsonScanner | None = None
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
                          plain_content=plain_content)
@@ -5001,6 +5368,25 @@ class MistralOutputParser(OutputParser):
         self.think_open, self.think_end = MISTRAL_THINK_OPEN, MISTRAL_THINK_END
         self.opening = False
         self._mode = "content"
+
+    @property
+    def buf(self) -> str:
+        if self._json_parts:
+            joined = self._buf + "".join(self._json_parts)
+            if self._mode == "json":
+                self._buf = ""
+                self._json_parts = [joined]
+                return joined
+            self._buf = joined
+            self._json_parts.clear()
+        return self._buf
+
+    @buf.setter
+    def buf(self, value: str) -> None:
+        self._buf = value
+        if self._json_parts:
+            self._json_parts.clear()
+        self._json_scanner = None
 
     @property
     def state(self) -> str:
@@ -5015,11 +5401,89 @@ class MistralOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.buf
+        return not self._buf and not self._json_parts
+
+    def _take_json_buf(self) -> str:
+        if self._json_parts:
+            s = self._buf + "".join(self._json_parts)
+            self._json_parts.clear()
+            self._buf = ""
+            return s
+        s = self._buf
+        self._buf = ""
+        return s
+
+    def _handle_json_result(self, res: tuple[int, list[tuple[int, str]] | None, int], final: bool,
+                            out: list[Event]) -> bool:
+        """Process a terminal (or `final=True`) `_MistralJsonScanner` result; returns True to keep reading."""
+        end_rel, inserts, cut_rel = res
+        if end_rel == -1:
+            if final:
+                s = self._take_json_buf()
+                self._json_scanner = None
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                self._mode = "content"
+            return False
+
+        sc = self._json_scanner
+        ws = sc.ws if sc is not None else 0
+        self._json_scanner = None
+        s = self._take_json_buf()
+
+        if end_rel == -3:
+            # The next call (or thinking block) began before this call's JSON closed: only this call is
+            # text; what follows is parsed as usual.
+            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut_rel]))
+            self._buf = s[cut_rel:]
+            self._mode = "content"
+            return True
+
+        stripped = s[ws:]
+        if end_rel == -2:
+            # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
+            # later calls in the same reply still run.
+            hits = [(stripped.find(t), t) for t in _MISTRAL_TAGS if stripped.find(t) >= 0]
+            if hits:
+                at = min(hits)[0]
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:ws + at]))
+                self._buf = s[ws + at:]
+            else:
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                self._buf = ""
+            self._mode = "content"
+            return True
+
+        raw = stripped[:end_rel]
+        args_text = _mistral_apply_inserts(stripped, end_rel, inserts) if inserts else raw
+        self._buf = stripped[end_rel:]
+        try:
+            value = json.loads(args_text)
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
+            self._mode = "content"
+            return True
+        self._finish_call(value, args_text, out)
+        self._mode = "content"
+        return True
 
     def feed(self, delta: str) -> list[Event]:
+        if self._mode == "json" and self._json_scanner is not None:
+            if not delta:
+                return []
+            self._json_parts.append(delta)
+            res = self._json_scanner.advance(delta, False)
+            if res[0] == -1:
+                return []
+            out: list[Event] = []
+            if self._handle_json_result(res, False, out) and self._buf:
+                out.extend(self._read(False))
+            return out
+        if not self._buf and not self._json_parts and delta and self._mode in ("content", "reasoning") and "[" not in delta:
+            return [Event(self._mode, delta)]
         if delta:
-            self.buf += delta
+            self._buf += delta
         return self._read(False)
 
     def finish(self, reason: str | None = None) -> list[Event]:
@@ -5059,7 +5523,25 @@ class MistralOutputParser(OutputParser):
     def _read(self, final: bool) -> list[Event]:
         out: list[Event] = []
         while True:
-            s = self.buf
+            if self._mode == "json":
+                if self._json_scanner is None:
+                    s = self._take_json_buf()
+                    if not s:
+                        if final:
+                            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS))
+                            self._mode = "content"
+                        break
+                    self._json_parts.append(s)
+                    self._json_scanner = _MistralJsonScanner()
+                    res = self._json_scanner.advance(s, final)
+                elif final:
+                    res = self._json_scanner.advance("", True)
+                else:
+                    break
+                if self._handle_json_result(res, final, out):
+                    continue
+                break
+            s = self._buf
             if self._mode == "content":
                 if not s:
                     break
@@ -5069,16 +5551,16 @@ class MistralOutputParser(OutputParser):
                     text = s[:len(s) - hold]
                     if text:
                         out.append(Event("content", text))
-                    self.buf = s[len(text):]
+                    self._buf = s[len(text):]
                     if final:
-                        if self.buf:
-                            out.append(Event("content", self.buf))
-                            self.buf = ""
+                        if self._buf:
+                            out.append(Event("content", self._buf))
+                            self._buf = ""
                     break
                 at, tag = min(hits)
                 if at > 0:
                     out.append(Event("content", s[:at]))
-                self.buf = s[at + len(tag):]
+                self._buf = s[at + len(tag):]
                 if tag == MISTRAL_THINK_OPEN:
                     self._mode = "reasoning"
                 else:
@@ -5097,16 +5579,16 @@ class MistralOutputParser(OutputParser):
                     text = s[:len(s) - hold]
                     if text:
                         out.append(Event("reasoning", text))
-                    self.buf = s[len(text):]
+                    self._buf = s[len(text):]
                     if final:
-                        if self.buf:
-                            out.append(Event("reasoning", self.buf))
-                            self.buf = ""
+                        if self._buf:
+                            out.append(Event("reasoning", self._buf))
+                            self._buf = ""
                         self._mode = "content"
                     break
                 if at > 0:
                     out.append(Event("reasoning", s[:at]))
-                self.buf = s[at + len(MISTRAL_THINK_END):]
+                self._buf = s[at + len(MISTRAL_THINK_END):]
                 self._mode = "content"
                 continue
             if self._mode == "name":
@@ -5114,82 +5596,51 @@ class MistralOutputParser(OutputParser):
                 if at < 0:
                     if final:
                         out.append(Event("content", MISTRAL_TOOL_CALLS + s))
-                        self.buf = ""
+                        self._buf = ""
                         self._mode = "content"
                     break
                 self._call_name = s[:at].strip()
-                self.buf = s[at + len(MISTRAL_ARGS):]
+                rest = s[at + len(MISTRAL_ARGS):]
+                self._buf = ""
+                self._json_parts.clear()
+                self._json_scanner = None
                 self._mode = "json"
+                if rest:
+                    self._json_parts.append(rest)
+                    self._json_scanner = _MistralJsonScanner()
+                    res = self._json_scanner.advance(rest, final)
+                    if self._handle_json_result(res, final, out):
+                        continue
+                    break
                 continue
-            if self._mode == "json":
-                if not s:
-                    if final:
-                        out.append(Event("content", self._call_text()))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                stripped = s.lstrip()
-                ws = len(s) - len(stripped)
-                if not stripped:
-                    if final:
-                        out.append(Event("content", self._call_text()))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                end, fixed, cut = _mistral_json_object(stripped)
-                if end == -3:
-                    # The next call (or thinking block) began before this call's JSON closed: only this call is
-                    # text; what follows is parsed as usual.
-                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut]))
-                    self.buf = s[cut:]
-                    self._mode = "content"
-                    continue
-                if end == -2:
-                    # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
-                    # later calls in the same reply still run.
-                    tags = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
-                    hits = [(stripped.find(t), t) for t in tags if stripped.find(t) >= 0]
-                    if hits:
-                        at = min(hits)[0]
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS +
-                                         s[:ws + at]))
-                        self.buf = s[ws + at:]
-                    else:
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
-                        self.buf = ""
-                    self._mode = "content"
-                    continue
-                if end == -1:
-                    if final:
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                raw = stripped[:end]
-                args_text = fixed if fixed is not None else raw
-                self.buf = stripped[end:]
-                try:
-                    value = json.loads(args_text)
-                except ValueError:
-                    value = None
-                if not isinstance(value, dict):
-                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
-                    self._mode = "content"
-                    continue
-                self._finish_call(value, args_text, out)
-                self._mode = "content"
-                continue
-        self.buf = self.buf if self._mode in ("name", "json", "reasoning") or self.buf else ""
         return out
+
+
+_mg_mod = sys.modules.get("serve.server_parts.muse_glimmer")
+if _mg_mod is None or hasattr(_mg_mod, "MuseGlimmerOutputParser"):
+    from serve.server_parts.muse_glimmer import (  # noqa: E402, F401
+        MUSE_ASSIST_START,
+        MUSE_ATEM_CLOSE,
+        MUSE_ATEM_OPEN,
+        MUSE_END_OF_TEXT,
+        MUSE_EOM,
+        MUSE_EOT,
+        MUSE_HEADER_MAX,
+        MUSE_MESSAGE,
+        MUSE_START,
+        MuseGlimmerOutputParser,
+    )
 
 
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; the JSON form gets JsonOutputParser; the
-    XML form every PolyStrata model ships with, templates without tools, and forms nothing here reads keep OutputParser
-    (the same class as before this existed)."""
+    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; Muse Glimmer's `<atem:function_calls>`
+    form gets MuseGlimmerOutputParser; the JSON form gets JsonOutputParser; the XML form every PolyStrata model ships
+    with, templates without tools, and forms nothing here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
     src = source or ""
+    if MUSE_ATEM_OPEN in src:
+        return MuseGlimmerOutputParser
     if MISTRAL_TOOL_CALLS in src and MISTRAL_ARGS in src:
         return MistralOutputParser
     kind = toolformat.tool_format(src)

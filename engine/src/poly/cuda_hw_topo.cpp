@@ -1,12 +1,14 @@
 // src/poly/cuda_hw_topo.cpp - CUDA physical topology probe, x86 AVX-512 VNNI CPUID detection,
 // and STRATA_CUDA_AUTOTUNE escape hatch. Compiles cleanly as a safe stub on non-CUDA builds.
 #include "cuda_hw_topo.hpp"
+#include "vram_physical.hpp"
 
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -50,7 +52,7 @@ constexpr int kMaxCachedDevices = 64;
 std::mutex g_topo_mu;
 CudaHwTopo g_topo_override_storage;
 std::atomic<const CudaHwTopo*> g_topo_override{nullptr};
-std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_win8g_low_ram_override{-1};  // -1 = env, 0 = off, 1 = on
 
 std::array<std::once_flag, kMaxCachedDevices> g_dev_once;
 std::array<CudaHwTopo, kMaxCachedDevices> g_dev_cache;
@@ -62,12 +64,6 @@ struct CudaTierOwnerEntry {
 
 std::mutex g_owner_mu;
 std::vector<CudaTierOwnerEntry> g_tier_owners;
-
-std::string lower_copy(const char* raw) {
-    std::string s(raw);
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
 
 uint64_t probe_host_ram_bytes() noexcept {
 #if defined(_WIN32)
@@ -159,6 +155,7 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
             topo.sm_minor = prop.minor;
             topo.sm_count = prop.multiProcessorCount;
             topo.total_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
+            topo.is_integrated = (prop.integrated != 0);
             topo.device_name = prop.name;
 #if defined(_WIN32)
             int tcc = 0;
@@ -195,21 +192,27 @@ CudaHwTopo probe_cuda_hw_topo(int device) noexcept {
 
 }  // namespace
 
-bool parse_cuda_autotune_env(const char* raw, bool default_on) {
-    if (!raw || !*raw) return default_on;
-    const std::string s = lower_copy(raw);
-    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
+bool parse_cuda_win8g_low_ram_env(const char* raw) {
+    if (!raw) return false;
+    const char* b = raw;
+    while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') ++b;
+    const char* e = b + std::strlen(b);
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    if (b == e) return false;
+    std::string s(b, static_cast<size_t>(e - b));
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
     if (s == "0" || s == "off" || s == "false" || s == "no") return false;
     throw std::runtime_error(
-        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
+        std::string("invalid STRATA_CUDA_WIN8G_LOW_RAM (expected 0/1/off/on/true/false/yes/no): ") + raw);
 }
 
-bool cuda_autotune_enabled() noexcept {
-    const int ov = g_autotune_override.load(std::memory_order_acquire);
+bool cuda_win8g_low_ram_enabled() noexcept {
+    const int ov = g_win8g_low_ram_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     static const bool env_on = []() noexcept {
         try {
-            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
+            return parse_cuda_win8g_low_ram_env(std::getenv("STRATA_CUDA_WIN8G_LOW_RAM"));
         } catch (...) {
             return false;
         }
@@ -219,6 +222,11 @@ bool cuda_autotune_enabled() noexcept {
 
 void cuda_autotune_validate_env() {
     (void) parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
+    (void) parse_cuda_win8g_low_ram_env(std::getenv("STRATA_CUDA_WIN8G_LOW_RAM"));
+}
+
+uint64_t cuda_host_total_ram_bytes() noexcept {
+    return probe_host_ram_bytes();
 }
 
 const CudaHwTopo& cuda_hw_topo(int device) noexcept {
@@ -294,16 +302,18 @@ void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo) {
     }
 }
 
-void set_cuda_autotune_override_for_test(int mode) {
-    g_autotune_override.store(mode, std::memory_order_release);
+void set_cuda_win8g_low_ram_override_for_test(int mode) {
+    g_win8g_low_ram_override.store(mode, std::memory_order_release);
 }
 
-void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc) {
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc, int early_draft_screen) {
     const CudaHwTopo& t = cuda_hw_topo(device);
     const bool at = cuda_autotune_enabled();
+    const bool low_ram = cuda_win8g_low_ram_enabled();
     const char* name = !t.device_name.empty() ? t.device_name.c_str() : "CUDA GPU";
-    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc") : (t.is_wddm ? "wsl2-dxg" : "linux");
-    const char* profile = cuda_tier_profile_name(t, ctx, at);
+    const char* os_str = t.is_windows ? (t.is_wddm ? "win-wddm" : "win-tcc")
+                                      : (t.is_wddm ? "wsl2-dxg" : (t.is_integrated ? "linux-uma" : "linux"));
+    const char* profile = cuda_tier_profile_name(t, ctx, at, low_ram);
     std::fprintf(stderr,
                  "strata-poly: CUDA topology: %s (sm_%d%d, %d SMs, VRAM=%.1f GiB, RAM=%.1f GiB, %s, "
                  "cuda=%d/%d, all_cached=%s, autotune=%s, profile=%s)\n",
@@ -315,7 +325,10 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
                  at ? "on" : "off",
                  profile);
     if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
-        const CudaTierDefaults d = cuda_tier_defaults(t, ctx, at);
+        CudaTierDefaults d = cuda_tier_defaults(t, ctx, at, low_ram);
+        if (early_draft_screen >= 0) {
+            reconcile_cuda_sm89_16g_wddm_muse_draft_screen(d, t, ctx, early_draft_screen != 0);
+        }
         const int active_count = count_active_cuda_tier_features(d);
         int excl_count = 0;
         std::string excl;
@@ -356,6 +369,143 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
                      "strata-poly: CUDA autotune (baseline): early-latched precision=[idx_pool_fp16,idx_pool_fp16_tc] "
                      "(STRATA_CUDA_AUTOTUNE=0 to roll back)\n");
     }
+}
+
+namespace {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+int cuda_uma_drop_env_mode() noexcept {
+    static const int env_mode = []() noexcept {
+        const char* v = std::getenv("STRATA_POLY_CUDA_UMA_DROP");
+        if (!v || !*v) return -1;
+        return parse_cuda_uma_drop_mode(v);
+    }();
+    return env_mode;
+}
+#endif
+}  // namespace
+
+int cuda_uma_drop_mode() noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    const int env_mode = cuda_uma_drop_env_mode();
+    if (env_mode >= 0) return env_mode;
+    return active_cuda_tier_defaults().cuda_uma_drop ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+bool is_cuda_uma(int dev) noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    static std::atomic<int> cache[kMaxCachedDevices];  // 0 = unknown, 1 = discrete, 2 = integrated UMA
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        const int c = cache[dev].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    int integrated = 0;
+    bool uma = false;
+    if (dev >= 0 && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+        uma = (integrated != 0);
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        cache[dev].store(uma ? 2 : 1, std::memory_order_relaxed);
+    }
+    return uma;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
+size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b, bool force_when_env_unset) noexcept {
+#if defined(__linux__) && defined(STRATA_CUDA_HW_TOPO_HAS_CUDA)
+    if (strata::poly::vram_physical_on()) return free_b;
+    if (!resolve_cuda_uma_clamp_active(cuda_uma_drop_env_mode(), active_cuda_tier_defaults().cuda_uma_drop,
+                                       force_when_env_unset)) {
+        return free_b;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return free_b;
+    }
+    if (!is_cuda_uma(dev)) return free_b;
+    std::optional<uint64_t> avail_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line + 13, "%llu", &kb) == 1 && kb > 0) {
+                    avail_b = static_cast<uint64_t>(kb) * 1024ULL;
+                }
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return cuda_uma_effective_free_bytes(free_b, total_b, avail_b, true);
+#else
+    (void) total_b;
+    (void) force_when_env_unset;
+    return free_b;
+#endif
+}
+
+namespace {
+
+bool is_sm121_gb10_uma_current_hw() noexcept {
+    return is_cuda_sm121_gb10_128g_uma_hw(cuda_hw_topo());
+}
+
+bool is_sm120_96g_linux_hw_dev(int dev) noexcept {
+    const CudaHwTopo& t = cuda_hw_topo(dev);
+    return !t.is_windows && !t.is_wddm &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+bool is_moe_router_sm120_hw_dev(int dev, bool all_cached, bool split) noexcept {
+    if (split) return false;
+    const CudaHwTopo& topo = cuda_hw_topo(dev);
+    CudaTierContext ctx{};
+    ctx.all_cached = all_cached;
+    ctx.split = split;
+    return is_cuda_sm120_96g_linux_tier(topo, ctx) ||
+           is_cuda_sm121_gb10_128g_uma_tier(topo, ctx) ||
+           is_cuda_sm89_24g_linux_partial_tier(topo, ctx) ||
+           is_cuda_sm89_16g_wddm_tier(topo, ctx) ||
+           is_cuda_sm120_8g_wddm_tier(topo, ctx);
+}
+
+void ensure_cuda_tier_query_registered() noexcept {
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        detail::ActiveCudaTierRawStore& raw = detail::active_cuda_tier_raw_store();
+        raw.muse_nvfp4_high_sm_fn.store(&cuda_muse_nvfp4_high_sm_device, std::memory_order_release);
+        raw.muse_attn_high_sm_fn.store(&cuda_muse_attn_high_sm_device, std::memory_order_release);
+        raw.is_sm121_gb10_uma_fn.store(&is_sm121_gb10_uma_current_hw, std::memory_order_release);
+        raw.is_sm120_96g_linux_hw_fn.store(&is_sm120_96g_linux_hw_dev, std::memory_order_release);
+        raw.is_moe_router_sm120_hw_fn.store(&is_moe_router_sm120_hw_dev, std::memory_order_release);
+        raw.uma_clamp_free_fn.store(&cuda_uma_clamp_free_current_device, std::memory_order_release);
+        detail::sync_cuda_tier_raw_store(active_cuda_tier_defaults());
+    });
+}
+
+struct CudaTierQueryRegistrar {
+    CudaTierQueryRegistrar() noexcept {
+        ensure_cuda_tier_query_registered();
+    }
+};
+
+const CudaTierQueryRegistrar g_cuda_tier_query_registrar{};
+
+}  // namespace
+
+void cuda_tier_query_register_anchor() noexcept {
+    ensure_cuda_tier_query_registered();
+    (void) &g_cuda_tier_query_registrar;
 }
 
 }  // namespace strata::poly::cuda_detail

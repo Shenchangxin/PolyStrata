@@ -24,8 +24,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve.frontend import (ChatTemplate, InklingOutputParser, JsonOutputParser, MistralOutputParser, OutputParser,
-                            parser_for_template)
+from serve.frontend import (ChatTemplate, InklingOutputParser, JsonOutputParser, MistralOutputParser,
+                            MuseGlimmerOutputParser, OutputParser, parser_for_template)
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 from serve import toolformat
 
@@ -47,10 +47,12 @@ MATRIX = {
     "gemma4": ("other", OutputParser, "gemma"),
     "tiel": ("xml", OutputParser, "function"),
     "minicpmv": ("xml", OutputParser, "function"),
+    "minicpmo": ("xml", OutputParser, "function"),
     "ornith122": ("xml", OutputParser, "function"),
     "groot": ("xml", OutputParser, "function"),
     "inkling": ("other", InklingOutputParser, "inkling"),
     "nemochonk": ("other", MistralOutputParser, "mistral"),
+    "muse": ("other", MuseGlimmerOutputParser, "muse_glimmer"),
 }
 
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city.",
@@ -68,6 +70,9 @@ CALLS = {
     "inkling": ('<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}'
                 "<|end_message|>", "<|content_model_end_sampling|>"),
     "mistral": ('[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}', "</s>"),
+    "muse_glimmer": (' to=get_weather<|message|><atem:function_calls><atem:invoke name="get_weather">'
+                     '<atem:parameter name="city">Paris</atem:parameter></atem:invoke></atem:function_calls>',
+                     "<|eot|>"),
 }
 JSON_CALL = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
 
@@ -96,6 +101,10 @@ class Tokens(ByteTokenizer):
                          "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                          "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"],
                         {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 257}),
+            "muse_glimmer": (["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>",
+                              "<|eot|>", "<|patch|>"],
+                             {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 257,
+                              "tokenizer.ggml.eom_token_id": 260, "tokenizer.ggml.eot_token_id": 261}),
         }[call_format]
 
 
@@ -118,6 +127,10 @@ def reply(svc: Service, ids: list[int], thinking: bool) -> str:
             return "<|end_message|>" + call + end
         think = "<|message_model|><|content_thinking|>the user wants the weather<|end_message|>" if thinking else ""
         return think + call + end
+    if svc.call_format == "muse_glimmer":
+        if not thinking:
+            return call + end
+        return " to=self<|message|>the user wants the weather<|eom|><|start|>assistant" + call + end
     if not thinking:
         return call + end
     opened = bool(svc.think_open_ids) and ids[-len(svc.think_open_ids):] == svc.think_open_ids
@@ -211,6 +224,85 @@ class OverHttp(unittest.TestCase):
                 args = "".join(d.get("function", {}).get("arguments") or "" for d in deltas)
                 self.assertEqual(json.loads(args), {"city": "Paris"})
                 self.assertIn("tool_calls", [ch.get("finish_reason") for c in chunks for ch in c.get("choices", [])])
+
+
+class WholeAndJsonCallStreaming(unittest.TestCase):
+    TOOLS = [
+        {"name": "write_file", "description": "w",
+         "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}},
+        {"name": "get_weather", "description": "w",
+         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    ]
+
+    def test_five_families_chunk_boundary_invariance_and_large_payload(self):
+        big = "def compute(x):\n    return x * 2 + 1  # literal text\n" * 2000  # ~106 KB
+        cases = [
+            (
+                "json",
+                lambda: JsonOutputParser(thinking=False, tools=self.TOOLS, stream_tools=True),
+                '<tool_call>\n' + json.dumps({"name": "write_file", "arguments": {"path": "a.py", "content": "hi <tool_call> end"}}) + '\n</tool_call>done',
+                '<tool_call>\n' + json.dumps({"name": "write_file", "arguments": {"path": "big.py", "content": big}}) + '\n</tool_call>',
+            ),
+            (
+                "glm",
+                lambda: OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, call_format="glm"),
+                '<tool_call>write_file<arg_key>path</arg_key><arg_value>a.py</arg_value><arg_key>content</arg_key><arg_value>has </tool_call> inside</arg_value></tool_call>ok',
+                f'<tool_call>write_file<arg_key>path</arg_key><arg_value>big.py</arg_value><arg_key>content</arg_key><arg_value>{big}</arg_value></tool_call>',
+            ),
+            (
+                "dsml",
+                lambda: OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, call_format="dsml"),
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="write_file"><｜DSML｜parameter name="path" string="true">a.py</｜DSML｜parameter><｜DSML｜parameter name="content" string="true">has </｜DSML｜invoke> inside</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>',
+                f'<｜DSML｜tool_calls><｜DSML｜invoke name="write_file"><｜DSML｜parameter name="path" string="true">big.py</｜DSML｜parameter><｜DSML｜parameter name="content" string="true">{big}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>',
+            ),
+            (
+                "gemma",
+                lambda: OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, call_format="gemma"),
+                '<|tool_call>call:write_file{path:<|"|>a.py<|"|>,content:<|"|>has <tool_call|> inside<|"|>}<tool_call|>ok',
+                f'<|tool_call>call:write_file{{path:<|"|>big.py<|"|>,content:<|"|>{big}<|"|>}}<tool_call|>',
+            ),
+            (
+                "lfm2",
+                lambda: OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, call_format="lfm2"),
+                '<|tool_call_start|>[write_file(path="a.py", content="hello <tool>"), get_weather(city="Paris")]<|tool_call_end|>ok',
+                '<|tool_call_start|>[write_file(path="big.py", content=' + json.dumps(big) + ')]<|tool_call_end|>',
+            ),
+        ]
+        for label, mk, tricky, large in cases:
+            with self.subTest(family=label):
+                p_ref = mk()
+                evs_ref = p_ref.feed(tricky) + p_ref.finish()
+                sig_ref = (
+                    "".join(e.text for e in evs_ref if e.kind == "content"),
+                    [(e.call.name, e.call.arguments) for e in evs_ref if e.kind == "tool_call"],
+                )
+                for step in (1, 2, 3, 5, 11, 17):
+                    p = mk()
+                    evs = []
+                    for i in range(0, len(tricky), step):
+                        evs += p.feed(tricky[i:i + step])
+                    evs += p.finish()
+                    sig = (
+                        "".join(e.text for e in evs if e.kind == "content"),
+                        [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                    )
+                    self.assertEqual(sig, sig_ref, f"{label} step={step}")
+                    self.assertTrue(p.clean)
+
+                # Large 106 KB streamed tool call parses cleanly with bounded self.buf
+                p_big = mk()
+                evs_big = []
+                max_buf = 0
+                for i in range(0, len(large), 6):
+                    evs_big += p_big.feed(large[i:i + 6])
+                    max_buf = max(max_buf, len(p_big.buf))
+                evs_big += p_big.finish()
+                calls = [e.call for e in evs_big if e.kind == "tool_call"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].name, "write_file")
+                self.assertEqual(calls[0].arguments, {"path": "big.py", "content": big})
+                self.assertLess(max_buf, 4096)
+                self.assertTrue(p_big.clean)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 #if defined(STRATA_HAS_METAL_SME)
 
 #include "cpu_experts_sme.hpp"
+#include "poly_env.hpp"
 
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
@@ -213,6 +214,45 @@ void dequant_row_q8_0_f16(const uint8_t* __restrict__ src, __fp16* __restrict__ 
         const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
         store_s8x16_scaled_f16(vld1q_s8(qs +  0), d, out +  0);
         store_s8x16_scaled_f16(vld1q_s8(qs + 16), d, out + 16);
+    }
+}
+
+void dequant_row_q2_K_f16(const uint8_t* __restrict__ src, __fp16* __restrict__ dst, int cols) {
+    const int nb = cols / QK_K;
+    const uint8x16_t mask3 = vdupq_n_u8(3);
+    const uint8x16_t v4 = vdupq_n_u8(4);
+    const float32x4_t coeffs = {0.0f, 1.0f, 2.0f, 3.0f};
+    const uint8_t* p = src;
+    uint8_t* out_u8 = reinterpret_cast<uint8_t*>(dst);
+    for (int i = 0; i < nb; ++i, p += sizeof(block_q2_K)) {
+        const uint8_t* scales = p;
+        const uint8_t* q = p + 16;
+        const float d = f16_to_f32(load_u16(p + 80));
+        const float min = f16_to_f32(load_u16(p + 82));
+        int is = 0;
+        for (int n = 0; n < QK_K; n += 128, q += 32) {
+            uint8x16_t q0 = vld1q_u8(q + 0);
+            uint8x16_t q1 = vld1q_u8(q + 16);
+            for (int j = 0; j < 4; ++j, out_u8 += 64) {
+                const uint8_t sc0 = scales[is++];
+                const uint8_t sc1 = scales[is++];
+                const float d0 = d * (sc0 & 0xF), m0 = min * (sc0 >> 4);
+                const float d1 = d * (sc1 & 0xF), m1 = min * (sc1 >> 4);
+                const float16x4_t h0 = vcvt_f16_f32(vsubq_f32(vmulq_n_f32(coeffs, d0), vdupq_n_f32(m0)));
+                const float16x4_t h1 = vcvt_f16_f32(vsubq_f32(vmulq_n_f32(coeffs, d1), vdupq_n_f32(m1)));
+                const uint8x16_t hb = vreinterpretq_u8_f16(vcombine_f16(h0, h1));
+                const uint8x16_t tbl_lo = vuzp1q_u8(hb, hb);
+                const uint8x16_t tbl_hi = vuzp2q_u8(hb, hb);
+                const uint8x16_t idx0 = vandq_u8(q0, mask3);
+                const uint8x16_t idx1 = vorrq_u8(vandq_u8(q1, mask3), v4);
+                store_u8x16_pair(out_u8 +  0, vqtbl1q_u8(tbl_lo, idx0), vqtbl1q_u8(tbl_hi, idx0));
+                store_u8x16_pair(out_u8 + 32, vqtbl1q_u8(tbl_lo, idx1), vqtbl1q_u8(tbl_hi, idx1));
+                if (j < 3) {
+                    q0 = vshrq_n_u8(q0, 2);
+                    q1 = vshrq_n_u8(q1, 2);
+                }
+            }
+        }
     }
 }
 
@@ -551,6 +591,9 @@ void dequant_chunk_f16(int quant_type, const void* src, size_t row_bytes, __fp16
         case Q::Type::Q8_0:
             for (int r = r0; r < r1; ++r) dequant_row_q8_0_f16(base + (size_t) r * row_bytes, dst + (size_t) r * cols, cols);
             return;
+        case Q::Type::Q2_K:
+            for (int r = r0; r < r1; ++r) dequant_row_q2_K_f16(base + (size_t) r * row_bytes, dst + (size_t) r * cols, cols);
+            return;
         case Q::Type::Q4_K:
             for (int r = r0; r < r1; ++r) dequant_row_q4_K_f16(base + (size_t) r * row_bytes, dst + (size_t) r * cols, cols);
             return;
@@ -788,12 +831,12 @@ bool eq_ci(const char* v, const char* lit) noexcept {
 
 #if defined(__APPLE__)
 int sme_fmopa_env_tri() noexcept {
-    static const int tri = parse_sme_fmopa_env(std::getenv("STRATA_POLY_SME_FMOPA"));
+    static const int tri = parse_sme_fmopa_env(strata::poly::env::env_str("STRATA_POLY_SME_FMOPA"));
     return tri;
 }
 
 bool sme_autotune_env_on() noexcept {
-    static const bool on = parse_sme_autotune_env(std::getenv("STRATA_METAL_AUTOTUNE"));
+    static const bool on = parse_sme_autotune_env(strata::poly::env::env_str("STRATA_METAL_AUTOTUNE"));
     return on;
 }
 #else

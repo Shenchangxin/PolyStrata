@@ -5,6 +5,7 @@
 #include "quantized.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include <algorithm>
 #include <atomic>
@@ -105,6 +106,7 @@ int sum_threads(int n) {
 }
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int stride) {
     if (n <= 0 || rows <= 0) return;
+    if (y) metal_detail::dense_i8_clear_prequant_for_x(y);
     BasicArgs a{{x, w, y, nullptr}};
     a.n = n; a.stride = stride; a.eps = eps;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -117,6 +119,7 @@ void rms_norm(const float* x, const float* w, float* y, int n, int rows, float e
 }
 void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream) {
     if (n <= 0 || rows <= 0) return;
+    if (y) metal_detail::dense_i8_clear_prequant_for_x(y);
     BasicArgs a{{x, w, y, b}};
     a.n = n; a.eps = eps; a.kind = 1;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -176,7 +179,7 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         return;
     }
     static const bool fast_gemv = [] {
-        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_FAST_GEMV");
         return !(v && std::string_view(v) == "0");
     }();
     if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {

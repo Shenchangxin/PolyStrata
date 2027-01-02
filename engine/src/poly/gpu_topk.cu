@@ -20,10 +20,15 @@ void gpu_topk_set_override(int) noexcept {}
 size_t gpu_topk_part_bytes(int) noexcept { return 0; }
 bool gpu_topk_rows(const float*, int, int, void*, TopKRow*, void*) { return false; }
 
+namespace qwen4_preload_detail {
+void preload_gpu_topk_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
+#include "poly_env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -330,13 +335,13 @@ bool gpu_topk_enabled() noexcept {
     const int ov = g_gpu_topk_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_GPU_TOPK");
-        if (!v || !*v) return -1;
-        return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') ? 1 : 0;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_GPU_TOPK");
+        if (!v) return -1;
+        return cuda_detail::resolve_cuda_gpu_topk_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().gpu_topk;
+    return STRATA_CUDA_TIER_BOOL("gpu_topk");
 #else
     return false;
 #endif
@@ -362,6 +367,14 @@ bool gpu_topk_rows(const float* logits, int n_vocab, int rows,
     gpu_topk_stage2_kernel<<<dim3((unsigned int) rows), kThreads, 0, st>>>(part, out);
     return cudaPeekAtLastError() == cudaSuccess;
 }
+
+namespace qwen4_preload_detail {
+void preload_gpu_topk_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gpu_topk_stage1_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gpu_topk_stage2_kernel));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 #endif

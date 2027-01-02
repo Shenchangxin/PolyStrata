@@ -15,8 +15,11 @@
 //     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 #pragma once
 
+#include "poly_env.hpp"
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -306,6 +309,18 @@ struct HasDiskKvDirectMountApi<T, std::void_t<
     decltype(std::declval<T&>().mount_kv_cold_blocks(std::vector<MountedKvBlock>{})),
     decltype(std::declval<T&>().unmount_kv_cold_blocks())
 >> : std::true_type {};
+
+/// Engines supporting --kv-block-stage-above pre-demotion before cold session/cache restore.
+template<class T, class = void>
+struct HasKvStageApi : std::false_type {};
+
+template<class T>
+struct HasKvStageApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_staged()),
+    decltype(std::declval<const T&>().kv_demoted()),
+    decltype(std::declval<const T&>().kv_stage_above()),
+    decltype(std::declval<T&>().demote_kv(true))
+>> : std::true_type {};
 }  // namespace detail
 
 enum class Restored {
@@ -379,10 +394,22 @@ struct CacheOptions {
     int64_t disk_min_tokens = 1024;                    ///< minimum tokens before parking to disk
     int64_t prefault_mib = 0;                          ///< opt-in prefaulted host buffer pool in MiB (#1933; 0: off)
     uint64_t disk_identity = 0;                        ///< optional explicit model/KV fingerprint (0: auto-derived)
+    uint64_t cvec_fingerprint = 0;                     ///< loaded control-vector content/param fingerprint (0: none)
+    bool cvec_enabled = false;                         ///< whether the loaded control vector is currently active
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
     int64_t park_vram_mib = -1;                        ///< -1 = auto/env STRATA_PARK_VRAM_MIB; 0 = off; >0 = VRAM CoW/park cap MiB
+    int64_t kv_cow_max_tail = -1;                      ///< -1 = auto/env STRATA_POLY_KV_COW_MAX_TAIL (default 4096)
 };
+
+inline int64_t parse_kv_cow_max_tail_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 4096;
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || val < 4096) return 4096;
+    return std::min<int64_t>(static_cast<int64_t>(val), 131072);
+}
 
 inline int64_t parse_park_vram_mib_env(const char* raw) noexcept {
     if (!raw || !*raw) return -1;
@@ -426,7 +453,8 @@ public:
         bool kv_cow_hit = false;
     };
 
-    Conversations(E& engine, CacheOptions o) : e_(engine), o_(std::move(o)) {
+    Conversations(E& engine, CacheOptions o)
+        : e_(engine), o_(std::move(o)), cvec_fingerprint_(o_.cvec_fingerprint), cvec_enabled_(o_.cvec_enabled) {
         if constexpr (detail::HasPinnedParkApi<E>::value) {
             e_.set_pinned_park_budget_mib(o_.park_mib);
         }
@@ -447,7 +475,11 @@ public:
         slots_[0].gpu_seq = 0;
         seq_owner_[0] = 0;
         effective_park_vram_mib_ =
-            o_.park_vram_mib >= 0 ? o_.park_vram_mib : parse_park_vram_mib_env(std::getenv("STRATA_PARK_VRAM_MIB"));
+            o_.park_vram_mib >= 0 ? o_.park_vram_mib
+                                  : parse_park_vram_mib_env(strata::poly::env::env_str("STRATA_PARK_VRAM_MIB"));
+        effective_kv_cow_max_tail_ =
+            o_.kv_cow_max_tail >= 0 ? std::clamp<int64_t>(o_.kv_cow_max_tail, 4096, 131072)
+                                    : parse_kv_cow_max_tail_env(strata::poly::env::env_str("STRATA_POLY_KV_COW_MAX_TAIL"));
         init_poly_env();
         init_disk_tier();
     }
@@ -983,7 +1015,7 @@ public:
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
                     last_trace_.cut_ms += std::chrono::duration<double, std::milli>(Clock::now() - ct0).count();
-                } else if (!branch(at, full_live)) {
+                } else if (!branch(at, full_live, live_trim)) {
                     if (ephemeral_refused_) return abort_ephemeral();
                     const Clock::time_point ct0 = Clock::now();
                     cut(cur(), at);
@@ -1046,7 +1078,7 @@ public:
                     }
                     if (pos_ok && at >= live_trim_floor()) {
                         if (BlobPtr live_mark_buf = blob(e_.state_bytes())) {
-                            if (branch(at, /*full_live=*/true)) {
+                            if (branch(at, /*full_live=*/true, /*require_full_pos=*/true)) {
                                 cur_fresh_ = true;
                                 cur().adopted_tail = false;
                                 cur().turn_prompt_end = -1;
@@ -1098,7 +1130,8 @@ public:
                             at = 0;
                         }
                     } else {
-                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true)) {
+                        const bool branch_needs_full_pos = (e_.state_bytes() > 0 && !state_at(cur(), branch_at));
+                        if (!tried_park_failed && !branch(branch_at, /*full_live=*/true, branch_needs_full_pos)) {
                             if (ephemeral_refused_) return abort_ephemeral();
                             cut(cur(), branch_at);
                         } else if (tried_park_failed) {
@@ -1599,6 +1632,9 @@ public:
         for (auto& s : slots_) clear_slot(s);
         for (auto& p : pinned_) release_slot_kv_cow(p.slot);
         pinned_.clear();
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) disk_->discard_pending();
+#endif
         seq_owner_.assign((size_t) max_gpu_seqs_, slots_.size());
         cur_ = 0;
         active_seq_ = 0;
@@ -1613,6 +1649,46 @@ public:
         split_mark_ = -1;
         reset_radix_request();
     }
+
+    /// Update the active control-vector state (loaded fingerprint and enabled toggle) and synchronize the `.bcs`
+    /// disk-tier identity in place while keeping its directory lock held. Any queued/in-flight async disk
+    /// snapshots from the prior setting are discarded, cached auto-prefixes and legacy disk-conv entries are
+    /// invalidated on state change, and disk entries saved under the other setting cannot match `try_bcs_disk()`.
+    void set_cvec_state(uint64_t fingerprint, bool enabled) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const bool changed = (cvec_fingerprint_ != fingerprint) || (cvec_enabled_ != enabled);
+        cvec_fingerprint_ = fingerprint;
+        cvec_enabled_ = enabled;
+        o_.cvec_fingerprint = fingerprint;
+        o_.cvec_enabled = enabled;
+        if (changed) {
+            drain_pending_cow_releases_locked();
+            drain_pending_kv_cow_releases_locked();
+            for (auto& p : auto_prefixes_) {
+                cow_release(p.cow_id);
+                release_slot_kv_cow(p.slot);
+            }
+            auto_prefixes_.clear();
+            disk_convs_.clear();
+        }
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) {
+            const uint64_t new_id = effective_disk_identity();
+            if (changed || new_id != disk_->identity()) {
+                std::string err;
+                if (!disk_->switch_identity(new_id, err)) {
+                    if (o_.log) std::fprintf(o_.log, "strata-poly: %s; disk tier disabled\n", err.c_str());
+                    disk_->close();
+                    disk_.reset();
+                    prefault_.reset();
+                }
+            }
+        }
+#endif
+    }
+
+    /// Toggle whether the loaded control vector is active (`cvec=0|1`) and re-bind the `.bcs` disk tier identity.
+    void set_cvec_enabled(bool enabled) { set_cvec_state(cvec_fingerprint_, enabled); }
 
 
     /// The engine's sequence is about to hold another conversation, read elsewhere (a batch slot's copy): the one
@@ -2100,6 +2176,7 @@ public:
             leave();
         }
         e_.reset();
+        maybe_demote_for_restore(n);
         {
             LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
             for (int64_t first = 0; first < n; first += per) {
@@ -3795,6 +3872,7 @@ public:
                     }
                 } branch_scope{*this, orig_cur, orig_cur_fresh, orig_trace};
                 cur_ = best_idx;
+                // State lookup above guarantees state_ptr != nullptr whenever need_rewind is true.
                 if (branch(r, /*full_live=*/true)) {
                     target_idx = cur_;
                     branched = true;
@@ -4103,7 +4181,8 @@ public:
         return r;
     }
     /// Reserve a physical sequence for `BCO` coalesced prefill, avoiding `batch_locked` and `exclude_seqs`,
-    /// preferring FREE/empty -> ephemeral -> short -> LRU idle GPU seq (parking Tier 3 to RAM if eligible).
+    /// preferring FREE/empty -> ephemeral -> short -> non-sole CoW LRU -> sole CoW LRU -> `bco_pending`
+    /// (parking Tier 2/3 long victims to RAM if eligible).
     /// Resets the acquired sequence, marks it `batch_locked`, and restores binding to `cur_`. Returns `-1` if none.
     int acquire_seq_for_bco(const std::vector<int>& exclude_seqs) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4117,34 +4196,28 @@ public:
         for (int s = 0; s < max_gpu_seqs_; ++s) {
             if (is_excluded(s)) continue;
             const size_t owner = seq_owner_[(size_t) s];
-            if (owner == slots_.size() || (!slots_[owner].batch_locked && slots_[owner].seq.empty())) {
+            if (owner == slots_.size() ||
+                (owner != loading_slot_ && !slots_[owner].batch_locked && slots_[owner].seq.empty())) {
                 chosen = s;
                 break;
             }
         }
         size_t victim_idx = slots_.size();
-        int victim_tier = 4;
+        int victim_tier = 5;
         if (chosen < 0) {
-            const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                const Slot& sl = slots_[i];
-                if (sl.gpu_seq < 0 || is_excluded(sl.gpu_seq)) continue;
-                if (sl.batch_locked && !sl.bco_pending) continue;
-                const int tier = sl.bco_pending ? 3 : (sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2));
-                if (tier < victim_tier ||
-                    (tier == victim_tier && (victim_idx == slots_.size() || sl.stamp < slots_[victim_idx].stamp))) {
-                    victim_tier = tier;
-                    victim_idx = i;
-                }
-            }
-            if (victim_idx == slots_.size()) return -1;
-            chosen = slots_[victim_idx].gpu_seq;
+            const GpuVictim v = pick_idle_gpu_victim_locked(is_excluded);
+            if (v.gpu_seq < 0) return -1;
+            chosen = v.gpu_seq;
+            victim_idx = seq_owner_[(size_t) chosen];
+            if (victim_idx >= slots_.size()) return -1;
+            victim_tier = v.tier;
         }
 
         // Must leave at least one other non-locked sequence so `cur_` remains valid.
         if (!has_other_unlocked_seq_locked(chosen)) return -1;
 
-        if (victim_idx < slots_.size() && victim_tier == 2 && !slots_[victim_idx].seq.empty()) {
+        if (victim_idx < slots_.size() && (victim_tier == 2 || victim_tier == 3) &&
+            !slots_[victim_idx].batch_locked && !slots_[victim_idx].seq.empty()) {
             const size_t saved_cur = cur_;
             struct CurBindRestore {
                 Conversations& self;
@@ -4220,7 +4293,7 @@ public:
         const size_t idx = seq_owner_[(size_t) gpu_seq];
         return idx < slots_.size() && slots_[idx].batch_locked && slots_[idx].lock_gen == gen;
     }
-    /// Mark a finished `BCOK` slot as pending follower `BGEN` consumption (reclaimable as Tier 3 last resort
+    /// Mark a finished `BCOK` slot as pending follower `BGEN` consumption (reclaimable as Tier 4 last resort
     /// if abandoned before `BGEN` arrives).
     void mark_bco_pending(int gpu_seq, std::vector<int32_t> held) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4303,12 +4376,13 @@ public:
         Conversations& convs_;
         int prev_ = -1;
     };
-    /// Evict idle GPU-resident conversations (Tier -1 empty/FREE -> Tier 0 ephemeral -> Tier 1 short -> Tier 2 LRU ->
-    /// Tier 3 last-resort abandoned `bco_pending`) to reclaim KV VRAM before shrinking the GPU expert cache. Never
-    /// touches `protect_seq`, `protected_gpu_seq_`, `extra_protect[0..n_extra_protect-1]`, active `batch_locked`, or
-    /// `loading_slot_`. When `allow_park_to_ram` is true (discrete GPUs with separate Host RAM), Tier 2 long victims
-    /// are parked to Host RAM before resetting/releasing their GPU sequence; when false (unified memory), victims are
-    /// dropped directly. Returns exact KV bytes released via `release_kv()`.
+    /// Evict idle GPU-resident conversations (Tier -1 empty/FREE -> Tier 0 ephemeral -> Tier 1 short ->
+    /// Tier 2 non-sole CoW LRU -> Tier 3 sole CoW holder LRU -> Tier 4 last-resort abandoned `bco_pending`)
+    /// to reclaim KV VRAM before shrinking the GPU expert cache. Never touches `protect_seq`, `protected_gpu_seq_`,
+    /// `extra_protect[0..n_extra_protect-1]`, active `batch_locked`, or `loading_slot_`. When `allow_park_to_ram`
+    /// is true (discrete GPUs with separate Host RAM), Tier 2/3 long victims are parked to Host RAM before
+    /// resetting/releasing their GPU sequence; when false (unified memory), victims are dropped directly.
+    /// Returns exact KV bytes released via `release_kv()`.
     size_t evict_idle_gpu_for_vram(size_t need_bytes, int protect_seq, bool release_kv = true,
                                    bool allow_park_to_ram = false, const int* extra_protect = nullptr,
                                    int n_extra_protect = 0) {
@@ -4389,36 +4463,14 @@ public:
             return freed;
         }
 
-        struct Victim {
-            int gpu_seq;
-            int tier;
-            uint64_t stamp;
-        };
-        std::vector<Victim> victims;
-        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-        for (size_t i = 0; i < slots_.size(); ++i) {
-            const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
-            if (sl.batch_locked) {
-                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
-                continue;
-            }
-            if (sl.seq.empty()) continue;
-            const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
-            victims.push_back({sl.gpu_seq, tier, sl.stamp});
-        }
-        if (victims.empty()) return freed;
-        std::sort(victims.begin(), victims.end(), [](const Victim& a, const Victim& b) {
-            if (a.tier != b.tier) return a.tier < b.tier;
-            return a.stamp < b.stamp;
-        });
-
-        for (const Victim& v : victims) {
+        for (;;) {
             if (need_bytes == 0) {
                 if (evicted > 0 || freed > 0) break;
             } else if (freed >= need_bytes) {
                 break;
             }
+            const GpuVictim v = pick_idle_gpu_victim_locked(is_protected);
+            if (v.gpu_seq < 0) break;
             const size_t cow_before = cow2_total_prefix_bytes();
             if (park_or_drop_gpu_victim_locked(v.gpu_seq, v.tier, allow_park_to_ram)) ++parked_cnt;
             try {
@@ -4454,9 +4506,10 @@ public:
         return freed;
     }
     /// Evict up to `max_evict` idle non-locked GPU-resident conversations (Tier 0 ephemeral -> Tier 1 short ->
-    /// Tier 2 LRU -> Tier 3 last-resort `bco_pending`, excluding `protect_seq` / `protected_gpu_seq_` /
-    /// `extra_protect` / `loading_slot_`) to free paged BasinKV cold-pool blocks. Parks eligible Tier 2 long
-    /// conversations to Host RAM first when `allow_park_to_ram` is true. Returns number of GPU sequences evicted.
+    /// Tier 2 non-sole CoW LRU -> Tier 3 sole CoW holder LRU -> Tier 4 last-resort `bco_pending`, excluding
+    /// `protect_seq` / `protected_gpu_seq_` / `extra_protect` / `loading_slot_`) to free paged BasinKV cold-pool
+    /// blocks. Parks eligible Tier 2/3 long conversations to Host RAM first when `allow_park_to_ram` is true.
+    /// Returns number of GPU sequences evicted.
     size_t evict_idle_gpu_for_paged_pool(int protect_seq, size_t max_evict = SIZE_MAX, bool allow_park_to_ram = true,
                                          const int* extra_protect = nullptr, int n_extra_protect = 0) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4473,29 +4526,8 @@ public:
             return false;
         };
 
-        struct Victim {
-            int gpu_seq;
-            int tier;
-            uint64_t stamp;
-        };
-        std::vector<Victim> victims;
-        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-        for (size_t i = 0; i < slots_.size(); ++i) {
-            const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
-            if (sl.batch_locked) {
-                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
-                continue;
-            }
-            if (sl.seq.empty()) continue;
-            const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
-            victims.push_back({sl.gpu_seq, tier, sl.stamp});
-        }
-        if (victims.empty()) return 0;
-        std::sort(victims.begin(), victims.end(), [](const Victim& a, const Victim& b) {
-            if (a.tier != b.tier) return a.tier < b.tier;
-            return a.stamp < b.stamp;
-        });
+        const GpuVictim first = pick_idle_gpu_victim_locked(is_protected);
+        if (first.gpu_seq < 0) return 0;
 
         int orig_bound = active_seq_;
         if constexpr (detail::HasMultiSeqApi<E>::value) orig_bound = e_.bound();
@@ -4515,8 +4547,7 @@ public:
 
         size_t evicted = 0;
         size_t parked_cnt = 0;
-        for (const Victim& v : victims) {
-            if (evicted >= max_evict) break;
+        for (GpuVictim v = first; v.gpu_seq >= 0 && evicted < max_evict;) {
             if (park_or_drop_gpu_victim_locked(v.gpu_seq, v.tier, allow_park_to_ram)) ++parked_cnt;
             try {
                 if constexpr (detail::HasMultiSeqApi<E>::value) e_.bind(v.gpu_seq);
@@ -4527,6 +4558,7 @@ public:
                 break;
             }
             ++evicted;
+            if (evicted < max_evict) v = pick_idle_gpu_victim_locked(is_protected);
         }
         if (evicted > 0 && o_.log) {
             std::fprintf(o_.log,
@@ -4535,8 +4567,9 @@ public:
         }
         return evicted;
     }
-    /// Evict a single idle non-locked GPU-resident conversation (Tier 0 -> Tier 1 -> Tier 2 LRU -> Tier 3 `bco_pending`)
-    /// to free paged BasinKV cold-pool blocks 1-by-1 inside `Engine::reserve_cold_all_with_reclaim()`. Returns 1 or 0.
+    /// Evict a single idle non-locked GPU-resident conversation (Tier 0 -> Tier 1 -> Tier 2 non-sole CoW LRU ->
+    /// Tier 3 sole CoW holder LRU -> Tier 4 `bco_pending`) to free paged BasinKV cold-pool blocks 1-by-1 inside
+    /// `Engine::reserve_cold_all_with_reclaim()`. Returns 1 or 0.
     size_t evict_one_idle_gpu_for_paged_pool(int protect_seq, const int* extra_protect = nullptr,
                                              int n_extra_protect = 0) {
         return evict_idle_gpu_for_paged_pool(protect_seq, /*max_evict=*/1, /*allow_park_to_ram=*/true,
@@ -4596,7 +4629,7 @@ private:
         bool ephemeral = false;         // true for prefill_only resident="cache" warmups: never parked on switch
         int gpu_seq = -1;               // -1: RAM-parked or empty; 0..max_gpu_seqs_-1: live in engine on gpu_seq
         bool batch_locked = false;      // true: owned by active BGEN or staged BCO; never resumed in-place
-        bool bco_pending = false;       // true: finished BCOK waiting for follower BGEN (Tier 3 last-resort reclaimable)
+        bool bco_pending = false;       // true: finished BCOK waiting for follower BGEN (Tier 4 last-resort reclaimable)
         uint64_t lock_gen = 0;          // monotonic token identifying this batch_locked ownership generation
         int64_t yielded_unread = 0;     // original unread count for BYIELD preemption when staying GPU-resident
     };
@@ -5112,6 +5145,20 @@ private:
             if (!p.disk_lazy && p.slot.kv_cow_id == id) return true;
         return false;
     }
+    bool slot_is_sole_kv_cow_holder_locked(size_t idx) const noexcept {
+        if (idx >= slots_.size() || slots_[idx].kv_cow_id == 0) return false;
+        const uint64_t id = slots_[idx].kv_cow_id;
+        for (size_t j = 0; j < slots_.size(); ++j) {
+            if (j != idx && !slots_[j].seq.empty() && slots_[j].kv_cow_id == id) return false;
+        }
+        for (const PinnedEntry& p : pinned_) {
+            if (!p.disk_lazy && !p.slot.seq.empty() && p.slot.kv_cow_id == id) return false;
+        }
+        for (const PinnedEntry& p : auto_prefixes_) {
+            if (!p.disk_lazy && !p.slot.seq.empty() && p.slot.kv_cow_id == id) return false;
+        }
+        return true;
+    }
     bool is_pinned_blob(const Blob* b) const {
         if (!b) return false;
         for (const PinnedEntry& p : pinned_) {
@@ -5486,6 +5533,7 @@ private:
             engine_mutated = true;
             clear_slot_keep_gpu(cur_);
             e_.reset();
+            maybe_demote_for_restore(need);
             struct SlotRollback {
                 Conversations* self;
                 size_t idx;
@@ -6089,6 +6137,7 @@ private:
             e_.reset();
             have = 0;
         }
+        if (have == 0 && !p_cow) maybe_demote_for_restore(at);
         bool inherit_rows = true;
         bool has_slices = false;
         for (const Rows& r : p.rows) {
@@ -6981,6 +7030,7 @@ private:
             }
             clear_slot_keep_gpu(cur_);
             e_.reset();
+            maybe_demote_for_restore(need);
             try {
                 {
                     LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
@@ -7588,12 +7638,12 @@ private:
 
     struct EvictionVictim {
         size_t index = 0;
-        int tier = 5;   // 0..3: superseded by cur_ or another slot; 4: cross-session global LRU; 5: none
+        int tier = 6;   // 0..3: superseded; 4: non-sole CoW LRU; 5: sole CoW holder LRU; 6: none
     };
 
     struct StagedEviction {
         size_t index = 0;
-        int tier = 5;
+        int tier = 6;
         Slot slot;
     };
 
@@ -7670,16 +7720,17 @@ private:
     //   1) older snapshot of the same conversation as `cur_` (exact prefix or post-last_turn continuation)
     //   2) strictly superseded by another live/parked slot
     //   3) older snapshot of the same conversation as another live/parked slot
-    //   4) global LRU (oldest `stamp`)
+    //   4) global LRU (non-CoW or redundant CoW derivative with >= 1 other holder)
+    //   5) global LRU (sole remaining holder of a live `kv_cow_id`)
     // Ties within a tier break by oldest `stamp`.
     EvictionVictim pick_eviction_victim(size_t keep, bool heap_only = false) const {
         size_t best = slots_.size();
-        int best_tier = 5;
+        int best_tier = 6;
         const bool cur_live = !slots_[cur_].seq.empty();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_ || i == keep || i == loading_slot_ || slots_[i].gpu_seq >= 0 || slots_[i].seq.empty()) continue;
             if (heap_only && !slot_has_heap(slots_[i])) continue;
-            int tier = 4;
+            int tier = slot_is_sole_kv_cow_holder_locked(i) ? 5 : 4;
             if (cur_live && slot_strictly_superseded_by(i, cur_)) {
                 tier = 0;
             } else if (cur_live && slot_same_session_older_than(i, cur_)) {
@@ -8311,14 +8362,45 @@ private:
         if (s >= 0 && (size_t) s < seq_owner_.size()) seq_owner_[(size_t) s] = idx;
     }
 
-    // Try parking a Tier 2 idle GPU victim to Host RAM (when `allow_park_to_ram` and host park budget > 0) before
-    // detaching its physical GPU sequence; falls back to `drop_gpu_seq(gpu_seq)` if parking is disabled, ineligible,
-    // fails, or throws. Caller must still bind, reset, and release KV on `gpu_seq` to free GPU memory/blocks.
+    struct GpuVictim {
+        int gpu_seq = -1;
+        int tier = 5;   // 0 ephemeral, 1 short, 2 long non-sole CoW, 3 long sole CoW, 4 bco_pending, 5 none
+        uint64_t stamp = 0;
+    };
+
+    template<class Pred>
+    GpuVictim pick_idle_gpu_victim_locked(const Pred& is_protected) const noexcept {
+        GpuVictim best{};
+        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& sl = slots_[i];
+            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
+            int tier = 5;
+            if (sl.batch_locked) {
+                if (!sl.bco_pending) continue;
+                tier = 4;
+            } else {
+                if (sl.seq.empty()) continue;
+                tier = sl.ephemeral
+                           ? 0
+                           : (len(sl) < short_lim ? 1 : (slot_is_sole_kv_cow_holder_locked(i) ? 3 : 2));
+            }
+            if (tier < best.tier || (tier == best.tier && sl.stamp < best.stamp)) {
+                best = {sl.gpu_seq, tier, sl.stamp};
+            }
+        }
+        return best;
+    }
+
+    // Try parking a Tier 2/3 idle long GPU victim to Host RAM (when `allow_park_to_ram` and host park budget > 0)
+    // before detaching its physical GPU sequence; falls back to `drop_gpu_seq(gpu_seq)` if parking is disabled,
+    // ineligible, fails, or throws. Caller must still bind, reset, and release KV on `gpu_seq` to free GPU memory/blocks.
     bool park_or_drop_gpu_victim_locked(int gpu_seq, int tier, bool allow_park_to_ram) {
         const size_t v_idx =
             (gpu_seq >= 0 && gpu_seq < max_gpu_seqs_) ? seq_owner_[(size_t) gpu_seq] : slots_.size();
         if (v_idx >= slots_.size()) return false;
-        if (allow_park_to_ram && tier == 2 && !slots_[v_idx].seq.empty() && o_.park_mib > 0 && o_.park_slots > 0) {
+        if (allow_park_to_ram && (tier == 2 || tier == 3) && !slots_[v_idx].batch_locked &&
+            !slots_[v_idx].seq.empty() && o_.park_mib > 0 && o_.park_slots > 0) {
             const size_t saved_cur = cur_;
             struct CurRestore {
                 size_t& cur;
@@ -8397,14 +8479,19 @@ private:
             }
         }
 
-        // At `gpu_resident_max_` cap: pick an idle GPU victim (empty -> Tier 1 ephemeral -> Tier 2 short -> Tier 3 LRU).
+        // At `gpu_resident_max_` cap: pick an idle GPU victim
+        // (empty -> Tier 0 ephemeral -> Tier 1 short -> Tier 2 non-sole CoW LRU -> Tier 3 sole CoW LRU).
         size_t victim = slots_.size();
-        int victim_tier = 3;
+        int victim_tier = 4;
         const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& sl = slots_[i];
             if (sl.gpu_seq < 0 || sl.batch_locked || i == exclude_slot || i == loading_slot_) continue;
-            const int tier = sl.seq.empty() ? -1 : (sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2));
+            const int tier =
+                sl.seq.empty()
+                    ? -1
+                    : (sl.ephemeral ? 0
+                                    : (len(sl) < short_lim ? 1 : (slot_is_sole_kv_cow_holder_locked(i) ? 3 : 2)));
             if (tier < victim_tier ||
                 (tier == victim_tier && (victim == slots_.size() || sl.stamp < slots_[victim].stamp))) {
                 victim_tier = tier;
@@ -8434,7 +8521,7 @@ private:
             return {victim, phys};
         }
 
-        // Tier 3 LRU: park to Host RAM (or disk fallback) before reassigning physical seq `phys`.
+        // Tier 2/3 long LRU: park to Host RAM (or disk fallback) before reassigning physical seq `phys`.
         const size_t orig_cur = cur_;
         const int orig_seq = active_seq_;
         struct CurBindRestore {
@@ -8688,6 +8775,7 @@ private:
         }
         {
             ScopedValueGuard switch_guard(cur_parked_for_switch_, true);
+            if (have == 0 && !in_cow) maybe_demote_for_restore(need);
             bool has_slices = false;
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
@@ -8714,9 +8802,10 @@ private:
         return true;
     }
 
-    bool branch_kv_cow(int64_t at) {
+    bool branch_kv_cow(int64_t at, bool require_full_pos = false) {
         if constexpr (!detail::HasKvCowPrefixApi<E>::value) {
             (void) at;
+            (void) require_full_pos;
             return false;
         } else {
             if (o_.park_mib < 1 || o_.park_slots < 1) return false;
@@ -8745,11 +8834,13 @@ private:
                     if (est > vram_budget || cur_vram > vram_budget - est) return false;
                 }
                 cow_len = aligned_at;
+                if (require_full_pos && at > cow_len) return false;
                 existing_cov = cow_len;
             } else {
                 if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id) return false;
-                if (at < s.kv_cow_len || (at - s.kv_cow_len) > 4096) return false;
+                if (at < s.kv_cow_len || (at - s.kv_cow_len) > effective_kv_cow_max_tail_) return false;
                 cow_len = s.kv_cow_len;
+                if (require_full_pos && at > cow_len) return false;
                 if (cow_len <= cow2_min_len() || (cow_len % blk) != 0) return false;
                 existing_cov = cow_len;
                 for (const Rows& r : s.rows) {
@@ -8900,9 +8991,9 @@ private:
     // saved.  False: it cannot be parked.  `full_live` is true only when `e_` still holds the complete
     // outgoing conversation (`best == cur_`), so disk fallback / tail compaction are allowed only then and
     // never after a partial `enter(best, at)` restore.
-    bool branch(int64_t at, bool full_live) {
+    bool branch(int64_t at, bool full_live, bool require_full_pos = false) {
         const Clock::time_point bt0 = Clock::now();
-        if (full_live && cow2_supported() && branch_kv_cow(at)) {
+        if (full_live && cow2_supported() && branch_kv_cow(at, require_full_pos)) {
             last_trace_.branch_ms += std::chrono::duration<double, std::milli>(Clock::now() - bt0).count();
             last_trace_.kv_cow_hit = true;
             try { say("parked", at, bt0, cur_, " [kv_cow]"); } catch (...) {}
@@ -9000,9 +9091,9 @@ private:
     }
 
     void init_poly_env() {
-        if (const char* v = std::getenv("STRATA_POLY_RADIX_TAIL_MARK"); v && v[0])
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_RADIX_TAIL_MARK"))
             (void) parse_poly_env_flag(v, o_.radix_tail_mark);
-        if (const char* v = std::getenv("STRATA_POLY_PREFIX_ZERO_COPY"); v && v[0])
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_PREFIX_ZERO_COPY"))
             (void) parse_poly_env_flag(v, o_.prefix_zero_copy);
     }
 
@@ -9010,14 +9101,14 @@ private:
 #if STRATA_POLY_HAVE_DISK_STORE
         if (o_.read_disk_env) {
             auto env_i64 = [](const char* name, int64_t& dst) {
-                if (const char* v = std::getenv(name); v && v[0]) {
+                if (const char* v = strata::poly::env::env_nonempty_str(name)) {
                     char* end = nullptr;
                     const long long parsed = std::strtoll(v, &end, 10);
                     if (end != v && *end == '\0' && parsed >= 0) dst = (int64_t) parsed;
                 }
             };
             if (o_.disk_dir.empty()) {
-                if (const char* d = std::getenv("STRATA_POLY_CONV_DISK_DIR"); d && d[0]) o_.disk_dir = d;
+                if (const char* d = strata::poly::env::env_nonempty_str("STRATA_POLY_CONV_DISK_DIR")) o_.disk_dir = d;
             }
             if (!o_.disk_dir.empty()) {
                 if (o_.disk_mib == 0) env_i64("STRATA_POLY_CONV_DISK_MIB", o_.disk_mib);
@@ -9030,7 +9121,7 @@ private:
 
         DiskStoreOptions dopts;
         dopts.dir = o_.disk_dir;
-        dopts.identity = o_.disk_identity != 0 ? o_.disk_identity : derive_disk_identity();
+        dopts.identity = effective_disk_identity();
         const int64_t eff_mib = o_.disk_mib > 0 ? o_.disk_mib : 16384;
         dopts.budget_bytes = (uint64_t) eff_mib << 20;
         dopts.space_floor_bytes = o_.disk_space_floor_bytes;
@@ -9117,7 +9208,7 @@ private:
     }
 
 #if STRATA_POLY_HAVE_DISK_STORE
-    uint64_t derive_disk_identity() const {
+    uint64_t derive_base_disk_identity() const {
         uint64_t h = 0x504F4C594449534Bull;
         const uint64_t rb = (uint64_t) e_.row_bytes();
         const uint64_t sb = (uint64_t) e_.state_bytes();
@@ -9141,7 +9232,16 @@ private:
             const uint8_t dt = static_cast<uint8_t>(e_.checkpoint_dtype());
             h = disk_store_hash(&dt, sizeof dt, h);
         }
-        if constexpr (requires(const E& x) { x.model_views(); }) {
+        if constexpr (requires(const E& x) { x.model_identities(); }) {
+            for (const auto& id : e_.model_identities()) {
+                const uint64_t sz = id.size;
+                h = disk_store_hash(&sz, sizeof sz, h);
+                if (id.head && id.tail && id.edge > 0) {
+                    h = disk_store_hash(id.head, id.edge, h);
+                    h = disk_store_hash(id.tail, id.edge, h);
+                }
+            }
+        } else if constexpr (requires(const E& x) { x.model_views(); }) {
             for (const auto& [data, size] : e_.model_views()) {
                 const uint64_t sz = (uint64_t) size;
                 h = disk_store_hash(&sz, sizeof sz, h);
@@ -9153,6 +9253,30 @@ private:
             }
         }
         return h;
+    }
+
+    static uint64_t mix_cvec_into_disk_identity(uint64_t base_id, uint64_t cvec_fp, bool cvec_on) {
+        if (cvec_fp == 0 || !cvec_on) return base_id;
+        // Bind active control-vector state (enabled bit + vector/scale/mode/layer-range fingerprint) into
+        // the disk identity so entries saved under cvec=1 (or another cvec) never match cvec=0 or a
+        // different vector, while keeping the unsteered default path byte-identical to prior releases.
+        uint64_t h = 0x504F4C5943564543ull;  // "POLYCVEC"
+        h = disk_store_hash(&base_id, sizeof base_id, h);
+        const uint8_t en = 1;
+        h = disk_store_hash(&en, sizeof en, h);
+        h = disk_store_hash(&cvec_fp, sizeof cvec_fp, h);
+        if (h == base_id) h ^= 0x9E3779B97F4A7C15ull;
+        if (h == 0) h = 1;
+        return h;
+    }
+
+    uint64_t derive_disk_identity() const {
+        return mix_cvec_into_disk_identity(derive_base_disk_identity(), cvec_fingerprint_, cvec_enabled_);
+    }
+
+    uint64_t effective_disk_identity() const {
+        const uint64_t base = o_.disk_identity != 0 ? o_.disk_identity : derive_base_disk_identity();
+        return mix_cvec_into_disk_identity(base, cvec_fingerprint_, cvec_enabled_);
     }
 
     uint64_t disk_queue_cap() const {
@@ -10690,6 +10814,7 @@ private:
         const Clock::time_point t_restore = Clock::now();
         clear_slot_keep_gpu(cur_);
         e_.reset();
+        maybe_demote_for_restore(dm.tokens);
 
         DiskLoadOptions load_opts;
         if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
@@ -10939,6 +11064,14 @@ private:
         LoadRowsBatchGuard& operator=(const LoadRowsBatchGuard&) = delete;
     };
 
+    void maybe_demote_for_restore(int64_t tokens) {
+        if constexpr (detail::HasKvStageApi<E>::value) {
+            if (e_.kv_staged() && !e_.kv_demoted() && e_.kv_stage_above() > 0 && tokens >= e_.kv_stage_above()) {
+                e_.demote_kv(/*force=*/true);
+            }
+        }
+    }
+
     void load_row_slice(const Rows& r, int64_t a, int64_t n) {
         if (n <= 0) return;
         const uint8_t* ptr = r.blob ? r.blob->data() : nullptr;
@@ -10990,6 +11123,9 @@ private:
     int protected_gpu_seq_ = -1;
     uint64_t next_lock_gen_ = 0;
     int64_t effective_park_vram_mib_ = -1;
+    int64_t effective_kv_cow_max_tail_ = 4096;
+    uint64_t cvec_fingerprint_ = 0;
+    bool cvec_enabled_ = false;
 };
 
 }  // namespace strata::poly

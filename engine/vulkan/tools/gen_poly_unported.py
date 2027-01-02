@@ -22,6 +22,7 @@ HEADERS = [
     "src/poly/draft_head_q4.hpp",
     "src/poly/draft_head_screen.hpp",
     "src/poly/engine.hpp",
+    "src/poly/swap_accept_accounting.hpp",
     "vulkan/include/poly_compat/vk_host_extra.hpp",
 ]
 INCLUDES = [
@@ -38,6 +39,7 @@ INCLUDES = [
     "poly/qwen4_lm_head_sm120.hpp",
     "poly/draft_head_q4.hpp",
     "poly/draft_head_screen.hpp",
+    "poly/swap_accept_accounting.hpp",
     "vk_host_extra.hpp",
 ]
 QUERY = re.compile(r"(supported|fits|_wide$|available|_allow$)")

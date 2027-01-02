@@ -1,4 +1,4 @@
-// src/poly/qsa_idx_f16_test.cu - Unit tests, Gate 0 Recall@512 check, and --bench for native FP16 QSA indexer
+// src/poly/qsa_idx_f16_test.cu - Unit tests and Gate 0 Recall@512 check for native FP16 QSA indexer
 // idx_pool storage & scoring on CUDA/HIP (qwen4_qsa_idx_f16.cu).
 #include "qwen4_kernels.hpp"
 #include "strata/quant/fp16.hpp"
@@ -639,132 +639,7 @@ void test_gate0_recall512(std::mt19937& rng, cudaStream_t st) {
     }
 }
 
-// 5) Optional --bench mode comparing q4_qsa_score (fp32), q4_qsa_score_f16 SIMT, and q4_qsa_score_f16 TC.
-void run_bench(std::mt19937& rng, cudaStream_t st) {
-    constexpr int idx_dim = 128;
-    constexpr int idx_heads = 4;
-    constexpr int idx_block = 4;
-    constexpr int kWarm = 5;
-    constexpr int kIter = 20;
-
-    cudaEvent_t ev0, ev1;
-    ck(cudaEventCreate(&ev0), "ev0");
-    ck(cudaEventCreate(&ev1), "ev1");
-
-    auto bench_pair = [&](const float* d_iq, const float* d_pool_f32, const uint16_t* d_pool_f16, float* d_sc,
-                          int max_blocks, int64_t pos, int rows,
-                          float& ms_f32, float& ms_f16_simt, float& ms_f16_tc) {
-        for (int w = 0; w < kWarm; ++w)
-            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
-        ck(cudaEventRecord(ev0, st), "rec0");
-        for (int it = 0; it < kIter; ++it)
-            q4_qsa_score(d_iq, d_pool_f32, d_sc, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
-        ck(cudaEventRecord(ev1, st), "rec1");
-        ck(cudaEventSynchronize(ev1), "sync");
-        ck(cudaEventElapsedTime(&ms_f32, ev0, ev1), "elapsed");
-        ms_f32 /= (float) kIter;
-
-        {
-            TcGuard g(0);
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            ck(cudaEventElapsedTime(&ms_f16_simt, ev0, ev1), "elapsed");
-            ms_f16_simt /= (float) kIter;
-        }
-        {
-            TcGuard g(1);
-            for (int w = 0; w < kWarm; ++w)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev0, st), "rec0");
-            for (int it = 0; it < kIter; ++it)
-                q4_qsa_score_f16(d_iq, d_pool_f16, d_sc, max_blocks, max_blocks,
-                                 idx_heads, idx_dim, idx_block, pos, rows, st);
-            ck(cudaEventRecord(ev1, st), "rec1");
-            ck(cudaEventSynchronize(ev1), "sync");
-            ck(cudaEventElapsedTime(&ms_f16_tc, ev0, ev1), "elapsed");
-            ms_f16_tc /= (float) kIter;
-        }
-    };
-
-    std::printf("QSA score microbenchmark (idx_dim=%d, idx_heads=%d, idx_block=%d):\n",
-                idx_dim, idx_heads, idx_block);
-    std::printf("%-8s %-6s %10s %11s %10s %9s %9s %10s %10s\n",
-                "ctx", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc", "f32_GB/s", "f16_GB/s");
-
-    for (int ctx_k : {16, 64, 256}) {
-        const int max_blocks = (ctx_k * 1024) / idx_block;
-        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
-        std::vector<uint16_t> pool_f16(pool_f32.size());
-        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
-
-        DevBuf<float> d_pool_f32(pool_f32.size());
-        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
-        d_pool_f32.upload(pool_f32);
-        d_pool_f16.upload(pool_f16);
-
-        for (int rows : {1, 4, 64}) {
-            const int64_t pos = (int64_t) max_blocks * idx_block - rows;
-            auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
-            DevBuf<float> d_iq(iq.size());
-            DevBuf<float> d_sc((size_t) rows * max_blocks);
-            d_iq.upload(iq);
-
-            float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
-            bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
-                       ms_f32, ms_f16_simt, ms_f16_tc);
-
-            const double bytes_f32 = (double) max_blocks * idx_dim * 4.0 + (double) rows * max_blocks * 4.0;
-            const double bytes_f16 = (double) max_blocks * idx_dim * 2.0 + (double) rows * max_blocks * 4.0;
-            const double gbs_f32 = (bytes_f32 * 1e-6) / std::max((double) ms_f32, 1e-6);
-            const double gbs_f16 = (bytes_f16 * 1e-6) / std::max((double) ms_f16_tc, 1e-6);
-            std::printf("%3dK     %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx %10.1f %10.1f\n",
-                        ctx_k, rows, ms_f32, ms_f16_simt, ms_f16_tc,
-                        ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
-                        ms_f32 / std::max(ms_f16_tc, 1e-6f),
-                        gbs_f32, gbs_f16);
-        }
-    }
-
-    std::printf("\nQSA prefill prompt benchmark (rows=1024, f16_simt vs f16_tc vs fp32):\n");
-    std::printf("%-8s %-10s %-6s %10s %11s %10s %9s %9s\n",
-                "ctx", "max_blocks", "rows", "fp32_ms", "f16_simt_ms", "f16_tc_ms", "simt/tc", "fp32/tc");
-    for (int max_blocks : {8192, 16384}) {
-        constexpr int rows = 1024;
-        const int ctx_k = (max_blocks * idx_block) / 1024;
-        const int64_t pos = (int64_t) max_blocks * idx_block - rows;
-        auto pool_f32 = rand_rms_norm_rows(max_blocks, idx_dim, rng);
-        std::vector<uint16_t> pool_f16(pool_f32.size());
-        for (size_t i = 0; i < pool_f32.size(); ++i) pool_f16[i] = f32_to_idx_f16_host(pool_f32[i]);
-        auto iq = rand_rms_norm_rows(rows * idx_heads, idx_dim, rng);
-
-        DevBuf<float> d_pool_f32(pool_f32.size()), d_iq(iq.size()), d_sc((size_t) rows * max_blocks);
-        DevBuf<uint16_t> d_pool_f16(pool_f16.size());
-        d_pool_f32.upload(pool_f32);
-        d_pool_f16.upload(pool_f16);
-        d_iq.upload(iq);
-
-        float ms_f32 = 0.0f, ms_f16_simt = 0.0f, ms_f16_tc = 0.0f;
-        bench_pair(d_iq.ptr, d_pool_f32.ptr, d_pool_f16.ptr, d_sc.ptr, max_blocks, pos, rows,
-                   ms_f32, ms_f16_simt, ms_f16_tc);
-        std::printf("%3dK     %-10d %-6d %10.4f %11.4f %10.4f %8.2fx %8.2fx\n",
-                    ctx_k, max_blocks, rows, ms_f32, ms_f16_simt, ms_f16_tc,
-                    ms_f16_simt / std::max(ms_f16_tc, 1e-6f),
-                    ms_f32 / std::max(ms_f16_tc, 1e-6f));
-    }
-
-    ck(cudaEventDestroy(ev0), "destroy0");
-    ck(cudaEventDestroy(ev1), "destroy1");
-}
-
-// 6) Opt-in SM80+ Tensor Core FP16 QSA scorer (STRATA_POLY_IDX_POOL_FP16_TC=1):
+// 5) Opt-in SM80+ Tensor Core FP16 QSA scorer (STRATA_POLY_IDX_POOL_FP16_TC=1):
 //    covers rows = 16, 17, 32, 37, 64, 129, 512, non-multiple max_blocks, score_stride > max_blocks padding,
 //    exact causal -INFINITY (incl. all-masked & pos=0 boundary), device at != nullptr, misaligned fallback to SIMT,
 //    extreme/large idx_q clamping (zero NaN/Inf), accuracy vs dequantized FP32 reference, and Recall@512 >= 99.5%.
@@ -1520,8 +1395,8 @@ void test_idx_store_pool_seqs_f16_cow(std::mt19937& rng, cudaStream_t st) {
 }
 
 // 9) q4_qsa_score_f16 2-segment CoW addressing: decode_kernel<true>, tiled_kernel<true>, generic_kernel<true>,
-//    TC bypass, pure-prefix null suffix, malformed pfx rejection, misaligned prefix/suffix fallback, causal -INFINITY,
-//    and padding guard.
+//    TC 2-seg<true> (0-ULP vs single-seg TC), pure-prefix null suffix, malformed pfx rejection,
+//    misaligned prefix/suffix fallback (SIMT & TC->SIMT), causal -INFINITY, and padding guard.
 void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
     RefExactScoreGuard ref_exact;
     struct CowScoreCase {
@@ -1540,12 +1415,17 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
     const CowScoreCase cases[] = {
         {"cow_decode_r1_d128",        1, 137,  64, 144,  540, 4, 128, 4, false, false},
         {"cow_decode_r4_d128_at",     4, 259, 127, 264,  510, 4, 128, 4, true,  false},
-        {"cow_decode_r16_d128_tc",   16, 517, 200, 528, 1980, 4, 128, 4, false, true},
+        {"cow_tc_r16_d128_pb1",      16, 200,   1, 216,  640, 4, 128, 4, false, true},
+        {"cow_tc_r16_d128_pb200",    16, 517, 200, 528, 1980, 4, 128, 4, false, true},
         {"cow_tiled_r17_d128",       17, 200,  73, 208,  700, 4, 128, 4, false, false},
-        {"cow_tiled_r37_tc_byp",     37, 259, 101, 272,  950, 4, 128, 4, true,  true},
+        {"cow_tc_r37_pb63_at",       37, 259,  63, 272,  950, 4, 128, 4, true,  true},
+        {"cow_tc_r64_pb64",          64, 259,  64, 272,  760, 4, 128, 4, false, true},
+        {"cow_tc_r64_pb65",          64, 259,  65, 272,  760, 4, 128, 4, false, true},
+        {"cow_tc_r129_pb116",       129, 259, 116, 272,  480, 4, 128, 4, false, true},
         {"cow_generic_r19_d64",      19, 129,  50, 136,  450, 4,  64, 4, false, false},
         {"cow_pure_pfx_r4_null",      4,  64,  64,  72,  200, 4, 128, 4, false, false},
         {"cow_pure_pfx_r37_tc_null", 37,  80,  80,  88,  280, 4, 128, 4, false, true},
+        {"cow_pure_pfx_r64_tc_116",  64, 116, 116, 128,  200, 4, 128, 4, false, true},
     };
     const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
     const uint32_t pad_bits = f32_bits(777.0f);
@@ -1609,9 +1489,10 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
                              tc.max_blocks, tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p,
                              &pfx, /*uniform_committed=*/false);
         }
+        // Monolithic reference in the exact same mode (TC when force_tc, else SIMT generic) -> must be 0-ULP bit-exact!
         {
-            TcGuard mono_tc(0);
-            TiledGuard mono_gen(false);
+            TcGuard mono_tc(tc.force_tc ? 1 : 0);
+            TiledGuard mono_tiled(tc.force_tc);
             q4_qsa_score_f16(d_iq.ptr, d_pool_f16.ptr, d_sc_mono.ptr, tc.score_stride, tc.max_blocks,
                              tc.idx_heads, tc.idx_dim, tc.idx_block, call_pos, tc.rows, st, at_p, nullptr, false);
         }
@@ -1633,7 +1514,7 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
                     if (f32_bits(gc[idx]) != pad_bits || f32_bits(gg[idx]) != pad_bits) ++pad_mm;
                     continue;
                 }
-                if (f32_bits(gc[idx]) != f32_bits(gg[idx])) ++fast_vs_gen_mm;
+                if (!tc.force_tc && f32_bits(gc[idx]) != f32_bits(gg[idx])) ++fast_vs_gen_mm;
                 if (f32_bits(gc[idx]) != f32_bits(gm[idx])) ++bit_mm;
                 if (b >= nv) {
                     if (f32_bits(gc[idx]) != neg_inf_bits) ++causal_mm;
@@ -1645,15 +1526,17 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         }
         std::printf("[9] q4_qsa_score_f16_cow %-24s: bit_mm=%d fast_vs_gen=%d pad=%d causal=%d err_deq=%.2e\n",
                     tc.name, bit_mm, fast_vs_gen_mm, pad_mm, causal_mm, max_err);
-        check(fast_vs_gen_mm == 0, "q4_qsa_score_f16_cow fast/tiled<true> not bit-identical to generic<true>");
-        check(bit_mm == 0, "q4_qsa_score_f16_cow not bit-identical to monolithic generic FP16");
+        if (!tc.force_tc) {
+            check(fast_vs_gen_mm == 0, "q4_qsa_score_f16_cow fast/tiled<true> not bit-identical to generic<true>");
+        }
+        check(bit_mm == 0, "q4_qsa_score_f16_cow not 0-ULP bit-identical to monolithic FP16");
         check(pad_mm == 0, "q4_qsa_score_f16_cow modified score padding");
         check(causal_mm == 0, "q4_qsa_score_f16_cow causal -INFINITY / finite check failed");
-        check(max_err < 1e-4f, "q4_qsa_score_f16_cow diverged from FP32 dequantized reference");
+        check(max_err < (tc.force_tc ? 3e-3f : 1e-4f), "q4_qsa_score_f16_cow diverged from FP32 dequantized reference");
     }
 
-    // Misaligned prefix and/or suffix pool fallback (rows=4 and rows=19).
-    for (int rows : {4, 19}) {
+    // Misaligned prefix and/or suffix pool fallback (SIMT rows=4/19 + TC-enabled 8B/2B misaligned fallback to SIMT).
+    for (int rows : {4, 19, 32}) {
         constexpr int max_blocks = 64, pfx_blocks = 29, score_stride = 72, idx_heads = 4, idx_dim = 128, idx_block = 4;
         const int64_t pos = 200;
         auto iq = rand_uniform((size_t) rows * idx_heads * idx_dim, rng, 0.7f);
@@ -1681,31 +1564,47 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
         q4_qsa_score(d_iq.ptr, d_pool_deq.ptr, d_sc_deq.ptr, score_stride, max_blocks,
                      idx_heads, idx_dim, idx_block, pos, rows, st, nullptr);
 
-        const int offs[3][2] = {{1, 0}, {0, 1}, {1, 1}};
-        for (int c = 0; c < 3; ++c) {
+        // Offsets: +1 uint16 (2B-aligned), +4 uint16 (8B-aligned, non-16B -> must fall back from TC to SIMT!).
+        const int offs[5][2] = {{1, 0}, {0, 1}, {1, 1}, {4, 0}, {0, 4}};
+        for (int c = 0; c < 5; ++c) {
             std::vector<uint16_t> pfx_pad(pfx_elems + (size_t) offs[c][0], 0u);
             std::vector<uint16_t> sfx_pad(sfx_elems + (size_t) offs[c][1], 0u);
             std::copy(pool_f16.begin(), pool_f16.begin() + (ptrdiff_t) pfx_elems, pfx_pad.begin() + offs[c][0]);
             std::copy(pool_f16.begin() + (ptrdiff_t) pfx_elems, pool_f16.end(), sfx_pad.begin() + offs[c][1]);
             DevBuf<uint16_t> d_pfx(pfx_pad.size()), d_sfx(sfx_pad.size());
-            DevBuf<float> d_sc_cow((size_t) rows * score_stride);
+            DevBuf<float> d_sc_cow((size_t) rows * score_stride), d_sc_simt((size_t) rows * score_stride);
             d_pfx.upload(pfx_pad);
             d_sfx.upload(sfx_pad);
             d_sc_cow.upload(std::vector<float>(d_sc_cow.count, 777.0f));
+            d_sc_simt.upload(std::vector<float>(d_sc_simt.count, 777.0f));
             QsaKv2Seg pfx{};
             pfx.idx_pool = d_pfx.ptr + offs[c][0];
             pfx.pfx_blocks = pfx_blocks;
-            q4_qsa_score_f16(d_iq.ptr, d_sfx.ptr + offs[c][1], d_sc_cow.ptr, score_stride, max_blocks,
-                             idx_heads, idx_dim, idx_block, pos, rows, st, nullptr, &pfx, false);
+            {
+                TcGuard tc_on(1);
+                q4_qsa_score_f16(d_iq.ptr, d_sfx.ptr + offs[c][1], d_sc_cow.ptr, score_stride, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st, nullptr, &pfx, false);
+            }
+            {
+                TcGuard tc_off(0);
+                q4_qsa_score_f16(d_iq.ptr, d_sfx.ptr + offs[c][1], d_sc_simt.ptr, score_stride, max_blocks,
+                                 idx_heads, idx_dim, idx_block, pos, rows, st, nullptr, &pfx, false);
+            }
             ck(cudaStreamSynchronize(st), "sync qsa_score_f16_cow misalign");
             const auto gc = d_sc_cow.download();
+            const auto gs = d_sc_simt.download();
             const auto gd = d_sc_deq.download();
             const auto gm = d_sc_mono.download();
             float max_err = 0.0f;
-            int bit_mm = 0;
+            int bit_mm = 0, simt_mm = 0, pad_mm = 0;
             for (int t = 0; t < rows; ++t) {
-                for (int b = 0; b < max_blocks; ++b) {
+                for (int b = 0; b < score_stride; ++b) {
                     const size_t idx = (size_t) t * score_stride + (size_t) b;
+                    if (b >= max_blocks) {
+                        if (f32_bits(gc[idx]) != pad_bits) ++pad_mm;
+                        continue;
+                    }
+                    if (f32_bits(gc[idx]) != f32_bits(gs[idx])) ++simt_mm;
                     if (f32_bits(gd[idx]) == neg_inf_bits) {
                         check(f32_bits(gc[idx]) == neg_inf_bits, "CoW misaligned causal -INFINITY mismatch");
                     } else {
@@ -1714,9 +1613,10 @@ void test_qsa_score_f16_cow(std::mt19937& rng, cudaStream_t st) {
                     }
                 }
             }
-            check(max_err < 1e-4f && bit_mm == 0, "q4_qsa_score_f16_cow misaligned fallback diverged");
+            check(simt_mm == 0 && pad_mm == 0 && max_err < 1e-4f && bit_mm == 0,
+                  "q4_qsa_score_f16_cow misaligned fallback diverged from SIMT");
         }
-        std::printf("[9] q4_qsa_score_f16_cow misalign_r%d (pfx/sfx/+1/+1): PASS\n", rows);
+        std::printf("[9] q4_qsa_score_f16_cow misalign_r%d (2B & 8B pfx/sfx TC->SIMT): PASS\n", rows);
     }
 
     // Null suffix rejected when max_blocks > pfx_blocks, and malformed pfx (pfx_blocks > 0, idx_pool == nullptr) rejected.
@@ -2129,7 +2029,7 @@ void test_seg_idx_f16_cow(std::mt19937& rng, cudaStream_t st) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
         std::printf("poly_qsa_idx_f16_test: no GPU available, skipping\n");
@@ -2140,11 +2040,6 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&st), "streamCreate");
 
     std::mt19937 rng(0x51A7F16u);
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-        run_bench(rng, st);
-        ck(cudaStreamDestroy(st), "streamDestroy");
-        return 0;
-    }
 
     test_idx_store_pool_f16(rng, st);
     test_idx_store_pool_seqs_f16(rng, st);

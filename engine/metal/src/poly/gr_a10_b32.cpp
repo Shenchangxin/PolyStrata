@@ -3,6 +3,7 @@
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 #include "qwen4_kernels.hpp"
@@ -25,7 +26,6 @@ constexpr int kMinRows = 17;
 constexpr int kMaxRows64 = 64;
 constexpr int kMaxRows127 = 127;
 constexpr int kScratchRows127 = 128;  // 128-row aligned scratch capacity for R <= 127 (4 m-tiles)
-constexpr int kMaxRows256 = 256;
 constexpr int kHc = 4;
 constexpr int kHcLr = 256;
 constexpr int kMinEmbd = 512;
@@ -35,15 +35,17 @@ constexpr size_t kDevloTileDoneStride = 32ULL;  // 128 B cache-line stride
 
 std::atomic<int> g_override_gr_a10_b32{-1};
 std::atomic<int> g_override_gr_a10_b32_r127{-1};
-std::atomic<int> g_override_gr_a10_b32_r256{-1};
 std::atomic<int> g_override_gr_a10_b32_devlo{-1};
 std::atomic<int> g_override_a10_serial_fuse{-1};
 std::atomic<int> g_devlo_ready_state{-1};  // -1 = uncompiled, 0 = failed, 1 = ready
 std::atomic<int> g_mc_ready_state{-1};     // -1 = uncompiled, 0 = failed, 1 = ready
+std::atomic<int> g_up_q6k_ready_state{-1};
+std::atomic<int> g_up_q6k_devlo_ready_state{-1};
 std::atomic<uint64_t> g_devlo_dispatch_count{0};
 std::atomic<uint64_t> g_mc_dispatch_count{0};
 std::mutex g_devlo_ready_mu;
 std::mutex g_mc_ready_mu;
+std::mutex g_up_q6k_ready_mu;
 
 int parse_a10_serial_fuse_token(const char* beg, size_t len) noexcept {
     auto eq = [&](const char* lit) noexcept {
@@ -99,8 +101,8 @@ int parse_a10_serial_fuse_str_impl(const char* raw) noexcept {
 }
 
 int parse_a10_serial_fuse_env_opt() noexcept {
-    const char* raw = std::getenv("STRATA_METAL_A10_SERIAL_FUSE");
-    if (!raw || !*raw) return -1;
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_A10_SERIAL_FUSE");
+    if (!raw) return -1;
     return parse_a10_serial_fuse_str_impl(raw);
 }
 
@@ -127,6 +129,19 @@ int a10_serial_fuse_flag_min_rows_impl() noexcept {
     return d.a10_serial_fuse_auto_min_rows > 0 ? d.a10_serial_fuse_auto_min_rows : 1;
 }
 
+int a10_serial_fuse_flag_qsa_min_rows_impl() noexcept {
+    const int ov = g_override_a10_serial_fuse.load(std::memory_order_relaxed);
+    if (ov >= 0) return ((ov & 1) != 0) ? 1 : 0;
+    const int env = a10_serial_fuse_env_state();
+    if (env >= 0) return ((env & 1) != 0) ? 1 : 0;
+    const auto d = metal_detail::metal_tier_defaults_now();
+    if ((d.a10_serial_fuse_auto_mask & 1) == 0) return 0;
+    if (d.a10_serial_fuse_qsa_auto_min_rows > 0 && metal_detail::metal_mtl4_enabled()) {
+        return d.a10_serial_fuse_qsa_auto_min_rows;
+    }
+    return d.a10_serial_fuse_auto_min_rows > 0 ? d.a10_serial_fuse_auto_min_rows : 1;
+}
+
 bool gr_b32_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_b32.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -141,13 +156,6 @@ bool gr_b32_r127_flag_on_impl() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R127");
     if (env >= 0) return env != 0;
     return metal_detail::metal_tier_defaults_now().gr_a10_b32_r127;
-}
-
-bool gr_b32_r256_flag_on_impl() noexcept {
-    const int ov = g_override_gr_a10_b32_r256.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_B32_R256");
-    return env == 1;
 }
 
 bool gr_b32_devlo_flag_on_impl() noexcept {
@@ -249,9 +257,9 @@ struct GrB32UpDevloArgs {
 };
 static_assert(sizeof(GrB32UpDevloArgs) == 64);
 
-// Fixed, non-aliasing, process-lifetime device scratch (~1.76 MiB for MaxRows=64, ~7.03 MiB for
-// MaxRows=256 on Apple10 when enabled; strictly 0 bytes on non-Apple10 or when disabled).
-// Separate singletons for 64-row and 256-row prevent mid-execution realloc/free across runtime flag
+// Fixed, non-aliasing, process-lifetime device scratch (~1.76 MiB for MaxRows=64, ~3.52 MiB for
+// MaxRows=128 on Apple10 when enabled; strictly 0 bytes on non-Apple10 or when disabled).
+// Separate singletons for 64-row and 128-row prevent mid-execution realloc/free across runtime flag
 // toggles and keep default-OFF (64-row) allocations byte-identical to legacy behavior.
 // Never allocates or frees inside Metal ICB graph capture.
 template <int MaxRows>
@@ -318,11 +326,6 @@ GrB32Scratch<kMaxRows64>& gr_b32_scratch() {
 
 GrB32Scratch<kScratchRows127>& gr_b32_r127_scratch() {
     static GrB32Scratch<kScratchRows127> sc;
-    return sc;
-}
-
-GrB32Scratch<kMaxRows256>& gr_b32_r256_scratch() {
-    static GrB32Scratch<kMaxRows256> sc;
     return sc;
 }
 
@@ -404,7 +407,6 @@ struct GrB32DevloScratch {
 
 static_assert(GrB32DevloScratch<kMaxRows64>::kTileDoneBytes == 4352ULL);
 static_assert(GrB32DevloScratch<kScratchRows127>::kTileDoneBytes == 8704ULL);
-static_assert(GrB32DevloScratch<kMaxRows256>::kTileDoneBytes == 17408ULL);
 
 GrB32DevloScratch<kMaxRows64>& gr_b32_devlo_scratch() {
     static GrB32DevloScratch<kMaxRows64> sc;
@@ -413,11 +415,6 @@ GrB32DevloScratch<kMaxRows64>& gr_b32_devlo_scratch() {
 
 GrB32DevloScratch<kScratchRows127>& gr_b32_r127_devlo_scratch() {
     static GrB32DevloScratch<kScratchRows127> sc;
-    return sc;
-}
-
-GrB32DevloScratch<kMaxRows256>& gr_b32_r256_devlo_scratch() {
-    static GrB32DevloScratch<kMaxRows256> sc;
     return sc;
 }
 
@@ -486,6 +483,38 @@ bool gr_b32_mc_ready(void* stream = nullptr) noexcept {
     }
 }
 
+bool gr_b32_up_q6k_ready(bool devlo, void* stream = nullptr) noexcept {
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
+        return false;
+    }
+    auto& state = devlo ? g_up_q6k_devlo_ready_state : g_up_q6k_ready_state;
+    const int st = state.load(std::memory_order_acquire);
+    if (st >= 0) return st != 0;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(g_up_q6k_ready_mu);
+        const int st2 = state.load(std::memory_order_relaxed);
+        if (st2 >= 0) return st2 != 0;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            return false;
+        }
+        std::string err;
+        const auto& src = metal_detail::gr_a10_b32_source();
+        const char* kname = devlo ? "poly_a10_gr_b32_up_devlo_16_k2_q6_K"
+                                  : "poly_a10_gr_b32_up_reduce_sk8_q6_K";
+        auto* p = metal_detail::pipeline(kLibName, src.c_str(), kname, err, true);
+        const bool ok = p != nullptr && gpu::metal::max_threads(p) >= 256u;
+        state.store(ok ? 1 : 0, std::memory_order_release);
+        return ok;
+    } catch (...) {
+        state.store(0, std::memory_order_release);
+        return false;
+    }
+}
+
 bool gr_b32_ready() noexcept {
     if (!metal_detail::hw_topo().is_apple10 ||
         metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
@@ -529,21 +558,12 @@ size_t gr_a10_b32_r127_scratch_allocated_bytes() noexcept {
            gr_b32_r127_devlo_scratch().alloc_bytes.load(std::memory_order_relaxed);
 }
 
-size_t gr_a10_b32_r256_scratch_allocated_bytes() noexcept {
-    return gr_b32_r256_scratch().alloc_bytes.load(std::memory_order_relaxed) +
-           gr_b32_r256_devlo_scratch().alloc_bytes.load(std::memory_order_relaxed);
-}
-
 bool gr_a10_b32_flag_on() noexcept {
     return gr_b32_flag_on_impl();
 }
 
 bool gr_a10_b32_r127_flag_on() noexcept {
     return gr_b32_r127_flag_on_impl();
-}
-
-bool gr_a10_b32_r256_flag_on() noexcept {
-    return gr_b32_r256_flag_on_impl();
 }
 
 bool gr_a10_b32_devlo_flag_on() noexcept {
@@ -568,6 +588,10 @@ int a10_serial_fuse_flag_mask() noexcept {
 
 int a10_serial_fuse_flag_min_rows() noexcept {
     return a10_serial_fuse_flag_min_rows_impl();
+}
+
+int a10_serial_fuse_flag_qsa_min_rows() noexcept {
+    return a10_serial_fuse_flag_qsa_min_rows_impl();
 }
 
 }  // namespace metal_detail
@@ -605,7 +629,7 @@ bool metal_a10_serial_fuse_gr_enabled() noexcept {
 
 bool metal_a10_serial_fuse_qsa_for_rows(int rows) noexcept {
     if (!metal_a10_serial_fuse_qsa_enabled()) return false;
-    const int min_r = a10_serial_fuse_flag_min_rows_impl();
+    const int min_r = a10_serial_fuse_flag_qsa_min_rows_impl();
     return min_r > 0 && rows >= min_r;
 }
 
@@ -639,16 +663,7 @@ void metal_gr_a10_b32_r127_set_override(int v) noexcept {
     g_override_gr_a10_b32_r127.store(v, std::memory_order_relaxed);
 }
 
-bool metal_gr_a10_b32_r256_enabled() noexcept {
-    return gr_b32_r256_flag_on_impl() && metal_gr_a10_b32_enabled();
-}
-
-void metal_gr_a10_b32_r256_set_override(int v) noexcept {
-    g_override_gr_a10_b32_r256.store(v, std::memory_order_relaxed);
-}
-
 int metal_gr_a10_b32_max_rows() noexcept {
-    if (metal_gr_a10_b32_r256_enabled()) return kMaxRows256;
     if (metal_gr_a10_b32_r127_enabled()) return kMaxRows127;
     return kMaxRows64;
 }
@@ -666,23 +681,28 @@ void warm_gr_a10_b32_pipelines() {
     if (metal_a10_serial_fuse_gr_enabled()) {
         (void) gr_b32_mc_ready(nullptr);
     }
-    if (metal_gr_a10_b32_r256_enabled()) {
-        (void) gr_b32_r256_scratch().ensure(nullptr);
-        if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
-            (void) gr_b32_r256_devlo_scratch().ensure(nullptr);
-        }
-        return;
-    }
     if (metal_gr_a10_b32_r127_enabled()) {
         (void) gr_b32_r127_scratch().ensure(nullptr);
         if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
             (void) gr_b32_r127_devlo_scratch().ensure(nullptr);
+        }
+        if (metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+            (void) gr_b32_up_q6k_ready(false, nullptr);
+            if (gr_b32_devlo_flag_on_impl()) {
+                (void) gr_b32_up_q6k_ready(true, nullptr);
+            }
         }
         return;
     }
     (void) gr_b32_scratch().ensure(nullptr);
     if (gr_b32_devlo_flag_on_impl() && gr_b32_devlo_ready(nullptr)) {
         (void) gr_b32_devlo_scratch().ensure(nullptr);
+    }
+    if (metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+        (void) gr_b32_up_q6k_ready(false, nullptr);
+        if (gr_b32_devlo_flag_on_impl()) {
+            (void) gr_b32_up_q6k_ready(true, nullptr);
+        }
     }
 }
 
@@ -702,13 +722,18 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
                            const Q4GrMoeCombine* moe_combine) {
     if (out_xh) *out_xh = nullptr;
     if (!metal_gr_a10_b32_enabled()) return false;
-    const bool r256_on = metal_gr_a10_b32_r256_enabled();
-    const bool r127_on = !r256_on && metal_gr_a10_b32_r127_enabled();
-    const int eff_max_rows = r256_on ? kMaxRows256 : (r127_on ? kMaxRows127 : kMaxRows64);
+    const bool r127_on = metal_gr_a10_b32_r127_enabled();
+    const int eff_max_rows = r127_on ? kMaxRows127 : kMaxRows64;
     if (rows < kMinRows || rows > eff_max_rows) return false;
     if (hc != kHc || hc_lr != kHcLr) return false;
     if (n_embd < kMinEmbd || n_embd > kMaxEmbd || (n_embd % 512) != 0) return false;
-    if (w_down_type != 8 || w_up_type != 8 || !w_down || !w_up || !r_io || !w_norm || !out_mixed) return false;
+    const bool up_q6k = (w_up_type == 14);
+    if (w_down_type != 8 || (w_up_type != 8 && !up_q6k) || !w_down || !w_up || !r_io || !w_norm || !out_mixed) {
+        return false;
+    }
+    if (up_q6k && !metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+        return false;
+    }
     if (w_inj != nullptr && w_inj_type != 8) return false;
 
     const bool do_mc = (moe_combine != nullptr);
@@ -737,9 +762,14 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
         return false;
     }
 
-    // Require 16B-aligned TileQ8_0_K8 weights and reject legacy Planar Q8_0.
-    if ((reinterpret_cast<uintptr_t>(w_down) & 15ULL) != 0ULL ||
-        (reinterpret_cast<uintptr_t>(w_up) & 15ULL) != 0ULL) {
+    // Require 16B-aligned TileQ8_0_K8 weights for down/inj (and up when Q8_0);
+    // raw Q6_K up requires 2B alignment and must not be planar-packed.
+    if ((reinterpret_cast<uintptr_t>(w_down) & 15ULL) != 0ULL) {
+        return false;
+    }
+    if (up_q6k) {
+        if ((reinterpret_cast<uintptr_t>(w_up) & 1ULL) != 0ULL) return false;
+    } else if ((reinterpret_cast<uintptr_t>(w_up) & 15ULL) != 0ULL) {
         return false;
     }
     if (w_inj != nullptr && (reinterpret_cast<uintptr_t>(w_inj) & 15ULL) != 0ULL) {
@@ -747,17 +777,23 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     }
     const int hc_dim = hc * n_embd;
     int64_t wd_in = 0, wd_out = 0;
-    int64_t wu_in = 0, wu_out = 0;
-    if (metal_planar_pack_query_entry(w_down, &wd_in, &wd_out) != PlanarPackFormat::Q8_0_K8 ||
-        metal_planar_pack_query_entry(w_up, &wu_in, &wu_out) != PlanarPackFormat::Q8_0_K8) {
+    if (metal_planar_pack_query_entry(w_down, &wd_in, &wd_out) != PlanarPackFormat::Q8_0_K8) {
         return false;
     }
     const int64_t need_wd_out = int64_t(hc_lr) + ((do_inj && eff_w_inj == nullptr) ? int64_t(hc) : 0);
     if (wd_in != int64_t(hc_dim) || wd_out < need_wd_out) {
         return false;
     }
-    if (wu_in != int64_t(hc_lr) || wu_out < int64_t(hc_dim)) {
-        return false;
+    if (up_q6k) {
+        if (metal_planar_pack_query(w_up) != PlanarPackFormat::None) {
+            return false;
+        }
+    } else {
+        int64_t wu_in = 0, wu_out = 0;
+        if (metal_planar_pack_query_entry(w_up, &wu_in, &wu_out) != PlanarPackFormat::Q8_0_K8 ||
+            wu_in != int64_t(hc_lr) || wu_out < int64_t(hc_dim)) {
+            return false;
+        }
     }
     if (w_inj != nullptr) {
         int64_t wi_in = 0, wi_out = 0;
@@ -779,13 +815,7 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     void* xn_h = nullptr;
     float* down_part = nullptr;
     void* xh_buf = nullptr;
-    if (r256_on) {
-        auto& sc = gr_b32_r256_scratch();
-        if (!sc.ensure(stream)) return false;
-        xn_h = sc.xn_h;
-        down_part = sc.down_part;
-        xh_buf = (out_xh != nullptr) ? sc.out_xh : nullptr;
-    } else if (r127_on) {
+    if (r127_on) {
         auto& sc = gr_b32_r127_scratch();
         if (!sc.ensure(stream)) return false;
         xn_h = sc.xn_h;
@@ -799,6 +829,39 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
         xh_buf = (out_xh != nullptr) ? sc.out_xh : nullptr;
     }
     if (!xn_h || !down_part || (out_xh != nullptr && !xh_buf)) return false;
+
+    const bool devlo_want =
+        gr_b32_devlo_flag_on_impl() &&
+        metal_detail::hw_topo().is_apple10 &&
+        rows >= 1 && rows <= eff_max_rows &&
+        hc == kHc && hc_lr == kHcLr && n_embd > 0 &&
+        gr_b32_devlo_ready(stream) &&
+        (!up_q6k || gr_b32_up_q6k_ready(true, stream));
+    void* lo_h = nullptr;
+    uint32_t* tile_done = nullptr;
+    size_t tile_done_bytes = 0;
+    if (devlo_want) {
+        if (r127_on) {
+            auto& dsc = gr_b32_r127_devlo_scratch();
+            if (dsc.ensure(stream)) {
+                lo_h = dsc.lo_h;
+                tile_done = dsc.tile_done;
+                tile_done_bytes = GrB32DevloScratch<kScratchRows127>::kTileDoneBytes;
+            }
+        } else {
+            auto& dsc = gr_b32_devlo_scratch();
+            if (dsc.ensure(stream)) {
+                lo_h = dsc.lo_h;
+                tile_done = dsc.tile_done;
+                tile_done_bytes = GrB32DevloScratch<kMaxRows64>::kTileDoneBytes;
+            }
+        }
+    }
+    const bool use_devlo = (lo_h != nullptr && tile_done != nullptr);
+    // Fail closed before Kernel 1 mutates r_io when the Q6_K up kernel is not ready.
+    if (up_q6k && !use_devlo && !gr_b32_up_q6k_ready(false, stream)) {
+        return false;
+    }
 
     const auto& src = metal_detail::gr_a10_b32_source();
     const size_t xn_b = 2ULL * size_t(rows) * size_t(hc_dim);
@@ -893,41 +956,6 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
     const size_t part_b = 8ULL * size_t(rows) * size_t(n_out_down) * 4ULL;
     const uint32_t m_tiles = uint32_t((rows + 31) / 32);
 
-    const bool devlo_want =
-        gr_b32_devlo_flag_on_impl() &&
-        metal_detail::hw_topo().is_apple10 &&
-        rows >= 1 && rows <= eff_max_rows &&
-        hc == kHc && hc_lr == kHcLr && n_embd > 0 &&
-        gr_b32_devlo_ready(stream);
-    void* lo_h = nullptr;
-    uint32_t* tile_done = nullptr;
-    size_t tile_done_bytes = 0;
-    if (devlo_want) {
-        if (r256_on) {
-            auto& dsc = gr_b32_r256_devlo_scratch();
-            if (dsc.ensure(stream)) {
-                lo_h = dsc.lo_h;
-                tile_done = dsc.tile_done;
-                tile_done_bytes = GrB32DevloScratch<kMaxRows256>::kTileDoneBytes;
-            }
-        } else if (r127_on) {
-            auto& dsc = gr_b32_r127_devlo_scratch();
-            if (dsc.ensure(stream)) {
-                lo_h = dsc.lo_h;
-                tile_done = dsc.tile_done;
-                tile_done_bytes = GrB32DevloScratch<kScratchRows127>::kTileDoneBytes;
-            }
-        } else {
-            auto& dsc = gr_b32_devlo_scratch();
-            if (dsc.ensure(stream)) {
-                lo_h = dsc.lo_h;
-                tile_done = dsc.tile_done;
-                tile_done_bytes = GrB32DevloScratch<kMaxRows64>::kTileDoneBytes;
-            }
-        }
-    }
-    const bool use_devlo = (lo_h != nullptr && tile_done != nullptr);
-
     if (use_devlo) {
         const size_t lo_b = 2ULL * size_t(rows) * size_t(hc_lr);
         const size_t wd_b = size_t(hc_lr + (do_inj && !eff_w_inj ? hc : 0)) * size_t(down_rb);
@@ -984,7 +1012,7 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
 
         // 3b. Device-lo_h TM=32 GR Up + Gate Mean (0 down_part read, 0 out_inj write)
         {
-            const uint64_t up_rb = quant::row_bytes(8, hc_lr);
+            const uint64_t up_rb = up_q6k ? quant::row_bytes(14, hc_lr) : quant::row_bytes(8, hc_lr);
             GrB32UpDevloArgs a{};
             a.w_up = w_up;
             a.lo_h = lo_h;
@@ -1018,7 +1046,9 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
             if (xh_buf) {
                 ptrs[nres] = xh_buf; modes[nres] = gpu::metal::Access::W; sizes[nres++] = xh_b;
             }
-            metal_detail::dispatch(kLibName, src, "poly_a10_gr_b32_up_devlo_16_k2_k8",
+            const char* kname = up_q6k ? "poly_a10_gr_b32_up_devlo_16_k2_q6_K"
+                                       : "poly_a10_gr_b32_up_devlo_16_k2_k8";
+            metal_detail::dispatch(kLibName, src, kname,
                                    a, stream, {uint32_t((n_embd + 15) / 16), m_tiles, 1u}, 256u,
                                    {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
         }
@@ -1067,7 +1097,7 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
 
     // 3. Prologue-fused SK=8 reduction + TM=32 GR Up + Gate Mean (+ inline tg.x==0 out_inj)
     {
-        const uint64_t up_rb = quant::row_bytes(8, hc_lr);
+        const uint64_t up_rb = up_q6k ? quant::row_bytes(14, hc_lr) : quant::row_bytes(8, hc_lr);
         GrB32UpReduceSk8Args a{};
         a.w_up = w_up;
         a.down_part = down_part;
@@ -1106,7 +1136,9 @@ bool metal_gr_a10_b32_read(int w_down_type, const void* w_down,
         if (eff_out_inj) {
             ptrs[nres] = eff_out_inj; modes[nres] = gpu::metal::Access::W; sizes[nres++] = inj_b;
         }
-        metal_detail::dispatch(kLibName, src, "poly_a10_gr_b32_up_reduce_sk8_k8",
+        const char* kname = up_q6k ? "poly_a10_gr_b32_up_reduce_sk8_q6_K"
+                                   : "poly_a10_gr_b32_up_reduce_sk8_k8";
+        metal_detail::dispatch(kLibName, src, kname,
                                a, stream, {uint32_t((n_embd + 15) / 16), m_tiles, 1u}, 256u,
                                {ptrs, nres, true, nullptr, modes, sizes}, 0u, /*fast_math=*/true);
     }

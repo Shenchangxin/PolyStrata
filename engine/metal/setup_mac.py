@@ -219,9 +219,27 @@ def source_digest() -> str:
     return h.hexdigest()
 
 
+def bundled_engine_dir() -> Path | None:
+    """Return the bundled strata-poly engine directory if configured and runnable."""
+    from polystrata_cli import user_dirs
+    eng = user_dirs.bundled_engine_dir()
+    if eng is None:
+        return None
+    exe = eng / "strata-poly"
+    if exe.is_file() and (os.name == "nt" or os.access(exe, os.X_OK)):
+        return eng.resolve()
+    return None
+
+
 def build_engine(llama: Path, jobs: int | None = None, *, poly: bool = False, engine: str | None = None) -> Path:
     """The Metal engine from source: cmake + ninja (pip's), Apple's clang from the Command Line Tools."""
     engine = engine or ("strata-poly" if poly else "strata")
+    if engine == "strata-poly":
+        bundled = bundled_engine_dir()
+        if bundled is not None:
+            exe = bundled / "strata-poly"
+            S.ok(f"Metal engine: {exe} (bundled)")
+            return exe
     exe = BUILD_DIR / engine
     stamp = "BUILD.json" if engine == "strata" else f"BUILD-{engine.removeprefix('strata-')}.json"
     if engine_current(engine=engine):
@@ -287,6 +305,11 @@ def vision_source_digest() -> str:
 def build_vision(llama: Path, jobs: int | None = None) -> Path:
     """strata-vision (terminal/tools/vision: the Strata project's own vision towers, no llama.cpp or ggml), with the towers' Metal
     kernels: --gpu reads the picture on the GPU, and without it the same program reads on the CPU."""
+    bundled = bundled_engine_dir()
+    if bundled is not None and (bundled / "strata-vision").is_file():
+        vexe = bundled / "strata-vision"
+        S.ok(f"image encoder: {vexe} (bundled)")
+        return vexe
     stamp = ROOT / "build-vision" / "BUILD.json"
     src = vision_source_digest()
     try:
@@ -309,6 +332,73 @@ def build_vision(llama: Path, jobs: int | None = None) -> Path:
     stamp.write_text(json.dumps({"source": src}), encoding="utf-8")
     S.ok(f"image encoder built: {VISION_EXE}")
     return VISION_EXE
+
+
+def omni_source_digest() -> str:
+    """What strata-omni is built from: terminal/tools/omni/ sources."""
+    h = hashlib.sha256()
+    omni_dir = ROOT.parent / "terminal" / "tools" / "omni"
+    exts = (".cpp", ".cc", ".c", ".h", ".hpp", ".mm", ".metal", ".txt", ".cmake")
+    if omni_dir.is_dir():
+        for f in sorted(omni_dir.rglob("*")):
+            if not f.is_file() or f.suffix not in exts:
+                continue
+            rel = f.relative_to(omni_dir)
+            if any(part.startswith("build") or part in ("CMakeFiles", "__pycache__") for part in rel.parts[:-1]):
+                continue
+            st = f.stat()
+            h.update(f"omni/{rel.as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
+    return h.hexdigest()
+
+
+def _built_omni_exe(bdir: Path) -> Path:
+    for cand in (bdir / "bin" / "strata-omni", bdir / "strata-omni"):
+        if cand.is_file():
+            return cand
+    return bdir / "bin" / "strata-omni"
+
+
+def build_omni(jobs: int | None = None) -> Path | None:
+    """strata-omni (terminal/tools/omni: optional full-duplex audio/TTS engine). Returns None cleanly when absent."""
+    bundled = bundled_engine_dir()
+    if bundled is not None:
+        oexe = bundled / "strata-omni"
+        if oexe.is_file():
+            S.ok(f"omni engine: {oexe} (bundled)")
+            return oexe
+        S.warn(f"bundled engine directory ({bundled}) has no strata-omni: full-duplex /v1/realtime voice will be unavailable")
+        return None
+    omni_dir = ROOT.parent / "terminal" / "tools" / "omni"
+    if not (omni_dir / "CMakeLists.txt").is_file():
+        return None
+    bdir = ROOT / "build-omni"
+    stamp = bdir / "BUILD.json"
+    src = omni_source_digest()
+    built = _built_omni_exe(bdir)
+    try:
+        if built.is_file() and json.loads(stamp.read_text(encoding="utf-8")).get("source") == src:
+            S.ok(f"omni engine: {built}")
+            return built
+    except (OSError, ValueError):
+        pass
+    S.ensure_build_tools()
+    S.say("  Building the omni audio/TTS engine (1-3 minutes) ...")
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
+    log = ROOT / "build-omni.log"
+    with open(log, "w", encoding="utf-8") as f:
+        for cmd in ([tool("cmake"), "-S", str(omni_dir), "-B", str(bdir), "-G", "Ninja",
+                     "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}",
+                     "-DSTRATA_PORTABLE=OFF"],
+                    [tool("ninja"), "-C", str(bdir), "strata-omni"] + (["-j", str(jobs)] if jobs else [])):
+            if subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, env=env) != 0:
+                S.fail(f"the omni engine did not build (see {log})")
+    built = _built_omni_exe(bdir)
+    if not built.is_file():
+        S.fail(f"the omni engine build finished without producing strata-omni (see {log})")
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps({"source": src}), encoding="utf-8")
+    S.ok(f"omni engine built: {built}")
+    return built
 
 
 def ple_shard(files: list) -> Path:
@@ -365,7 +455,8 @@ def config_path(tag: str) -> Path:
 
 
 def mac_config(exe: Path, args: list, pack: Path, model_name: str, tag: str, port: int) -> dict:
-    return {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cwd = str(S.home()) if S.home() != S.ROOT else str(ROOT)
+    return {"exe": str(exe), "args": args, "cwd": cwd, "tokenizer": str(pack / "tokenizer"),
             "model_name": model_name, "log": str(S.home() / f"strata-{tag.lower()}.log"), "lib_dirs": [], "port": port,
             "backend": "metal"}
 
@@ -507,6 +598,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     elif a.family in P.QWEN4_FAMILIES:
         ram_gb = float(info.get("ram_gb") or 0.0)
         ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
+    elif a.family == "muse":
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        ctx = fam.get("default_context", 32768) if ram_gb >= 32.0 else 8192
     else:
         ctx = 8192
     if ctx <= 0:
@@ -528,7 +622,19 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if vision and not vision_gpu and not cpu_tower:
         from strata_control import vision_reader as VR
         S.say("  " + VR.MAC_CPU_NOTE)
-    models_root = Path(a.models_dir) if a.models_dir else data / "models"
+    bundled = bundled_engine_dir()
+    if vision and bundled is not None and not (bundled / "strata-vision").is_file():
+        S.warn(f"bundled engine directory ({bundled}) has no strata-vision: disabling vision encoder")
+        vision = False
+        vision_gpu = False
+    if a.models_dir:
+        models_root = Path(a.models_dir)
+    else:
+        from polystrata_cli import user_dirs
+        if user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            models_root = user_dirs.persistent_models_dir()
+        else:
+            models_root = data / "models"
     if custom_shards:
         folder = custom_shards[0].parent
         files = custom_shards
@@ -539,14 +645,67 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         for file in files:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
+    omni_dir, omni_own = S.omni_target_dir(
+        fam, folder, models_root / tag, own_dir=bool(a.gguf_dir or custom_shards),
+    )
+    if not a.update:
+        have_shards = all(f.is_file() and (S.done(f) or bool(a.gguf_dir) or bool(custom_shards) or S.whole_shard(f))
+                          for f in files)
+        on_disk = sum(p.stat().st_size for f in files for p in (f, f.with_name(f.name + ".part")) if p.is_file()) / 1e9
+        need_gb = 0.0 if have_shards else max(size_gb - on_disk, 0.0)
+        if a.family == "muse" and fam.get("dflash2_files") and not (
+                getattr(a, "no_draft", False) or getattr(a, "mtp", None) == "off"):
+            df2_folder = fam.get("dflash2_dir", "muse-dflash2")
+            df2_dir = S.find_in([data, *elsewhere], f"drafters/{df2_folder}") or data / "drafters" / df2_folder
+            df2_missing = sum(
+                sz / 1e9 for fn, (sz, _) in fam["dflash2_files"].items()
+                if not ((df2_dir / fn).is_file() and S.done(df2_dir / fn))
+            )
+            if have_shards:
+                need_gb += df2_missing
+        if vision and fam.get("mmproj"):
+            mm = folder / fam["mmproj"]
+            if not (mm.is_file() and (S.done(mm) or bool(a.gguf_dir) or S.whole_shard(mm))):
+                need_gb += float(fam.get("vision_gb", 0.0))
+        omni_need = S.omni_missing_gb(fam, omni_dir, {**fam.get("sha256", {}), **d.get("sha256", {})}) if fam.get("omni_files") else 0.0
+        if omni_dir == folder:
+            total_need = need_gb + omni_need
+            if total_need > 0:
+                disk_target = folder if folder.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free = S.free_gb(disk_target)
+                if free < total_need + 2.0:
+                    S.warn(f"about {total_need + 2.0:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
+        else:
+            if need_gb > 0:
+                disk_target = folder if folder.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free = S.free_gb(disk_target)
+                if free < need_gb + 2.0:
+                    S.warn(f"about {need_gb + 2.0:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
+            if omni_need > 0:
+                omni_disk_target = omni_dir if omni_dir.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free_omni = S.free_gb(omni_disk_target)
+                if free_omni < omni_need + 2.0:
+                    S.warn(f"about {omni_need + 2.0:.0f} GB are needed on the disk ({free_omni:.0f} GB free): kept as you chose; it may run out")
     S.step(3, "Python packages")
-    S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES,
-                  "numpy, jinja2, regex, cmake, ninja and server packages")
+    if bundled is not None:
+        S.ok("using bundled Python environment")
+    else:
+        S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES,
+                      "numpy, jinja2, regex, cmake, ninja and server packages")
     S.step(4, "the strata-poly engine (Metal)")
-    llama = S.llama_override()                         # None: no llama.cpp (STRATA_GGML_DIR overrides)
-    if a.build:
+    llama = None if bundled is not None else S.llama_override()   # None: no llama.cpp (STRATA_GGML_DIR overrides)
+    if a.build and bundled is None:
         (BUILD_DIR / "BUILD-poly.json").unlink(missing_ok=True)
     exe = build_engine(llama, poly=True)
+    if fam.get("omni_files"):
+        if a.build and bundled is None:
+            (ROOT / "build-omni" / "BUILD.json").unlink(missing_ok=True)
+        omni_exe = build_omni()
+        if bundled is None and omni_exe is not None and omni_exe.is_file():
+            dst = exe.parent / "strata-omni"
+            if omni_exe.resolve() != dst.resolve():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(omni_exe, dst)
     if a.update:
         return 0
 
@@ -619,9 +778,12 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                   else base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
-    dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
+    dflash2_on = use_draft and bool(fam.get("dflash2_files")) and (
+        getattr(a, "drafter", None) == "dflash2" or a.family == "muse"
+    )
     if dflash2_on:
-        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        df2_folder = fam.get("dflash2_dir", "qwen4-dflash2")
+        dflash2_dir = S.find_in([data, *elsewhere], f"drafters/{df2_folder}") or data / "drafters" / df2_folder
         dflash2_dir.mkdir(parents=True, exist_ok=True)
         for fname, (fsize, fsha) in fam["dflash2_files"].items():
             dst = dflash2_dir / fname
@@ -696,6 +858,15 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         if a.build:
             (ROOT / "build-vision" / "BUILD.json").unlink(missing_ok=True)
         vexe = build_vision(llama)
+    if fam.get("omni_files"):
+        S.download_omni_files(
+            fam, omni_dir,
+            sha={**fam.get("sha256", {}), **d.get("sha256", {})},
+            models_root=None if omni_own else models_root,
+            own_dir=omni_own,
+            skip_hash=bool(custom_shards) and omni_own,
+            no_download=bool(a.no_download_models),
+        )
 
     S.step(6, "preparing the tokenizer")
     pack = S.find_in([data, *elsewhere], f"packs/{tag.lower()}") or data / "packs" / tag.lower()
@@ -710,7 +881,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"):
+    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"
+                           or fam.get("dflash2_files")):
         args.append("--no-draft")
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
@@ -809,6 +981,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 done.pop("mtp", None)
             drop_flag("--no-draft", takes_value=False)
         else:
+            if fam.get("dflash2_files"):
+                done.pop("drafting", None)
             drop_flag("--draft-model", takes_value=True)
 
     S.write_setup_config(cfg_path, cfg, explicit=S.explicit_args(a) + P.explicit_args(a), after_carry=after_carry)
@@ -990,7 +1164,17 @@ def main(argv=None) -> int:
         P.validate(a, MAC_POLY_FAMILIES)
     except ValueError as e:
         ap.error(str(e))
-    if a.host and a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key:
+    from polystrata_cli.probe import is_loopback_host
+    from serve.server_parts.http_api import explicit_no_key, key_list
+    eff_key = a.api_key if a.api_key is not None else (
+        os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY") or ""
+    )
+    has_key = (
+        isinstance(eff_key, str)
+        and not explicit_no_key(eff_key)
+        and any(k and not explicit_no_key(k) for k in key_list(eff_key))
+    )
+    if a.host and not is_loopback_host(a.host) and not has_key:
         S.fail("a non-loopback --host requires --api-key")
     if rest:
         S.warn("not used on a Mac: " + " ".join(rest))
@@ -1002,7 +1186,14 @@ def main(argv=None) -> int:
     S.say("PolyStrata on a Mac (Apple Silicon, Metal)")
     data, elsewhere = S.data_folder_for(a)
     roots = [data, *elsewhere]
-    models_root = Path(a.models_dir) if a.models_dir else data / "models"
+    if a.models_dir:
+        models_root = Path(a.models_dir)
+    else:
+        from polystrata_cli import user_dirs
+        if user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            models_root = user_dirs.persistent_models_dir()
+        else:
+            models_root = data / "models"
 
     have = mac_configs()
     if have and not (a.setup or a.family or a.model or a.custom_gguf or a.check or a.no_start or a.update or a.build or P.requested(a)):
@@ -1012,7 +1203,8 @@ def main(argv=None) -> int:
     S.step(1, "checking your Mac")
     info = mac_info()
     S.ok(f"{info['chip']}, {info['ram_gb']:.0f} GB unified memory, macOS {info['macos'] or '?'}")
-    problems = mac_problems(info)
+    bundled = bundled_engine_dir()
+    problems = mac_problems(info, need_compiler=False) if bundled is not None else mac_problems(info)
     for p in problems:
         S.warn(p)
     free = S.free_gb(data if data.exists() else ROOT)
@@ -1022,6 +1214,18 @@ def main(argv=None) -> int:
     if problems:
         S.fail(problems[0])
 
+    if bundled is not None and not (bundled / "strata").exists() and not a.family and not a.custom_gguf:
+        if not a.model:
+            a.family = "qwen4" if "qwen4" in MAC_POLY_FAMILIES else MAC_POLY_FAMILIES[0]
+            S.say(f"  Bundled engine runs strata-poly families; defaulting to --family {a.family}")
+        else:
+            matches = [f for f in MAC_POLY_FAMILIES if a.model in S.family_models(f)]
+            hint = (
+                f"pass --family with one of: {', '.join(matches)}"
+                if matches
+                else "pass a strata-poly --family (see --list-models)"
+            )
+            S.fail(f"bundled engine runs strata-poly families; --model {a.model} requires --family", hint)
     if a.family in S.OWN_PATH_FAMILIES:
         return setup_q36(a, info, data, elsewhere)
     if a.family in MAC_POLY_FAMILIES:
@@ -1248,7 +1452,7 @@ def main(argv=None) -> int:
     S.say("All set.")
     S.say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
     S.say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    S.say(f"  Next time:        just run ./setup.sh (or {script.name}) - it starts right away")
+    S.say(f"  Next time:        {S._next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port, a.browser is not False)

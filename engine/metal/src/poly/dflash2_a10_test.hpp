@@ -7,6 +7,15 @@
 
 namespace strata::poly {
 struct PolyTreeSpec16;
+
+/// Metal DFlash2 TileQ8_0_K8 planar weights switch (STRATA_METAL_DF2_PLANAR_Q8_K8; default ON on
+/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere):
+/// Packs eligible DFlash2 Q8_0 weights in-place (+0 B extra VRAM) as TileQ8_0_K8 on CPU during
+/// DFlash2Drafter::load() and dispatches Apple10 dense_a10 TileQ8_0_K8 kernels.
+/// Requires Apple10 Metal 4 MPP + metal_dense_a10_enabled() + !metal_force_m3_enabled().
+bool metal_df2_planar_q8_k8_flag_on() noexcept;
+bool metal_df2_planar_q8_k8_enabled() noexcept;
+void metal_df2_planar_q8_k8_set_override(int v) noexcept;
 }
 
 namespace strata::poly::metal_detail {
@@ -21,12 +30,26 @@ const std::string& df2_a10_source();
 const std::string& df2_a10_v2_source();
 
 /// Opt-in toggles & test overrides (-1 = env, 0 = force off, 1 = force on).
-/// All feature flags default OFF (0); STRATA_METAL_DF2_SPLITK is a rollback switch inside DF2_A10 (default 1 when DF2_A10=1).
 bool df2_a10_enabled() noexcept;
 void df2_a10_set_override(int v) noexcept;
 
-bool df2_splitk_enabled() noexcept;
-void df2_splitk_set_override(int v) noexcept;
+/// Apple10 split-planar Q4_0 COOP_K4 DFlash2 GEMM (default ON for MuseGlimmer kQ4_0 drafters
+/// on apple10-64g+ / apple10-ultra-96g+ via metal_tier_defaults_now().df2_a10_q4 + test override).
+const std::string& df2_a10_q4_source();
+bool df2_a10_q4_enabled() noexcept;
+void df2_a10_q4_set_override(int v) noexcept;
+bool df2_a10_q4_compile_all_pipelines() noexcept;
+bool df2_a10_q4_tm64_flag_on() noexcept;
+bool df2_a10_q4_tm64_pipeline_probed() noexcept;
+int df2_q4_occ_route_mode() noexcept;
+void df2_q4_occ_route_set_override(int v) noexcept;
+bool df2_a10_gemm_q4(const void* const* w_q, const void* const* w_d, const void* x_h,
+                     float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                     void* stream);
+/// Wide-M (ncols >= 17) split-planar Q4_0 COOP_K4 GEMM: tm_override = 0 (auto), 32 (32_32_k4), 64 (64_32_k4).
+bool df2_a10_gemm_q4_ctx(const void* const* w_q, const void* const* w_d, const void* x_h,
+                         float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                         int tm_override, void* stream);
 
 int df2_q8_v2_mode() noexcept;
 int df2_q8_v2_flag_val() noexcept;
@@ -81,9 +104,12 @@ void df2_attn_merge_raw(const float* part, const int32_t* s_dev, float* ao_out, 
                         void* xh_out, int win, int n_heads, int n_kv, int q_tiles, int B, int n_slots,
                         void* stream);
 
-/// Baseline planar Q8_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
+/// Baseline planar Q8_0 / Q4_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
 void df2_baseline_quant_rows(const float* x, int n_in, void* xq, float* xd, int ncols, void* stream);
 void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
+                          float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                          const char* kname, void* stream);
+void df2_baseline_gemm_q4(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
@@ -94,6 +120,13 @@ const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes,
                                     uint32_t* rows_per_tg_out = nullptr,
                                     uint32_t* threads_out = nullptr,
                                     bool m3_ops_opt = false) noexcept;
+
+/// Pure selector for pure MSL 3.1 16-col 256-K planar Q4_0 MMA (`df2_gemm_q4_mma32_r16`).
+/// Default ON strictly on verified apple9-m3-24g when autotune && optimize && df2_q4_fast;
+/// explicit STRATA_METAL_DF2_MMA=1 allows opt-in on any Apple GPU; =0 rolls back to ctx_mma.
+bool df2_gemm_q4_r16_enabled_for(const MetalHwTopo& topo, int df2_mma_env, bool autotune,
+                                 bool optimize, bool df2_q4_fast, int ncols, int n_in,
+                                 bool all_mult8) noexcept;
 
 /// Opt-in Apple10 solo attention MPP and fast Tree16 selector toggles & test overrides (ALL default OFF = 0).
 const std::string& df2_attn_mpp_source();
@@ -118,6 +151,15 @@ void df2_topk_vec4_set_override(int v) noexcept;
 void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
                        void* topscratch, float* topval, int32_t* toptok, bool use_vec4, void* stream);
 
+/// Dynamic 2-segment contiguous-offset Qwen4 DFlash2 LM head slice policy & test hooks
+/// (tier-default ON strictly on apple10-ultra-96g+ non-Muse under autotune && !FORCE_M3; +0 env switches).
+bool df2_head_slice_2seg_flag_on() noexcept;
+bool df2_head_slice_2seg_enabled() noexcept;
+void df2_head_slice_2seg_set_override(int v) noexcept;
+void df2_test_topk_2seg(const float* seg0_logits, int n0, const float* seg1_logits, int n1,
+                        int v_tail, int rows, void* topscratch, float* topval, int32_t* toptok,
+                        void* stream);
+
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
                                 const float* kblk, const float* vblk,
@@ -140,5 +182,13 @@ void dispatch_df2_select_tree16_fast_test(
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+/// CPU BF16 -> TileQ8_0_K8 quantizer/packer (bit-exact with BF16->GGML Q8_0 + repack_q8_0_to_k8_cpu).
+void df2_bf16_to_tile_q8_k8_cpu(const uint16_t* src_bf16, uint8_t* dst_k8, int64_t rows, int64_t cols);
+
+/// Direct TileQ8_0_K8 DFlash2 GEMM dispatcher for parity & ICB tests (1..3 mats, any ncols >= 1).
+bool df2_test_planar_q8_k8_gemm(const void* const* ws, const void* x_h, const float* x_f32,
+                                float* const* ys, const int* n_outs, int n_mats, int n_in,
+                                int ncols, bool allow_sk, void* stream);
 
 }  // namespace strata::poly::metal_detail

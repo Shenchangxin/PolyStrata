@@ -16,6 +16,8 @@
 // Nothing here knows the model or the engine.
 #pragma once
 
+#include "metal_batch_df2_policy.hpp"
+#include "poly_env.hpp"
 #include "poly_tree.hpp"
 #include "strata/spec/draft_policy.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -79,11 +81,24 @@ inline int df2_conf_cap(const float* p, int n, float conf_cut) noexcept {
 /// Hardware-tier auto threshold for DFlash2 cumulative confidence cutoff (`--dflash2-conf-cut auto`).
 /// Applies steeper cutoffs on partial-cache streaming and lower-core Apple Silicon GPUs while staying
 /// off (0.0f) on high-core flat-verify GPUs (>40 cores) and all-cached non-Metal backends.
-inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached) noexcept {
+/// Apple10 16..40 core GPUs (hardware-validated on 20-core M5 Pro) use 0.35f; unmeasured <=15-core
+/// Apple10 SKUs stay at 0.50f.
+inline float resolve_df2_conf_cut_auto(int gpu_cores, bool all_cached, bool is_apple10 = false) noexcept {
     if (!all_cached) return 0.55f;
+    if (is_apple10 && gpu_cores >= 16 && gpu_cores <= 40) return 0.35f;
     if (gpu_cores > 0 && gpu_cores <= 24) return 0.50f;
     if (gpu_cores > 24 && gpu_cores <= 40) return 0.35f;
     return 0.0f;
+}
+
+/// Resolve effective DFlash2 cumulative confidence cutoff for batched `step_windows()` verification.
+/// - Default-OFF when `batch_df2_conf_cut_on` is false (protects C >= 2 even when solo conf-cut is active).
+/// - Suppressed (`0.0f`) when `force_max` (`Guesses::dcut_force_max()`) or `use_trees` is true.
+/// - Otherwise delegates to `resolve_batch_df2_conf_cut()` (explicit `engine_conf_cut` wins over `auto_conf_cut`).
+inline float resolve_step_windows_df2_conf_cut(bool batch_df2_conf_cut_on, bool force_max, bool use_trees,
+                                               float engine_conf_cut, float auto_conf_cut) noexcept {
+    if (!batch_df2_conf_cut_on || force_max || use_trees) return 0.0f;
+    return resolve_batch_df2_conf_cut(true, engine_conf_cut, auto_conf_cut);
 }
 
 /// Parse STRATA_POLY_DF2_CONF_CUT value:
@@ -253,6 +268,8 @@ public:
     static constexpr int kFreshAtOnce = 64;       ///< extended freshness for at-once block drafters (8 verify widths)
     /// A token more, of a token alone, where it is not measured: the step of the policy's shape (draft_policy.cpp).
     static constexpr double kUnmeasured = 0.35;
+    static constexpr double kSlopeClampLo = 0.20;
+    static constexpr double kSlopeClampHi = 0.80;
 
     Gate gate;
 
@@ -304,7 +321,7 @@ public:
         asked_ = 0;
         round_ask_ms_ = 0.0;
         sure_ = tokens_ = 1.0;
-        more_ = kUnmeasured;
+        more_ = unmeasured_;
         if (at_once_ && gate.pays && gate.seen[1] > 0) {
             gate.rounds = 0;
         } else {
@@ -326,6 +343,7 @@ public:
         prev_prefetched_wait_ms_ = prefetched_wait_ms_;
         prev_prefetched_at_ = prefetched_at_;
         sure_ = tokens_ = 1.0;
+        more_ = unmeasured_;
         mtp_cum_ = 1.0f;
         last_n_ = 0;
         one_ = (!fixed_ && at_[1]) ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
@@ -345,7 +363,9 @@ public:
     /// Whether the block is asked for a guess more, the window having n of them.
     bool wants(int n) {
         const int to = n + 2;   // the window's tokens with this guess
-        more_ = (!fixed_ && knows(to)) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
+        more_ = (!fixed_ && knows(to))
+                    ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, slope_clamp_lo_, kSlopeClampHi)
+                    : unmeasured_;
         // asking takes time too: not when a guess the block were sure of would not pay for it (with at_once, only
         // the first call runs the block; later guesses are already computed)
         const double ask = (!fixed_ && measured_ && fresh(asked_at_) && (!at_once_ || n == 0)) ? ask_ms_ : 0.0;
@@ -544,8 +564,8 @@ public:
 
     /// STRATA_POLY_MTP_CUM override: -1 unset (auto: on when mtp_window > 4), 0 forced off, 1 forced on.
     static int mtp_cum_env() {
-        const char* v = std::getenv("STRATA_POLY_MTP_CUM");
-        if (!v || !*v) return -1;
+        const char* v = env::env_nonempty_str("STRATA_POLY_MTP_CUM");
+        if (!v) return -1;
         return v[0] == '0' ? 0 : 1;
     }
 
@@ -555,11 +575,49 @@ public:
         if (v > 0.0 && v < 0.9) default_min_slope_ = v;
     }
 
+    /// Opt-in Step-1 flat slope prior (default false): when true and `min_slope < 0.10`,
+    /// `estimate_step_ms()` uses `min_slope * one_` before the first `t >= 2` measurement instead
+    /// of the legacy `0.25 * one_` fallback. Preserved across `soft_reset_for_request()`.
+    void set_flat_step1_prior(bool on) noexcept { flat_step1_prior_ = on; }
+
+    /// Configure marginal cost prior (`unmeasured`) and measured-slope lower clamp (`clamp_lo`) for
+    /// linear `wants()/takes()` drafting (both as fractions of `one_`). Invalid or non-positive values
+    /// fail closed to the baseline defaults (`kUnmeasured=0.35`, `kSlopeClampLo=0.20`).
+    /// Preserved across `soft_reset_for_request()`.
+    void set_linear_slope_bounds(double unmeasured, double clamp_lo) noexcept {
+        unmeasured_ = (std::isfinite(unmeasured) && unmeasured > 0.0 && unmeasured <= kSlopeClampHi)
+                          ? unmeasured
+                          : kUnmeasured;
+        slope_clamp_lo_ = (std::isfinite(clamp_lo) && clamp_lo > 0.0 && clamp_lo <= kSlopeClampHi)
+                              ? clamp_lo
+                              : kSlopeClampLo;
+        more_ = unmeasured_;
+    }
+
+    double linear_unmeasured() const noexcept { return unmeasured_; }
+    double linear_clamp_lo() const noexcept { return slope_clamp_lo_; }
+
+    /// Configure per-request/slot priors in one call (default dcut min_slope, step-1 flat prior,
+    /// and Metal hardware-tier linear wants()/takes() slope bounds when all_cached is true).
+    void configure_priors(double min_slope, bool flat_step1_prior, bool all_cached) noexcept {
+        set_default_min_slope(min_slope);
+        set_flat_step1_prior(flat_step1_prior);
+#if defined(STRATA_GPU_METAL)
+        double unmeasured = 0.0;
+        double clamp_lo = 0.0;
+        if (all_cached && metal_detail::metal_linear_guess_slope_defaults(unmeasured, clamp_lo)) {
+            set_linear_slope_bounds(unmeasured, clamp_lo);
+        } else {
+            set_linear_slope_bounds(kUnmeasured, kSlopeClampLo);
+        }
+#else
+        (void) all_cached;
+        set_linear_slope_bounds(kUnmeasured, kSlopeClampLo);
+#endif
+    }
+
     static bool dcut_enabled() {
-        static const bool on = [] {
-            const char* v = std::getenv("STRATA_DCUT");
-            return !v || v[0] != '0';
-        }();
+        static const bool on = env::env_flag_default("STRATA_DCUT", true);
         return on;
     }
 
@@ -570,7 +628,7 @@ public:
         const int ov = dcut_force_max_override_();
         if (ov >= 0) return ov != 0;
         static const bool force_max = [] {
-            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_FORCE_MAX");
             return v && v[0] == '1';
         }();
         return force_max;
@@ -705,6 +763,19 @@ public:
         }
     }
 
+    /// Record a real 1-token verify duration (e.g. from df2_needs_seed() eval) into `ms_[1]` and
+    /// `policy`'s 1-token cost without incrementing `round_` or perturbing `gate.seen/tokens/ms`.
+    void seed_one_ms(spec::DraftPolicy& policy, double ms) {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        if (!fixed_) {
+            const double sample = (at_[1] > 0 && ms_[1] > 0.0) ? std::min(ms, 2.0 * ms_[1]) : ms;
+            ms_[1] = (at_[1] > 0 && ms_[1] > 0.0) ? (ms_[1] + 0.1 * (sample - ms_[1])) : sample;
+            at_[1] = std::max<long long>(round_, 1);
+            measured_ = true;
+        }
+        policy.observe_forced(1, ms);
+    }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
     /// which is the policy's too: none for a round that recorded launches or had cold-expert swap warm-up churn,
     /// which took many rounds' time and would otherwise pollute `ms_[t]` or falsely trip `gate`.
@@ -765,6 +836,15 @@ private:
         return std::clamp((acc_sum_[i] + 4.0 * g_cal) / (pred_sum_[i] + 4.0), 0.55, 1.15);
     }
     double estimate_step_ms(int max_t) const {
+        static const double env_min_slope = [] {
+            const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_MIN_SLOPE");
+            if (v) {
+                const double x = std::atof(v);
+                if (x > 0.0 && x < 0.9) return x;
+            }
+            return -1.0;
+        }();
+        const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)
             if (knows(t)) {
@@ -773,22 +853,16 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            static const double env_min_slope = [] {
-                const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
-                if (v && *v) {
-                    const double x = std::atof(v);
-                    if (x > 0.0 && x < 0.9) return x;
-                }
-                return -1.0;
-            }();
-            const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
             return std::clamp(slope, min_slope * one_, 0.95 * one_);
+        }
+        if (flat_step1_prior_ && one_ > 0.0 && min_slope < 0.10) {
+            return min_slope * one_;
         }
         return 0.25 * one_;
     }
     // what a round with a window of t tokens takes: as measured, or a token more than the next shorter one
     double round_ms(int t) const {
-        return t <= 1 ? one_ : (!fixed_ && knows(t)) ? ms_[t] : round_ms(t - 1) + kUnmeasured * one_;
+        return t <= 1 ? one_ : (!fixed_ && knows(t)) ? ms_[t] : round_ms(t - 1) + unmeasured_ * one_;
     }
 
     long long round_ = 0;                            // the first is 1
@@ -814,7 +888,10 @@ private:
     int asked_ = 0;
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
+    double unmeasured_ = kUnmeasured;
+    double slope_clamp_lo_ = kSlopeClampLo;
     double default_min_slope_ = 0.16;
+    bool flat_step1_prior_ = false;
     // online fixed-bucket {4, 8, 12} round-time EMA for opt-in STRATA_METAL_TREE16_ADAPT=1
     double t16_ms_[3] = {kTree16PriorMs[0], kTree16PriorMs[1], kTree16PriorMs[2]};
     int t16_seen_[3] = {};

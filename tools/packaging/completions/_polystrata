@@ -1,0 +1,162 @@
+#compdef polystrata
+
+_polystrata() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a commands
+  commands=(
+    'setup:Download and configure a model for PolyStrata'
+    'serve:Serve an installed model or a local GGUF file'
+    'stop:Stop one or all background PolyStrata servers'
+    'status:Show running PolyStrata background and foreground servers'
+    'chat:Start an interactive chat session with an installed model'
+    'benchmark:Run speed, memory, and cache benchmarks'
+    'tune:Auto-tune engine flags for the local hardware and model'
+    'claude:Configure or connect Claude Code to PolyStrata'
+    'codex:Configure or connect Codex CLI to PolyStrata'
+    'opencode:Configure or connect OpenCode to PolyStrata'
+    'doctor:Inspect local PolyStrata environment and runtime health'
+    'update:Check for or install PolyStrata updates'
+  )
+
+  _arguments -C \
+    '--list-models[List installed models and show which is loaded]' \
+    '--model[Model name or substring]:model name:' \
+    '--port[Server port]:port:' \
+    '--url[Server or release base URL]:url:_urls' \
+    '--api-key[API key for the PolyStrata server]:api key:' \
+    '--version[Show PolyStrata version]' \
+    '--json[Emit machine-readable JSON output]' \
+    '--dry-run[Preview actions without making changes]' \
+    '--check[Check status or available updates without modifying files]' \
+    '(-h --help)'{-h,--help}'[Show help message]' \
+    '1:command:->cmd' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd)
+      _describe -t commands 'polystrata commands' commands
+      ;;
+    args)
+      case "$line[1]" in
+        setup)
+          _arguments \
+            '--family[Model family]:family:(qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk muse kolibri inkling groot)' \
+            '--model[Model quantization or size]:model:' \
+            '--yes[Accept recommended defaults without prompting]' \
+            '--gguf-dir[Local GGUF folder]:directory:_files -/' \
+            '--models-dir[Model download folder]:directory:_files -/' \
+            '--data-dir[Base data folder]:directory:_files -/' \
+            '--context[Context window length]:tokens:' \
+            '--vision[Image support mode]:mode:(yes no gpu cpu)' \
+            '(-d --daemon)'{-d,--daemon}'[Configure and start the server in the background]' \
+            '--no-start[Configure without starting the server]' \
+            '--check[Check environment compatibility only]' \
+            '--host[Listen address]:host:' \
+            '--port[Server port]:port:' \
+            '--api-key[API key]:api key:' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        serve)
+          _arguments \
+            '--model[Installed model name]:model name:' \
+            '--port[Server port]:port:' \
+            '--host[Listen address]:host:' \
+            '--api-key[API key]:api key:' \
+            '--context[Context window length]:tokens:' \
+            '--gpu[Single GPU index]:index:' \
+            '--gpus[Comma-separated GPU indices or all]:gpus:' \
+            '--kv[KV cache format]:format:(fp16 q8_0 q4_0)' \
+            '--mmproj[Vision projector GGUF path]:mmproj file:_files' \
+            '--draft[Draft model GGUF path]:draft file:_files' \
+            '--no-draft[Disable draft model]' \
+            '(-d --daemon)'{-d,--daemon}'[Start the server in the background and return once ready]' \
+            '--timeout[Seconds to wait for background server readiness]:seconds:' \
+            '--dry-run[Print launch plan without starting the server]' \
+            '--json[With --dry-run, emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]' \
+            '1:model or gguf:_files'
+          ;;
+        stop)
+          _arguments \
+            '--port[Stop only the background server on PORT]:port:' \
+            '--all[Stop all running background servers]' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        status)
+          _arguments \
+            '--port[Check only PORT]:port:' \
+            '--api-key[API key]:api key:' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        chat)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--think[Reasoning effort level]:level:(none low medium high)' \
+            '--max-tokens[Maximum reply tokens]:tokens:' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        benchmark)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--max-tokens[Maximum output tokens]:tokens:' \
+            '--prompt-tokens[Comma-separated prompt token sizes]:sizes:' \
+            '--markdown[Print results as a copy-paste-ready Markdown table]' \
+            '--json[Write benchmark report JSON to path]:json file:_files' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        tune)
+          _arguments \
+            '--fast[60-120s fast convergence preset]' \
+            '--preset[Tuning preset]:preset:(lossless balanced max-speed)' \
+            '--mode[Search budget mode]:mode:(fast balanced full)' \
+            '--goal[Optimization objective]:goal:(agent balanced decode prefill)' \
+            '--model-name[Installed model name filter]:model name:' \
+            '--config[Server config JSON path]:config file:_files' \
+            '--probe-only[Run Stage 0 hardware probe only]' \
+            '--dry-run[Print pruned candidate plan without launching engines]' \
+            '--json[Emit machine-readable JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        claude|codex|opencode)
+          _arguments \
+            '--model[Model name or substring]:model name:' \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--api-key[API key]:api key:' \
+            '--no-auto-start[Fail immediately if no local server is running]' \
+            '--dry-run[Print configuration without writing files]' \
+            '--json[Output configuration as JSON]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        doctor)
+          _arguments \
+            '--port[Server port]:port:' \
+            '--url[Server base URL]:url:_urls' \
+            '--json[Emit JSON diagnostics]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        update)
+          _arguments \
+            '--check[Check for updates without installing]' \
+            '--dry-run[Preview update steps without modifying files]' \
+            '--version[Target release version]:version:' \
+            '--url[Release base URL]:url:_urls' \
+            '--json[Emit update status as JSON]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_polystrata "$@"

@@ -179,6 +179,11 @@ bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
 void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
     throw std::runtime_error("Mmq::quantize_slice is not supported on Vulkan");
 }
+bool Mmq::supports_quantize_bf16_slice(int, int64_t) { return false; }
+void Mmq::quantize_bf16_slice(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t,
+                              void*) {
+    throw std::runtime_error("Mmq::quantize_bf16_slice is not supported on Vulkan");
+}
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst,
               void* stream, const int32_t* from) {
@@ -187,7 +192,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
 }
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-                 int64_t ld_dst, void* stream, const int32_t* from) {
+                 int64_t ld_dst, void* stream, const int32_t* from, bool) {
     launch_mul(w, ggml_type, w_rows, w_cols, 0, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream, from, at);
 }
 bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
@@ -196,7 +201,7 @@ bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const voi
 }
 bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
                          const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
-                         const int32_t*) const {
+                         const int32_t*, bool) const {
     return false;
 }
 bool Mmq::swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols) {

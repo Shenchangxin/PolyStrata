@@ -1,19 +1,92 @@
 # Installing PolyStrata
 
-Everything about installing, starting, updating and configuring PolyStrata, on Windows and Linux, with an NVIDIA or an
-AMD graphics card. The short version is in the [README](../README.md#install); an AI coding assistant can do all of
-this for you with [AI_SETUP.md](AI_SETUP.md). A Mac: [MAC.md](MAC.md).
+Everything about installing, starting, updating and configuring PolyStrata, on macOS (Apple Silicon), Linux and Windows,
+with an NVIDIA, AMD or Apple Silicon GPU. The short version is in the [README](../README.md#install); an AI coding
+assistant can do all of this for you with [AI_SETUP.md](AI_SETUP.md). Apple Silicon specifics: [MAC.md](MAC.md).
 
-> **On this page:** [What you need](#what-you-need) · [Windows](#windows) · [Linux](#linux) ·
-> [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) · [Older CPUs](#older-cpus-experimental) ·
-> [The terminal](#the-terminal) · [Updating](#updating) · [Where things are stored](#where-things-are-stored) ·
-> [Setup's questions](#setups-questions) · [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
+> **On this page:** [Quick install](#quick-install-one-line-installer-homebrew--docker) · [What you need](#what-you-need) ·
+> [Windows](#windows) · [Linux](#linux) · [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) ·
+> [Older CPUs](#older-cpus-experimental) · [The terminal](#the-terminal) · [Updating](#updating) ·
+> [Where things are stored](#where-things-are-stored) · [Setup's questions](#setups-questions) ·
+> [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
+
+## Quick install (one-line installer, Homebrew & Docker)
+
+The fastest way to install the self-contained `polystrata` CLI and bundled runtime (no sudo or administrator rights;
+every release archive is verified against its published SHA-256 checksum in `polystrata-manifest.txt`):
+
+- **macOS (Apple Silicon, M1–M5) via Homebrew:**
+  ```bash
+  brew install simplexai-labs/tap/polystrata
+  ```
+- **macOS (Apple Silicon) or Linux (`x86_64` / `aarch64`) via one-line shell installer:**
+  ```bash
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+  Installs into `${XDG_DATA_HOME:-$HOME/.local/share}/polystrata` and symlinks `polystrata` into `$HOME/.local/bin`.
+  Optional overrides: `POLYSTRATA_VERSION` (e.g. `v0.2.20-poly.20`), `POLYSTRATA_INSTALL_DIR`, `POLYSTRATA_BIN_DIR`,
+  `POLYSTRATA_PLATFORM` (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, or `linux-x86_64-hip-<family>`), and
+  `POLYSTRATA_RELEASE_URL`.
+- **Windows (`x86_64`, PowerShell 5.1+ / 7+) via one-line installer:**
+  ```powershell
+  irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+  ```
+  Installs into `%LOCALAPPDATA%\PolyStrata` and appends `%LOCALAPPDATA%\PolyStrata\current\bin` to the user `PATH`.
+  Optional overrides: `$env:POLYSTRATA_VERSION` (e.g. `v0.2.20-poly.20`), `$env:POLYSTRATA_INSTALL_DIR`,
+  `$env:POLYSTRATA_NO_PATH='1'`, `$env:POLYSTRATA_PLATFORM` (`windows-x86_64` or `windows-x86_64-hip-<family>`), and
+  `$env:POLYSTRATA_RELEASE_URL`.
+- **AMD Radeon & Strix Halo auto-detect:** both one-line installers support RDNA1–4 and Strix Halo (`gfx1151`) HIP
+  auto-detection when a release includes `*-hip-<family>` bundles (override with
+  `POLYSTRATA_PLATFORM=linux-x86_64-hip-<family>` / `windows-x86_64-hip-<family>`). When a release ships only the 4 core
+  bundles (such as `v0.2.20-poly.20`), follow [AMD_HIP.md](AMD_HIP.md) and [STRIX_HALO.md](STRIX_HALO.md) (or use
+  `./setup.sh` / `START-HERE.bat`).
+- **Direct releases & building from source:** download `tar.gz` / `.zip` archives with SHA-256 checksums from
+  [GitHub Releases](https://github.com/simplexai-labs/PolyStrata/releases/latest), or build from source (CMake,
+  `./setup.sh` / `START-HERE.bat`): [SOURCE_INSTALL.md](SOURCE_INSTALL.md). For slower links / mainland China, set
+  `HF_ENDPOINT` or pass `--source modelscope` for resumable mirror downloads ([details](#options-without-questions)).
+- **Docker (Linux GPU servers, GHCR):**
+  ```bash
+  docker pull ghcr.io/simplexai-labs/polystrata:latest
+  ```
+  Tags are published as `ghcr.io/simplexai-labs/polystrata:latest` (`cuda13`), `:latest-cuda12`,
+  `:latest-rocm-gfx120x`, `:latest-rocm-gfx110x`, `:latest-rocm-gfx1151`, and pinned `:vX.Y.Z-<flavor>`
+  ([DOCKER.md](DOCKER.md)). The container images wrap the Strata engine and Terminal for Qwen3.8-Flash-Next; for
+  `strata-poly` models (such as Qwen4-35B-A3B and Muse-Glimmer-1.5-30B) or Apple Silicon Macs, use Homebrew, the
+  one-line installer, or the source setup below.
+
+After installing, start a model and connect your tools in a single terminal with `-d`:
+
+```bash
+# 1. Verify your environment (optional)
+polystrata --version
+polystrata doctor
+
+# 2. Download & start Qwen4-35B-A3B in the background (16 GB RAM: --family qwen4-gsq; voice+vision: --family minicpmo),
+#    serve a supported local GGUF, or start an installed model
+polystrata setup --family qwen4 --yes -d
+polystrata serve /path/to/model.gguf -d          # extra engine flags go after --, e.g. -- --batch 4
+polystrata serve -d
+polystrata status
+polystrata stop
+
+# 3. Connect Coding Agents in the same terminal (auto-starts an installed model if stopped)
+polystrata claude
+polystrata codex
+polystrata opencode
+polystrata update --check
+```
+
+The API listens on `http://127.0.0.1:8080/v1` (loopback only by default; pass `--host 0.0.0.0 --api-key <secret>` to
+listen beyond `127.0.0.1`). If you prefer running from a git clone or source zip (`START-HERE.bat` / `./setup.sh`),
+follow the [Windows](#windows) and [Linux](#linux) sections below.
 
 ## What you need
 
-This is for Qwen3.8-Flash-Next. GLM 5.3 Flash needs Linux, one NVIDIA card and far more RAM:
-[GLM.md](GLM.md#what-you-need). The smaller models of PolyStrata's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
-26B-A4B and the others) need Linux or Windows, one NVIDIA card and less of everything: [BACKENDS.md](BACKENDS.md#install).
+The table below covers Qwen3.8-Flash-Next. For featured `strata-poly` models, see [Qwen4-35B-A3B](models/qwen4.md)
+(NVIDIA CUDA, AMD HIP, and Apple Silicon Metal) and [Muse-Glimmer-1.5-30B](models/muse.md) (NVIDIA CUDA and Apple
+Silicon Metal). GLM 5.3 Flash needs Linux, one NVIDIA card and far more RAM:
+[GLM.md](GLM.md#what-you-need). The other models of PolyStrata's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
+26B-A4B and the rest) need Linux or Windows, one NVIDIA card and less of everything: [BACKENDS.md](BACKENDS.md#install).
 
 | | |
 | --- | --- |
@@ -71,11 +144,12 @@ it on a PC that has both. Supported cards: RX 7900 XT / XTX (gfx1100), RX 7800 X
 (gfx1200), RX 9070 / 9070 XT and Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030). Integrated
 Radeon GPUs are listed as not supported, except the Ryzen AI Max ([STRIX_HALO.md](STRIX_HALO.md)).
 
-On Windows the engine is a ready-made HIP package, so the AMD driver is all you need; `--build` compiles it on the PC
-instead (Visual Studio 2022 Build Tools with the C++ workload, and git). On Linux setup uses a system ROCm 7 when there
-is one, or installs ROCm into `terminal/.venv` from AMD's wheels (~10 GB, no sudo), and compiles the engine on your PC
-for the card (10-20 minutes, once; it needs a C++ compiler and git: `sudo apt install build-essential git`). Several AMD
-cards share the model with `--gpus`, as on NVIDIA.
+On both Windows and Linux, PolyStrata releases ship ready-made per-family HIP packages (`rdna4`, `rdna3`, `igpu`,
+`rdna2`, `rdna1`) for `strata-poly`, so the AMD graphics driver is all you need when installing from a release tag
+(`git checkout <latest release tag> && ./setup.sh` on Linux, or `START-HERE.bat` on Windows). If you run `main` ahead
+of a release or pass `--build`, setup compiles locally on your PC (Visual Studio 2022 Build Tools with the C++ workload
+plus git on Windows; system ROCm or AMD's wheels in `terminal/.venv` plus `build-essential` and `git` on Linux,
+10-20 minutes once). Several AMD cards share the model with `--gpus`, as on NVIDIA.
 
 Pictures are read by the image encoder on the CPU under 24 GB of VRAM and on the card from 24 GB, as on NVIDIA.
 Measurements per card, the build by hand and the tuning tables: [AMD_HIP.md](AMD_HIP.md).
@@ -122,20 +196,89 @@ any PC (to try it). Problems and results on real hardware are welcome as GitHub 
 
 ## The terminal
 
-The same models and the same server, from a terminal in the PolyStrata folder:
+Run bare `polystrata` to print the command summary. Use `polystrata` (from the one-line installer or Homebrew) — or
+`python terminal/polystrata.py` inside a source checkout — to install models, manage background servers, launch coding
+agents, tune, inspect your setup, update, chat, and benchmark:
 
-```
-python polystrata.py --list-models                 the installed models, and which one is in memory
-python polystrata.py --model <name>                chat with one; /model in the chat changes it
-python polystrata.py benchmark --model <name>      speeds, memory and cache figures, as a table (--json FILE too)
+```bash
+# Install / configure a model (forwards additional options to terminal/setup.py)
+polystrata setup [--family NAME] [--model NAME] [--yes] [--gguf-dir DIR] [--models-dir DIR] [--data-dir DIR] \
+                 [--context N] [--vision yes|no|gpu|cpu] [-d | --daemon] [--no-start] [--check] \
+                 [--host HOST] [--port PORT] [--api-key KEY]
+
+# Start the API server for an installed model, or directly for a supported local GGUF file / shard folder
+polystrata serve [MODEL_OR_GGUF] [--model NAME] [--port PORT] [--host HOST] [--api-key KEY] \
+                 [--context N] [--kv FMT] [--gpu IDX | --gpus LIST|all] \
+                 [--mmproj FILE] [--draft FILE | --no-draft] [-d | --daemon] [--timeout SEC] \
+                 [--dry-run] [--json] [-- <engine args...>]
+
+# Manage background servers started with -d / --daemon
+polystrata status [--port N] [--json]
+polystrata stop [--port N | --all] [--json]
+
+# Coding Agent launchers (same terminal; auto-starts an installed model unless --no-auto-start is passed)
+polystrata claude [--port 8080 | --url URL] [--model MODEL] [--no-auto-start] [--dry-run] [--json] [-- <claude args...>]
+polystrata codex  [--port 8080 | --url URL] [--model MODEL] [--no-auto-start] [--dry-run] [--json] [-- <codex args...>]
+polystrata opencode [--port 8080 | --url URL] [--model MODEL] [--no-auto-start] [--dry-run] [--json] [-- <opencode args...>]
+
+# Hardware-adaptive auto-tuner (docs/AUTOTUNE.md)
+polystrata tune [--fast] [--preset lossless|balanced|max-speed] [--probe-only --dry-run]
+
+# Diagnostics and safe self-updates
+polystrata doctor [--port 8080 | --url URL] [--require-server] [--json]
+polystrata update [--check] [--version VER] [--force] [--json]
+
+# Version, installed models, interactive chat, and built-in benchmark
+polystrata --version
+polystrata --list-models
+polystrata chat [--model NAME] [--port 8080]
+polystrata --model <name>
+polystrata benchmark [--model NAME] [--port 8080] [--prompt-tokens 2000,8000] [--markdown] [--json FILE]
 ```
 
-With a server already running on the port, `--model` switches it to that model; without one, a server is started and
-stopped again when the chat ends. More: [BACKENDS.md](BACKENDS.md#changing-the-model).
+**Notes on `setup`, `serve`, and background servers:**
+
+- Both `setup` and `serve` refuse to bind a non-loopback `--host` (such as `0.0.0.0`) unless `--api-key` or
+  `POLYSTRATA_API_KEY` / `STRATA_API_KEY` is set.
+- Pass `-d` / `--daemon` to run in the background and return once ready (`--timeout SEC` sets the readiness wait,
+  default `300`); inspect or shut down with `polystrata status` and `polystrata stop [--port N | --all]`.
+- For `polystrata serve`, `--context`, `--kv`, `--gpu`, `--gpus`, `--mmproj`, `--draft`, `--no-draft`, and
+  `-- <engine args...>` passthrough (for example `-- --batch 4`) apply when serving a supported local GGUF file or
+  shard folder directly (Qwen4, Muse-Glimmer, Qwen3.6, Gemma 4, LFM2.5, GLM 5.3, MiniCPM-o 5.5, and more; to change an installed
+  model, edit its `strata-<model>.json`). Direct GGUF serving stores extracted tokenizers and ephemeral state in the
+  per-user cache directory and leaves your GGUF files untouched. Pass `--dry-run` (or `--dry-run --json`) to preview
+  the redacted launch plan first.
+- `polystrata benchmark` and `polystrata chat` can run with zero arguments to attach to an already-running server;
+  add `--markdown` to `benchmark` for a copy-paste-ready Markdown table.
+- `polystrata tune --fast` probes your GPU/RAM and saves a verified profile (`--probe-only --dry-run` previews without
+  touching VRAM; verified lossless profiles auto-apply via `--profile auto`, opt into `--profile max-speed`, disable
+  with `--profile off`; see [AUTOTUNE.md](AUTOTUNE.md)).
+
+**How the Coding Agent launchers work:** `polystrata claude` (alias `claude-code`), `polystrata codex`, and
+`polystrata opencode` probe the running PolyStrata server (`http://127.0.0.1:8080` by default, or `POLYSTRATA_URL` /
+`STRATA_URL`). If no server is running and a model is installed, they automatically start it in the background (pass
+`--no-auto-start` to fail instead; stop with `polystrata stop`). They compute safe context and output budgets from
+the reported window, strip conflicting cloud provider variables in the child process only, and pass local settings
+exclusively via child-process environment variables or command-line flags (`-c` for Codex, `OPENCODE_CONFIG_CONTENT`
+for OpenCode). Your global `~/.claude/settings.json`, Codex, and OpenCode files on disk are never edited — even when
+existing cloud-provider `env` entries are present in `~/.claude/settings.json`, `polystrata claude` passes a
+temporary `0600` `--settings` override for that process only. Pass `--dry-run` (or `--dry-run --json`) to inspect the
+redacted plan before launching.
+
+With a server already running on the port, `--model` switches it to that model; without one, `chat` / `benchmark`
+starts a server and stops it when the command ends. More: [BACKENDS.md](BACKENDS.md#changing-the-model).
 
 ## Updating
 
-**`UPDATE.bat`** (Linux: `./setup.sh --update`; on Windows also `START-HERE.bat --update`) updates PolyStrata without
+How you update depends on how you installed PolyStrata:
+
+- **One-line installer (`polystrata-install.sh` / `polystrata-install.ps1`):** run `polystrata update --check` to see
+  if a newer release is available, and `polystrata update` (or `polystrata update --version vX.Y.Z`) to download,
+  SHA-256 verify, and atomically switch to the new version without touching your models or configs.
+- **Homebrew (macOS):** run `brew upgrade polystrata` (`polystrata update` detects Homebrew installs and reminds you to
+  use Homebrew so formula state stays clean).
+- **Source checkout / zip (`START-HERE.bat` / `./setup.sh`):** run **`UPDATE.bat`** (Linux: `./setup.sh --update`; on
+  Windows also `START-HERE.bat --update`) to update PolyStrata without
 starting the model - for when the GPU is busy with something else, or you just want the new version ready. In a
 `git clone` it runs `git pull`, then does what `START-HERE.bat` does before a start: the engine (a new ready-made one
 when the new version needs it; on Linux a compiled engine is compiled again when its source changed), the Python
@@ -190,6 +333,24 @@ To go back to 0.1.45-poly.10 or older:
 
 ## Where things are stored
 
+**Packaged install (one-line installer / Homebrew / release zip):**
+
+- **Model configs & logs** (`strata-<model>.json`, `run-<model>.bat`/`.sh`, `strata-<model>.log`,
+  `strata-<model>.shared-settings.json`): `%LOCALAPPDATA%\PolyStrata\config\` on Windows (sibling to `versions\` and
+  `current`, so upgrades keep them), or `$XDG_CONFIG_HOME/polystrata` (default `~/.config/polystrata/`) on
+  macOS/Linux. Override with `POLYSTRATA_CONFIG_DIR`.
+- **Default models & data:** `%LOCALAPPDATA%\PolyStrata\models\` on Windows, or
+  `$XDG_DATA_HOME/polystrata/models` (default `~/.local/share/polystrata/models/`) on macOS/Linux (inside the base
+  data directory `%LOCALAPPDATA%\PolyStrata\` or `~/.local/share/polystrata/`). Override with `POLYSTRATA_MODELS_DIR`,
+  `POLYSTRATA_DATA_DIR`, `--models-dir`, `--data-dir`, or `--gguf-dir`.
+- **Background server state & logs (`-d` / `--daemon`):** stored in `daemons/` under the per-user state directory
+  (`%LOCALAPPDATA%\PolyStrata\daemons\` on Windows, or `${XDG_STATE_HOME:-~/.local/state}/polystrata/daemons/` on
+  macOS/Linux; override with `POLYSTRATA_STATE_DIR`).
+- **Config search order:** `polystrata serve` checks `POLYSTRATA_CONFIG_DIR` (when set), the persistent config
+  directory above, and then `terminal/` as a legacy fallback.
+
+**Source checkout (`START-HERE.bat` / `./setup.sh`):**
+
 - **How the model starts:** `strata-<model>.json` in the `terminal` folder of PolyStrata (context, GPUs, host, API key,
   ...), written by setup; next to it `run-<model>.bat` / `.sh`, the log `strata-<model>.log` and, when shared settings
   were saved (`POST /settings`), `strata-<model>.shared-settings.json`. Running setup again for the same model (another context, say)
@@ -222,14 +383,19 @@ With `--yes` setup takes the recommended answer to every question.
 
 ## Tuning for your PC
 
-Every PC is different: `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) measures a few engine settings
-on yours and keeps the fastest (about 15-30 minutes, longer on a slow card; on an RTX 5070 with a Ryzen 5 7600 it made the Coder 7% faster).
-It keeps a setting only when it is more than 3% faster, and the result is remembered per PC and model, so updates
-keep it. Measuring the CPU worker count needs a fresh engine, so the model is loaded more than once: the PC is
-busy, and can stop responding for a minute or two, once per restart. When it finishes it **starts the model**,
-so the server is already running when it returns - do not start it a second time.
-It tunes Qwen3.8-Flash-Next's engine: PolyStrata's own models have none of these settings, and setup says so. An AMD
-card under Windows keeps the default settings. [What it measures](DETAILS.md#tuning-for-your-pc---calibrate).
+- **`strata-poly` models (Qwen4, Muse-Glimmer, Qwen3.6, Gemma 4, MiniCPM-o, ...) — Hardware Auto-Tune (~1–2 min):**
+  run `polystrata tune --fast` (or pass `--autotune` to `polystrata setup` / `START-HERE.bat` / `./setup.sh`; preview
+  without loading a model via `polystrata tune --probe-only --dry-run`). It saves a verified, strictly lossless (`T=0`)
+  profile to `~/.polystrata/autotune_profiles.json` that loads automatically on future starts via `--profile auto`
+  (opt into `--profile max-speed` or disable with `--profile off`; full guide: [AUTOTUNE.md](AUTOTUNE.md)).
+- **Qwen3.8-Flash-Next (`strata` engine) — `--calibrate` (~15–30 min):**
+  `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) measures a few engine settings
+  on your PC and keeps the fastest (longer on a slow card; on an RTX 5070 with a Ryzen 5 7600 it made the Coder 7%
+  faster). It keeps a setting only when it is more than 3% faster, and the result is remembered per PC and model, so
+  updates keep it. Measuring the CPU worker count needs a fresh engine, so the model is loaded more than once: the PC
+  is busy, and can stop responding for a minute or two, once per restart. When it finishes it **starts the model**,
+  so the server is already running when it returns - do not start it a second time. An AMD card under Windows keeps
+  the default settings. [What it measures](DETAILS.md#tuning-for-your-pc---calibrate).
 
 ## Options without questions
 
@@ -249,7 +415,9 @@ START-HERE.bat --browser                        open the Monitor page in the bro
                                                 --no-browser undoes it)
 START-HERE.bat --setup --backend hip            the AMD engine on a PC that also has an NVIDIA card
 START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>     reachable from other devices, with a key
-START-HERE.bat --calibrate                      tune the engine for this PC (about 15-30 minutes, longer on a slow card), then start
+START-HERE.bat --autotune                       run quick ~1-2 min hardware auto-tune for strata-poly models after setup
+START-HERE.bat --no-autotune                    skip post-install hardware auto-tune prompt or run
+START-HERE.bat --calibrate                      tune Qwen3.8-Flash-Next's engine for this PC (about 15-30 minutes, longer on a slow card), then start
 START-HERE.bat --check                          only check this PC
 START-HERE.bat --update                         update without starting (what UPDATE.bat runs)
 ```

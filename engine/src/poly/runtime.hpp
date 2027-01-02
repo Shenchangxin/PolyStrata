@@ -1,11 +1,16 @@
 // src/poly/runtime.hpp - what the engine's source files share and its users do not see.
 #pragma once
 
+#if !defined(STRATA_POLY_SHARDS_ONLY)
 #include "engine.hpp"
+#endif
 
+#include "shard_identity.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
+#if !defined(STRATA_POLY_SHARDS_ONLY)
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +26,7 @@
 
 namespace strata::poly {
 
+#if !defined(STRATA_POLY_SHARDS_ONLY)
 constexpr uint32_t kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kMaxUsed = 32;
 constexpr int kSumRows = 32;        // routed experts one launch adds into their tokens' rows (ScaledRows)
@@ -201,14 +207,43 @@ inline void ck(cudaError_t e, const char* what) {
     throw std::runtime_error(std::string(what) + ": " + (err ? err : "unknown error"));
 }
 
+inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
+
+// Stream-ordered 1D device/host copy. When `stream` is non-null, enqueue on `stream` via cudaMemcpyAsync
+// (optionally synchronizing before returning) so transfers stay ordered against a cudaStreamNonBlocking stream
+// instead of racing on the legacy default stream.
+inline void stream_copy_1d(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, void* stream,
+                           const char* what, bool sync = false) {
+    if (bytes == 0) return;
+    if (stream) {
+        ck(cudaMemcpyAsync(dst, src, bytes, kind, cs(stream)), what);
+        if (sync) ck(cudaStreamSynchronize(cs(stream)), what);
+    } else {
+        ck(cudaMemcpy(dst, src, bytes, kind), what);
+    }
+}
+
+// Stream-ordered 2D device/host copy matching cudaMemcpy2D semantics.
+inline void stream_copy_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
+                           cudaMemcpyKind kind, void* stream, const char* what, bool sync = true) {
+    if (n == 0 || width == 0) return;
+    if (stream) {
+        ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, n, kind, cs(stream)), what);
+        if (sync) ck(cudaStreamSynchronize(cs(stream)), what);
+    } else {
+        ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
+    }
+}
+
 // 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, #554): 1D hipMemcpy succeeds across hipMemMap
 // piece boundaries where hipMemcpy2D returns hipErrorInvalidValue.  Exposed as a separate helper so CUDA unit tests
 // can exercise the exact staging paths too; copy_rows_2d() below keeps CUDA on the native cudaMemcpy2D fast path.
 inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
-                                   cudaMemcpyKind kind, const char* what, size_t stage_max = size_t(8) << 20) {
+                                   cudaMemcpyKind kind, const char* what, size_t stage_max = size_t(8) << 20,
+                                   void* stream = nullptr, bool sync = true) {
     if (n == 0 || width == 0) return;
     if (dpitch == width && spitch == width) {
-        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        stream_copy_1d(dst, src, n * width, kind, stream, what, sync);
         return;
     }
     uint8_t* d = static_cast<uint8_t*>(dst);
@@ -220,7 +255,7 @@ inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, si
         std::vector<uint8_t> tmp(chunk * width);
         for (size_t done = 0; done < n;) {
             const size_t m = std::min(chunk, n - done);
-            ck(cudaMemcpy(tmp.data(), s + done * width, m * width, cudaMemcpyDeviceToHost), what);
+            stream_copy_1d(tmp.data(), s + done * width, m * width, cudaMemcpyDeviceToHost, stream, what, true);
             for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * width, width);
             done += m;
         }
@@ -233,7 +268,7 @@ inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, si
         for (size_t done = 0; done < n;) {
             const size_t m = std::min(chunk, n - done);
             for (size_t i = 0; i < m; ++i) std::memcpy(tmp.data() + i * width, s + (done + i) * spitch, width);
-            ck(cudaMemcpy(d + done * width, tmp.data(), m * width, cudaMemcpyHostToDevice), what);
+            stream_copy_1d(d + done * width, tmp.data(), m * width, cudaMemcpyHostToDevice, stream, what, true);
             done += m;
         }
         return;
@@ -246,7 +281,7 @@ inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, si
         for (size_t done = 0; done < n;) {
             const size_t m = std::min(chunk, n - done);
             const size_t span = (m - 1) * spitch + width;
-            ck(cudaMemcpy(tmp.data(), s + done * spitch, span, cudaMemcpyDeviceToHost), what);
+            stream_copy_1d(tmp.data(), s + done * spitch, span, cudaMemcpyDeviceToHost, stream, what, true);
             for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * spitch, width);
             done += m;
         }
@@ -272,45 +307,48 @@ inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, si
                     const size_t fit = 1 + (avail - width) / dpitch;
                     const size_t m = std::min(fit, n - done);
                     if (m == 1) {
-                        ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+                        stream_copy_1d(cur, s + done * spitch, width, kind, stream, what, false);
                     } else {
-                        ck(cudaMemcpy2D(cur, dpitch, s + done * spitch, spitch, width, m, kind), what);
+                        stream_copy_2d(cur, dpitch, s + done * spitch, spitch, width, m, kind, stream, what, false);
                     }
                     done += m;
                     continue;
                 }
             }
-            ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+            stream_copy_1d(cur, s + done * spitch, width, kind, stream, what, false);
             ++done;
         }
+        if (sync && stream) ck(cudaStreamSynchronize(cs(stream)), what);
         return;
     }
 #endif
     for (size_t i = 0; i < n; ++i) {
-        ck(cudaMemcpy(d + i * dpitch, s + i * spitch, width, kind), what);
+        stream_copy_1d(d + i * dpitch, s + i * spitch, width, kind, stream, what, false);
     }
+    if (sync && stream) ck(cudaStreamSynchronize(cs(stream)), what);
 }
 
 // n rows of `width` bytes, dpitch apart at dst and spitch apart at src.
-// CUDA keeps native cudaMemcpy2D; HIP routes through copy_rows_2d_staged_1d to avoid ROCm/clr#301 (#554); Metal has
-// no cudaMemcpy2D and copies row-by-row if pitches differ.
+// CUDA keeps native cudaMemcpy2D[Async]; HIP routes through copy_rows_2d_staged_1d to avoid ROCm/clr#301 (#554);
+// Metal has no cudaMemcpy2D and copies row-by-row if pitches differ.
 inline void copy_rows_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
-                         cudaMemcpyKind kind, const char* what) {
+                         cudaMemcpyKind kind, const char* what, void* stream = nullptr, bool sync = true) {
     if (n == 0 || width == 0) return;
     if (dpitch == width && spitch == width) {
-        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        stream_copy_1d(dst, src, n * width, kind, stream, what, sync);
         return;
     }
 #if defined(STRATA_USE_HIP)
-    copy_rows_2d_staged_1d(dst, dpitch, src, spitch, width, n, kind, what);
+    copy_rows_2d_staged_1d(dst, dpitch, src, spitch, width, n, kind, what, size_t(8) << 20, stream, sync);
 #elif defined(STRATA_GPU_METAL)
     uint8_t* d = static_cast<uint8_t*>(dst);
     const uint8_t* s = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < n; ++i) {
-        ck(cudaMemcpy(d + i * dpitch, s + i * spitch, width, kind), what);
+        stream_copy_1d(d + i * dpitch, s + i * spitch, width, kind, stream, what, false);
     }
+    if (sync && stream) ck(cudaStreamSynchronize(cs(stream)), what);
 #else
-    ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
+    stream_copy_2d(dst, dpitch, src, spitch, width, n, kind, stream, what, sync);
 #endif
 }
 
@@ -319,7 +357,7 @@ inline size_t pad(size_t n) { return (n + 255) & ~size_t(255); }
 inline std::string blk(int il, const char* name) { return "blk." + std::to_string(il) + "." + name; }
 
 inline const float* fp(const Dev& d) { return (const float*) d.p; }
-inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
+#endif
 
 inline std::string shape_of(const TensorInfo& t) {
     std::string s = "[";
@@ -327,6 +365,7 @@ inline std::string shape_of(const TensorInfo& t) {
     return s + "] " + t.type_name();
 }
 
+#if !defined(STRATA_POLY_SHARDS_ONLY)
 // table's entry for `name`, or null
 template <size_t N> const Names* names_of(const Names (&table)[N], const char* name) {
     for (const Names& n : table)
@@ -349,6 +388,7 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
     }
     return out;
 }
+#endif
 
 /// Trim trailing singleton dimensions (e.g. [cols, rows, 1, 1] -> [cols, rows]) emitted by newer
 /// llama.cpp llama-quantize builds that serialize all 4 ggml ne[] slots (#841).
@@ -404,10 +444,13 @@ public:
                 }
             }
         }
-        for (const auto& f : files_)
+        released_ids_.resize(files_.size());
+        for (const auto& f : files_) {
+            total_bytes_ += f->file_size();
             for (const TensorInfo& t : f->tensors())
                 if (!where_.emplace(t.name, Where{normalize_tensor_shape(t), f.get()}).second)
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
+        }
     }
 
     const MetaValue* get(const std::string& key) const { return files_[0]->get(key); }
@@ -417,11 +460,63 @@ public:
         return it == where_.end() ? nullptr : &it->second.info;
     }
     const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
-    /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without tensors.
+    /// Release a non-primary shard (`idx > 0`) that contains exclusively tensor `name`
+    /// (e.g. a dedicated PLE table shard when `--ple-direct` opens its own unbuffered handle).
+    /// Preserves shard 0 metadata, `paths()` indices, `bytes()`, and `identity_spans()`.
+    /// Idempotent; returns true iff released.
+    bool release_single_tensor_shard(const std::string& name) {
+        const auto it = where_.find(name);
+        if (it == where_.end()) return false;
+        size_t idx = files_.size();
+        for (size_t i = 0; i < files_.size(); ++i) {
+            if (files_[i].get() == it->second.file) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == 0 || idx >= files_.size() || !files_[idx] || files_[idx]->tensors().size() != 1)
+            return false;
+        const GgufFile& g = *files_[idx];
+        const TensorInfo& t0 = g.tensors()[0];
+        const uint8_t* base = g.tensor_data(t0) - g.data_start() - t0.offset;
+        const size_t sz = (size_t) g.file_size();
+        const size_t edge = std::min<size_t>(sz, size_t(1) << 20);
+        ReleasedIdentity rid;
+        rid.size = g.file_size();
+        rid.head.assign(base, base + edge);
+        rid.tail.assign(base + (sz - edge), base + sz);
+        released_ids_[idx] = std::move(rid);
+        where_.erase(it);
+        files_[idx].reset();
+        return true;
+    }
+    /// Per-shard identity spans (size + first/last up to 1 MiB) in `paths()` order.
+    /// Preserves exact head/tail bytes even after `release_single_tensor_shard()` unmaps a shard.
+    std::vector<ModelShardIdentity> identity_spans() const {
+        std::vector<ModelShardIdentity> out;
+        out.reserve(files_.size());
+        for (size_t i = 0; i < files_.size(); ++i) {
+            const auto& f = files_[i];
+            if (f && !f->tensors().empty()) {
+                const TensorInfo& t = f->tensors()[0];
+                const uint8_t* base = f->tensor_data(t) - f->data_start() - t.offset;
+                const size_t sz = (size_t) f->file_size();
+                const size_t edge = std::min<size_t>(sz, size_t(1) << 20);
+                out.push_back({f->file_size(), base, base + (sz - edge), edge});
+            } else if (i < released_ids_.size() && released_ids_[i].size > 0) {
+                const ReleasedIdentity& rid = released_ids_[i];
+                out.push_back({rid.size, rid.head.data(), rid.tail.data(), rid.head.size()});
+            } else {
+                out.push_back({});
+            }
+        }
+        return out;
+    }
+    /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a released or tensorless file.
     std::vector<std::pair<const uint8_t*, size_t>> views() const {
         std::vector<std::pair<const uint8_t*, size_t>> out;
         for (const auto& f : files_) {
-            if (f->tensors().empty()) {
+            if (!f || f->tensors().empty()) {
                 out.emplace_back(nullptr, 0);
                 continue;
             }
@@ -441,11 +536,7 @@ public:
         return {-1, 0};
     }
     /// The files' bytes together.
-    uint64_t bytes() const {
-        uint64_t n = 0;
-        for (const auto& f : files_) n += f->file_size();
-        return n;
-    }
+    uint64_t bytes() const { return total_bytes_; }
     /// f(tensor) for every tensor of the model, in no order.
     template <class F>
     void each(F&& f) const {
@@ -466,9 +557,16 @@ private:
         TensorInfo info;
         const GgufFile* file;
     };
+    struct ReleasedIdentity {
+        uint64_t size = 0;
+        std::vector<uint8_t> head;
+        std::vector<uint8_t> tail;
+    };
     std::vector<std::unique_ptr<GgufFile>> files_;
     std::vector<std::string> paths_;
+    std::vector<ReleasedIdentity> released_ids_;
     std::unordered_map<std::string, Where> where_;
+    uint64_t total_bytes_ = 0;
 };
 
 }  // namespace strata::poly

@@ -6,6 +6,7 @@
 // engine/src/poly/ with 0-byte diff to upstream Strata core. Opt-out via STRATA_QSA_HIP_WMMA=0.
 #include "qwen4_kernels.hpp"
 #include "npu_xdna_linear.hpp"
+#include "poly_env.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -62,18 +63,14 @@ int qsa_hip_wmma_arch() {
 bool qsa_hip_wmma_on() {
     const int ov = g_qsa_hip_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_QSA_HIP_WMMA");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_QSA_HIP_WMMA", true, strata::poly::env::BoolParse::NonZeroFirst);
     return env_on;
 }
 
 bool qsa_hip_fast_fp16() {
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_QSA_HIP_FAST");
-        return v != nullptr && v[0] == '1';
-    }();
+    static const bool env_on =
+        strata::poly::env::env_flag_default("STRATA_QSA_HIP_FAST", false, strata::poly::env::BoolParse::OneFirst);
     return env_on;
 }
 
@@ -155,7 +152,8 @@ q4_qsa_score_wmma_kernel(const float* __restrict__ idx_q, const float* __restric
 #endif
     const int l16 = lane & 15;
     const int g = lane >> 4;
-    const int q0 = (int) blockIdx.y * kCTAQueries;
+    // Tile-first grid: concurrent query tiles share each key stripe in L2/MALL (0-ULP identical).
+    const int q0 = (int) blockIdx.x * kCTAQueries;
     const long long p0 = at ? at[0] : pos;
     const int q_end = min(q0 + kCTAQueries, rows);
     const long long hi_nv = (p0 + q_end) / idx_block;      // max valid blocks for any query in this CTA
@@ -227,7 +225,7 @@ q4_qsa_score_wmma_kernel(const float* __restrict__ idx_q, const float* __restric
     // Cooperative K-loader coordinates: 8 threads per key block x 4 float4s = 128 floats (512 B coalesced!).
     const int kb_ld = t >> 3;          // 0..31 (key block in 32-block chunk)
     const int d_ld = (t & 7) * 16;     // 0, 16, ..., 112 (16 floats = 4 x float4 per thread)
-    const int key_base = (int) blockIdx.x * (kScChunks * kScKT);
+    const int key_base = (int) blockIdx.y * (kScChunks * kScKT);
     const int key_end = min(key_base + kScChunks * kScKT, max_blocks);
 
     for (int c = 0; c < kScChunks; ++c) {
@@ -843,13 +841,13 @@ bool q4_qsa_score_hip(const float* idx_q, const float* idx_pool, float* score, i
     if ((reinterpret_cast<uintptr_t>(idx_q) & 15u) != 0 || (reinterpret_cast<uintptr_t>(idx_pool) & 15u) != 0)
         return false;
 
-    const unsigned gx = (unsigned) ((max_blocks + kScChunks * kScKT - 1) / (kScChunks * kScKT));
+    const unsigned gy = (unsigned) ((max_blocks + kScChunks * kScKT - 1) / (kScChunks * kScKT));
     if (idx_heads == 4) {
-        const unsigned gy = (unsigned) ((rows + 32 - 1) / 32);
+        const unsigned gx = (unsigned) ((rows + 32 - 1) / 32);
         q4_qsa_score_wmma_kernel<4><<<dim3(gx, gy), 256, 0, cs(stream)>>>(
             idx_q, idx_pool, score, score_stride, max_blocks, rows, idx_block, (long long) pos, at);
     } else {
-        const unsigned gy = (unsigned) ((rows + 16 - 1) / 16);
+        const unsigned gx = (unsigned) ((rows + 16 - 1) / 16);
         q4_qsa_score_wmma_kernel<8><<<dim3(gx, gy), 256, 0, cs(stream)>>>(
             idx_q, idx_pool, score, score_stride, max_blocks, rows, idx_block, (long long) pos, at);
     }
@@ -1765,7 +1763,7 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
 
 static bool qsa_hip_packed_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_HIP_QSA_PACKED");
         return !v || std::strcmp(v, "0") != 0;
     }();
     return on;

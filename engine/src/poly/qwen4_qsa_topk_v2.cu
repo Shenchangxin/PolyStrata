@@ -9,7 +9,8 @@
 // HIP, Metal, SYCL, and CUDA < SM70 safely fall back to the legacy q4_qsa_topk_seg_kernel.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
+#include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -548,12 +549,12 @@ bool qsa_topk_v2_enabled() noexcept {
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    const bool tier_default = cuda_detail::active_cuda_tier_defaults().cuda_qsa_topk_v2;
+    const bool tier_default = STRATA_CUDA_TIER_BOOL("cuda_qsa_topk_v2");
 #else
     const bool tier_default = false;
 #endif
-    const char* v = std::getenv("STRATA_POLY_QSA_TOPK_V2");
-    return cuda_detail::resolve_cuda_qsa_topk_v2_enabled((v && *v) ? v : nullptr, tier_default);
+    return cuda_detail::resolve_cuda_qsa_topk_v2_enabled(
+        strata::poly::env::env_nonempty_str("STRATA_POLY_QSA_TOPK_V2"), tier_default);
 }
 
 void q4_qsa_topk_v2_override(int mode) noexcept {
@@ -575,6 +576,13 @@ bool q4_qsa_topk_seg_v2(const float* score, int score_stride, int32_t* sel_ids, 
     launched("q4_qsa_topk_seg_v2");
     return true;
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_topk_v2_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_qsa_topk_seg_1024t_11b_kernel));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 

@@ -18,6 +18,7 @@ using strata::poly::kStreamWarmupMaxRounds;
 using strata::poly::parse_df2_conf_cut_env;
 using strata::poly::parse_stream_warmup_rounds_env;
 using strata::poly::resolve_df2_conf_cut_auto;
+using strata::poly::resolve_step_windows_df2_conf_cut;
 using strata::spec::DraftPolicy;
 
 namespace {
@@ -306,6 +307,61 @@ int main() {
               "resolve_df2_conf_cut_auto: 0 cores all_cached -> 0.0",
               resolve_df2_conf_cut_auto(0, true));
 
+        // Apple10 16..40 core tier (hardware-validated on 20-core M5 Pro) -> 0.35f; unmeasured tiers unchanged.
+        check(std::fabs(resolve_df2_conf_cut_auto(16, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 16 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(16, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 20 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(20, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(40, true, true) - 0.35f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 40 cores all_cached -> 0.35",
+              resolve_df2_conf_cut_auto(40, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(10, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 10 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(10, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(8, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 8 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(8, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(15, true, true) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 15 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(15, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, true, false) - 0.50f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: non-Apple10 20 cores all_cached stays 0.50",
+              resolve_df2_conf_cut_auto(20, true, false));
+        check(resolve_df2_conf_cut_auto(64, true, true) == 0.0f,
+              "resolve_df2_conf_cut_auto: Apple10 64 cores Ultra stays 0.0",
+              resolve_df2_conf_cut_auto(64, true, true));
+        check(std::fabs(resolve_df2_conf_cut_auto(20, false, true) - 0.55f) < 1e-6f,
+              "resolve_df2_conf_cut_auto: Apple10 20 cores streaming stays 0.55",
+              resolve_df2_conf_cut_auto(20, false, true));
+
+        // step_windows() opt-in STRATA_POLY_BATCH_DF2_CONF_CUT gating helper.
+        check(resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: opt-in off stays 0.0 even with engine_conf_cut",
+              resolve_step_windows_df2_conf_cut(false, false, false, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: opt-in on uses explicit engine_conf_cut",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.35f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: opt-in on with engine=0 falls back to auto",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.35f));
+        check(resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.0f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: opt-in on with engine=0 and auto=0 -> 0.0",
+              resolve_step_windows_df2_conf_cut(true, false, false, 0.0f, 0.0f));
+        check(resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: force_max suppresses conf_cut",
+              resolve_step_windows_df2_conf_cut(true, true, false, 0.35f, 0.50f));
+        check(resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f) == 0.0f,
+              "resolve_step_windows_df2_conf_cut: use_trees suppresses conf_cut",
+              resolve_step_windows_df2_conf_cut(true, false, true, 0.35f, 0.50f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, qnan, 0.35f) - 0.35f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: NaN engine_conf_cut falls back to auto",
+              resolve_step_windows_df2_conf_cut(true, false, false, qnan, 0.35f));
+        check(std::fabs(resolve_step_windows_df2_conf_cut(true, false, false, 1.5f, 0.35f) - 1.0f) < 1e-6f,
+              "resolve_step_windows_df2_conf_cut: >1 engine_conf_cut clamps to 1.0",
+              resolve_step_windows_df2_conf_cut(true, false, false, 1.5f, 0.35f));
+
         // Env parsing helper
         bool ok = false;
         check(parse_df2_conf_cut_env(nullptr, &ok) == 0.0f && ok, "parse_df2_conf_cut_env: nullptr -> off", ok);
@@ -547,6 +603,200 @@ int main() {
         check(last_k_on < last_k_off,
               "partial-cache warmup=4: choose_block adapts to steep learned verify curve vs blinded default",
               double(last_k_off - last_k_on));
+    }
+
+    // seed_one_ms() + opt-in flat_step1_prior_ (< 0.10 min_slope) Step-1 prior:
+    // - Default flat_step1_prior_ == false MUST keep legacy 0.25 * one_ even when default_min_slope == 0.02
+    //   (preserving CUDA sm120, M5 Pro, and all non-Ultra/non-Muse paths byte-identical to baseline).
+    // - With set_flat_step1_prior(true) and default_min_slope == 0.02, Step 1 uses 0.02 * one_ and
+    //   seed_one_ms() seeds ms_[1] cleanly without perturbing Gate counters.
+    {
+        struct ForceMaxGuard {
+            ~ForceMaxGuard() { Guesses::set_dcut_force_max_for_test(-1); }
+        } guard;
+        Guesses::set_dcut_force_max_for_test(0);
+
+        Guesses g_dense, g_low_slope_off, g_default;
+        DraftPolicy pol_dense{16}, pol_low_slope_off{16}, pol_default{16};
+        pol_dense.set_all_cached(true);
+        g_dense.set_default_min_slope(0.02);
+        g_dense.set_flat_step1_prior(true);
+        g_low_slope_off.set_default_min_slope(0.02);  // flat_step1_prior_ stays default false
+
+        g_dense.seed_one_ms(pol_dense, 29.0);
+        g_low_slope_off.seed_one_ms(pol_low_slope_off, 29.0);
+        g_default.seed_one_ms(pol_default, 29.0);
+        check(g_dense.gate.seen[0] == 0 && g_dense.gate.seen[1] == 0 && g_dense.gate.rounds == 0,
+              "seed_one_ms must not perturb Gate counters", double(g_dense.gate.seen[0] + g_dense.gate.seen[1]));
+        check(std::fabs(pol_dense.cost_ms(1) - 29.0) < 1e-6,
+              "seed_one_ms updates DraftPolicy 1-token cost", pol_dense.cost_ms(1));
+
+        // Invalid/non-finite seed values are ignored safely.
+        g_dense.seed_one_ms(pol_dense, 0.0);
+        g_dense.seed_one_ms(pol_dense, -5.0);
+        g_dense.seed_one_ms(pol_dense, std::numeric_limits<double>::quiet_NaN());
+        check(std::fabs(pol_dense.cost_ms(1) - 29.0) < 1e-6,
+              "seed_one_ms ignores non-positive / NaN inputs", pol_dense.cost_ms(1));
+
+        // soft_reset_for_request() must preserve flat_step1_prior_ just like default_min_slope_.
+        g_dense.soft_reset_for_request();
+
+        (void) g_dense.begin(true, pol_dense, true);
+        (void) g_low_slope_off.begin(true, pol_low_slope_off, true);
+        (void) g_default.begin(true, pol_default, true);
+        // Before any t >= 2 measurement:
+        // - g_dense (flat_step1_prior=true, min_slope=0.02): 29 + 0.02*29*15 = 37.7 ms
+        // - g_low_slope_off (flat_step1_prior=false, min_slope=0.02): legacy 29 + 0.25*29*15 = 137.75 ms
+        // - g_default (flat_step1_prior=false, min_slope=0.16): legacy 29 + 0.25*29*15 = 137.75 ms
+        const double est_dense_16 = g_dense.estimate_window_ms(16, 0.0);
+        const double est_low_off_16 = g_low_slope_off.estimate_window_ms(16, 0.0);
+        const double est_default_16 = g_default.estimate_window_ms(16, 0.0);
+        check(std::fabs(est_dense_16 - (29.0 + 0.02 * 29.0 * 15.0)) < 1e-6,
+              "flat_step1_prior=true + min_slope<0.10 uses min_slope * one_ before first window measurement", est_dense_16);
+        check(std::fabs(est_low_off_16 - (29.0 + 0.25 * 29.0 * 15.0)) < 1e-6,
+              "flat_step1_prior=false keeps legacy 0.25 * one_ even when min_slope=0.02", est_low_off_16);
+        check(std::fabs(est_default_16 - (29.0 + 0.25 * 29.0 * 15.0)) < 1e-6,
+              "default min_slope (0.16) preserves legacy 0.25 * one_ before first window measurement", est_default_16);
+
+        // On Step 1 with realistic Muse probabilities, dense model keeps deep window instead of chopping to ~4..7.
+        float p15[15];
+        for (int i = 0; i < 15; ++i) p15[i] = 0.85f;
+        const int k_dense = g_dense.choose_block(p15, 15, 2.5);
+        const int k_low_off = g_low_slope_off.choose_block(p15, 15, 2.5);
+        const int k_default = g_default.choose_block(p15, 15, 2.5);
+        check(k_dense >= 12 && k_dense > k_low_off && k_low_off == k_default,
+              "seeded dense model keeps deep Step-1 window while flat_step1_prior=false matches legacy",
+              double(k_dense - k_low_off));
+    }
+
+    // Linear wants()/takes() slope bounds:
+    // 1. Default-constructed Guesses keeps exact baseline (0.35, 0.20).
+    // 2. On a high-bandwidth low-slope machine (one=10.0 ms, ms[t]=10.0+0.45*(t-1), p=0.80),
+    //    baseline (0.35, 0.20) truncates at low depth whereas (0.08, 0.06) extends to deeper windows (5..7).
+    // 3. soft_reset_for_request() preserves (0.08, 0.06) and resets more_ to 0.08.
+    // 4. Invalid/out-of-range inputs fail closed to baseline (0.35, 0.20).
+    // 5. configure_priors(..., all_cached=false) forces baseline (0.35, 0.20).
+    {
+        Guesses g_def;
+        check(g_def.linear_unmeasured() == Guesses::kUnmeasured && g_def.linear_unmeasured() == 0.35,
+              "default Guesses linear_unmeasured is 0.35", g_def.linear_unmeasured());
+        check(g_def.linear_clamp_lo() == Guesses::kSlopeClampLo && g_def.linear_clamp_lo() == 0.20,
+              "default Guesses linear_clamp_lo is 0.20", g_def.linear_clamp_lo());
+
+        auto run_linear = [](Guesses& g, DraftPolicy& pol, int rounds, bool preseed_all) {
+            g.seed_one_ms(pol, 10.0);
+            if (preseed_all) {
+                for (int t = 1; t <= 8; ++t) {
+                    (void) g.begin(true, pol, /*at_once=*/true);
+                    g.end(t, 1, 10.0 + 0.45 * double(t - 1), false);
+                }
+            }
+            int last_nd = 0;
+            for (int r = 0; r < rounds; ++r) {
+                const bool ask = g.begin(true, pol, /*at_once=*/true);
+                int n_d = 0;
+                if (ask) {
+                    for (; n_d < 7 && g.wants(n_d); ++n_d) {
+                        if (!g.takes(n_d, 0.80, 0.0)) break;
+                    }
+                }
+                const int t = 1 + n_d;
+                const double ms = 10.0 + 0.45 * double(t - 1);
+                g.end(t, 1 + std::min(n_d, 3), ms, false);
+                last_nd = n_d;
+            }
+            return last_nd;
+        };
+
+        // Cold-start steady-state comparison (unmeasured prior + measured clamp).
+        Guesses g_base, g_low;
+        DraftPolicy pol_base{8}, pol_low{8};
+        g_low.set_linear_slope_bounds(0.08, 0.06);
+        check(std::fabs(g_low.linear_unmeasured() - 0.08) < 1e-12,
+              "set_linear_slope_bounds sets linear_unmeasured=0.08", g_low.linear_unmeasured());
+        check(std::fabs(g_low.linear_clamp_lo() - 0.06) < 1e-12,
+              "set_linear_slope_bounds sets linear_clamp_lo=0.06", g_low.linear_clamp_lo());
+
+        const int cold_base_r = run_linear(g_base, pol_base, 16, /*preseed_all=*/false);
+        const int cold_low_r = run_linear(g_low, pol_low, 16, /*preseed_all=*/false);
+        check(cold_base_r <= 3, "baseline (0.35, 0.20) truncates cold-start linear depth <= 3", cold_base_r);
+        check(cold_low_r >= 5 && cold_low_r <= 7,
+              "low slope bounds (0.08, 0.06) extend cold-start linear depth to 5..7", cold_low_r);
+        check(cold_low_r > cold_base_r + 1, "low slope bounds strictly deepen cold-start linear drafting",
+              double(cold_low_r - cold_base_r));
+
+        // Fully-measured curve comparison (verifies measured slope lower clamp 0.20 vs 0.06).
+        Guesses g_base_m, g_low_m;
+        DraftPolicy pol_base_m{8}, pol_low_m{8};
+        g_low_m.set_linear_slope_bounds(0.08, 0.06);
+        const int meas_base_r = run_linear(g_base_m, pol_base_m, 8, /*preseed_all=*/true);
+        const int meas_low_r = run_linear(g_low_m, pol_low_m, 8, /*preseed_all=*/true);
+        check(meas_base_r <= 3, "baseline 0.20 lower clamp truncates measured linear depth <= 3", meas_base_r);
+        check(meas_low_r >= 6 && meas_low_r <= 7,
+              "0.06 lower clamp extends measured linear depth to 6..7", meas_low_r);
+
+        // soft_reset_for_request() preserves (0.08, 0.06) and resets more_ to 0.08.
+        g_low.soft_reset_for_request();
+        check(std::fabs(g_low.linear_unmeasured() - 0.08) < 1e-12,
+              "soft_reset_for_request preserves linear_unmeasured=0.08", g_low.linear_unmeasured());
+        check(std::fabs(g_low.linear_clamp_lo() - 0.06) < 1e-12,
+              "soft_reset_for_request preserves linear_clamp_lo=0.06", g_low.linear_clamp_lo());
+        // Directly verify more_ was reset to 0.08 (not 0.35): with one_=10.0, p=0.15 gives
+        // sure*round_ms(1) = 1.5 > 1.0*0.08*10.0 = 0.8 (true), whereas 0.35 would give 1.5 <= 3.5 (false).
+        (void) g_low.begin(true, pol_low, /*at_once=*/true);
+        check(g_low.takes(0, 0.15, 0.0), "soft_reset_for_request resets more_ to unmeasured_=0.08", 0.15);
+
+        // Invalid / hostile inputs fail closed to baseline (0.35, 0.20).
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const double ninf = -std::numeric_limits<double>::infinity();
+        for (double bad : {0.0, -0.1, qnan, pinf, ninf, 0.95}) {
+            Guesses g_bad;
+            g_bad.set_linear_slope_bounds(0.08, 0.06);
+            g_bad.set_linear_slope_bounds(bad, bad);
+            check(g_bad.linear_unmeasured() == Guesses::kUnmeasured,
+                  "invalid unmeasured fails closed to 0.35", g_bad.linear_unmeasured());
+            check(g_bad.linear_clamp_lo() == Guesses::kSlopeClampLo,
+                  "invalid clamp_lo fails closed to 0.20", g_bad.linear_clamp_lo());
+        }
+        // Independent per-parameter validation: valid unmeasured with invalid clamp_lo and vice versa.
+        {
+            Guesses g_mix;
+            g_mix.set_linear_slope_bounds(0.08, 0.95);
+            check(std::fabs(g_mix.linear_unmeasured() - 0.08) < 1e-12 &&
+                      g_mix.linear_clamp_lo() == Guesses::kSlopeClampLo,
+                  "mixed valid unmeasured + invalid clamp_lo falls back per-field", g_mix.linear_clamp_lo());
+            g_mix.set_linear_slope_bounds(-0.1, 0.06);
+            check(g_mix.linear_unmeasured() == Guesses::kUnmeasured &&
+                      std::fabs(g_mix.linear_clamp_lo() - 0.06) < 1e-12,
+                  "mixed invalid unmeasured + valid clamp_lo falls back per-field", g_mix.linear_unmeasured());
+        }
+
+        // configure_priors(..., all_cached=false) forces baseline (0.35, 0.20), even after explicit override
+        // and measured rounds (refreshes per-round scratch more_ to 0.35 so takes() never sees stale 0.06).
+        {
+            Guesses g_cfg;
+            DraftPolicy pol_cfg{8};
+            g_cfg.set_linear_slope_bounds(0.08, 0.06);
+            (void) run_linear(g_cfg, pol_cfg, 8, /*preseed_all=*/true);
+            g_cfg.configure_priors(0.16, false, /*all_cached=*/false);
+            check(g_cfg.linear_unmeasured() == Guesses::kUnmeasured &&
+                      g_cfg.linear_clamp_lo() == Guesses::kSlopeClampLo,
+                  "configure_priors(all_cached=false) resets linear slope bounds to baseline (0.35, 0.20)",
+                  g_cfg.linear_unmeasured());
+            (void) g_cfg.begin(true, pol_cfg, /*at_once=*/true);
+            check(!g_cfg.takes(0, 0.15, 0.0),
+                  "configure_priors(all_cached=false) after measured rounds refreshes more_ to 0.35 (not stale 0.06)",
+                  0.15);
+#if !defined(STRATA_GPU_METAL)
+            g_cfg.set_linear_slope_bounds(0.08, 0.06);
+            g_cfg.configure_priors(0.16, false, /*all_cached=*/true);
+            check(g_cfg.linear_unmeasured() == Guesses::kUnmeasured &&
+                      g_cfg.linear_clamp_lo() == Guesses::kSlopeClampLo,
+                  "non-Metal configure_priors(all_cached=true) keeps baseline (0.35, 0.20)",
+                  g_cfg.linear_unmeasured());
+#endif
+        }
     }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;

@@ -448,7 +448,8 @@ kernel void df2_conv_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadg
     if (xq) df2_quant_block(acc, blk, b, H, xq, xd, lane);
 }
 
-// 256 threads (8 warps), caches up to 12 blocks/warp (supports H <= 3072 in registers).
+// 256 threads (8 warps), caches up to 12 blocks/warp in registers when nb <= 96 (H <= 3072),
+// and falls back to a 2-pass loop over `h` when nb > 96 (H > 3072, e.g. H = 6656).
 kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float red[8];
@@ -469,12 +470,45 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
     device float* xd = static_cast<device float*>(a.p[7]);
     device half* xh = static_cast<device half*>(a.p[8]);
 
-    float v[12];
-    float ss = 0.0f;
-    for (int j = 0; j < 12; ++j) {
-        const int blk = int(warp) + j * 8;
-        v[j] = 0.0f;
-        if (blk < nb) {
+    if (nb <= 96) {
+        float v[12];
+        float ss = 0.0f;
+        for (int j = 0; j < 12; ++j) {
+            const int blk = int(warp) + j * 8;
+            v[j] = 0.0f;
+            if (blk < nb) {
+                const int c = blk * 32 + int(lane);
+                float acc = 0.0f;
+                for (int o = 0; o < 2; ++o) {
+                    if (local_b - o < 0) continue;
+                    const float k = base[o * H + c] + dyn[ulong(b) * ulong(dyn_stride) + ulong(o * groups + c / group)];
+                    acc = fma(k, x[ulong(b - o) * ulong(H) + ulong(c)], acc);
+                }
+                const ulong idx = ulong(b) * ulong(H) + ulong(c);
+                const float val = h[idx] + acc;
+                h[idx] = val;
+                v[j] = val;
+                ss = fma(val, val, ss);
+            }
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) red[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
+        const float scale = rsqrt(tot / float(H) + eps);
+        for (int j = 0; j < 12; ++j) {
+            const int blk = int(warp) + j * 8;
+            if (blk < nb) {
+                const int c = blk * 32 + int(lane);
+                const float y = v[j] * scale * gamma[c];
+                if (xn) xn[ulong(b) * ulong(H) + ulong(c)] = y;
+                if (xh) xh[ulong(b) * ulong(H) + ulong(c)] = half(clamp(y, -65504.0f, 65504.0f));
+                if (xq) df2_quant_block(y, blk, b, H, xq, xd, lane);
+            }
+        }
+    } else {
+        float ss = 0.0f;
+        for (int blk = int(warp); blk < nb; blk += 8) {
             const int c = blk * 32 + int(lane);
             float acc = 0.0f;
             for (int o = 0; o < 2; ++o) {
@@ -485,29 +519,26 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
             const ulong idx = ulong(b) * ulong(H) + ulong(c);
             const float val = h[idx] + acc;
             h[idx] = val;
-            v[j] = val;
             ss = fma(val, val, ss);
         }
-    }
-    ss = simd_sum(ss);
-    if (lane == 0u) red[warp] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
-    const float scale = rsqrt(tot / float(H) + eps);
-    for (int j = 0; j < 12; ++j) {
-        const int blk = int(warp) + j * 8;
-        if (blk < nb) {
+        ss = simd_sum(ss);
+        if (lane == 0u) red[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
+        const float scale = rsqrt(tot / float(H) + eps);
+        for (int blk = int(warp); blk < nb; blk += 8) {
             const int c = blk * 32 + int(lane);
-            const float y = v[j] * scale * gamma[c];
-            if (xn) xn[ulong(b) * ulong(H) + ulong(c)] = y;
-            if (xh) xh[ulong(b) * ulong(H) + ulong(c)] = half(clamp(y, -65504.0f, 65504.0f));
+            const ulong idx = ulong(b) * ulong(H) + ulong(c);
+            const float y = h[idx] * scale * gamma[c];
+            if (xn) xn[idx] = y;
+            if (xh) xh[idx] = half(clamp(y, -65504.0f, 65504.0f));
             if (xq) df2_quant_block(y, blk, b, H, xq, xd, lane);
         }
     }
 }
 
 // Opt-in cross-chip float4/half4/char4 vectorized conv_rms_quant (STRATA_METAL_DF2_CONV_VEC=1, default OFF).
-// Dispatched when (H & 31) == 0, H <= 3072, group >= 4 power-of-two, (dyn_stride & 3) == 0,
+// Dispatched when (H & 31) == 0, H <= 8192, group >= 4 power-of-two, (dyn_stride & 3) == 0,
 // and aligned float4/half4/char4 pointers. Supports optional xn (FP32), xh (FP16), and xq+xd (planar Q8_0
 // via exact 8-lane sub-warp simd_shuffle_xor reduction).
 kernel void df2_conv_rms_quant_vec(constant Df2Args& a [[buffer(0)]], uint b_u [[threadgroup_position_in_grid]],
@@ -533,13 +564,60 @@ kernel void df2_conv_rms_quant_vec(constant Df2Args& a [[buffer(0)]], uint b_u [
     device float* xd = static_cast<device float*>(a.p[7]);
     device half* xh = static_cast<device half*>(a.p[8]);
 
-    float4 v[3];
-    float ss = 0.0f;
+    if (n4 <= 768) {
+        float4 v[3];
+        float ss = 0.0f;
 #pragma clang loop unroll(full)
-    for (int j = 0; j < 3; ++j) {
-        const int i4 = int(tid) + j * 256;
-        v[j] = float4(0.0f);
-        if (i4 < n4) {
+        for (int j = 0; j < 3; ++j) {
+            const int i4 = int(tid) + j * 256;
+            v[j] = float4(0.0f);
+            if (i4 < n4) {
+                const int gi = (i4 << 2) >> group_shift;
+                const ulong c4 = ulong(i4) * 4ul;
+                const float d0 = dyn[gi];
+                float4 acc = (*reinterpret_cast<device const float4*>(base + c4) + d0) *
+                             (*reinterpret_cast<device const float4*>(x + row_off + c4));
+                if (local_b > 0) {
+                    const float d1 = dyn[groups + gi];
+                    acc = fma(*reinterpret_cast<device const float4*>(base + ulong(H) + c4) + d1,
+                              *reinterpret_cast<device const float4*>(x + (row_off - ulong(H)) + c4), acc);
+                }
+                const float4 val = (*reinterpret_cast<device const float4*>(h + row_off + c4)) + acc;
+                *reinterpret_cast<device float4*>(h + row_off + c4) = val;
+                v[j] = val;
+                ss += dot(val, val);
+            }
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) red[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
+        const float scale = rsqrt(tot / float(H) + eps);
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 3; ++j) {
+            const int i4 = int(tid) + j * 256;
+            if (i4 < n4) {
+                const ulong c4 = ulong(i4) * 4ul;
+                const float4 g4 = *reinterpret_cast<device const float4*>(gamma + c4);
+                const float4 y = (v[j] * scale) * g4;
+                if (xn) *reinterpret_cast<device float4*>(xn + row_off + c4) = y;
+                if (xh) *reinterpret_cast<device half4*>(xh + row_off + c4) = half4(clamp(y, -65504.0f, 65504.0f));
+                if (xq) {
+                    float amax = max(max(fabs(y.x), fabs(y.y)), max(fabs(y.z), fabs(y.w)));
+                    amax = max(amax, simd_shuffle_xor(amax, 1u));
+                    amax = max(amax, simd_shuffle_xor(amax, 2u));
+                    amax = max(amax, simd_shuffle_xor(amax, 4u));
+                    const float d = amax / 127.0f;
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    const char4 q4 = char4(clamp(int4(rint(y * inv)), int4(-127), int4(127)));
+                    *reinterpret_cast<device char4*>(xq + row_off + c4) = q4;
+                    if ((lane & 7u) == 0u) xd[ulong(b) * ulong(H >> 5) + ulong(c4 >> 5)] = d;
+                }
+            }
+        }
+    } else {
+        float ss = 0.0f;
+        for (int i4 = int(tid); i4 < n4; i4 += 256) {
             const int gi = (i4 << 2) >> group_shift;
             const ulong c4 = ulong(i4) * 4ul;
             const float d0 = dyn[gi];
@@ -552,22 +630,18 @@ kernel void df2_conv_rms_quant_vec(constant Df2Args& a [[buffer(0)]], uint b_u [
             }
             const float4 val = (*reinterpret_cast<device const float4*>(h + row_off + c4)) + acc;
             *reinterpret_cast<device float4*>(h + row_off + c4) = val;
-            v[j] = val;
             ss += dot(val, val);
         }
-    }
-    ss = simd_sum(ss);
-    if (lane == 0u) red[warp] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
-    const float scale = rsqrt(tot / float(H) + eps);
-#pragma clang loop unroll(full)
-    for (int j = 0; j < 3; ++j) {
-        const int i4 = int(tid) + j * 256;
-        if (i4 < n4) {
+        ss = simd_sum(ss);
+        if (lane == 0u) red[warp] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
+        const float scale = rsqrt(tot / float(H) + eps);
+        for (int i4 = int(tid); i4 < n4; i4 += 256) {
             const ulong c4 = ulong(i4) * 4ul;
+            const float4 val = *reinterpret_cast<device const float4*>(h + row_off + c4);
             const float4 g4 = *reinterpret_cast<device const float4*>(gamma + c4);
-            const float4 y = (v[j] * scale) * g4;
+            const float4 y = (val * scale) * g4;
             if (xn) *reinterpret_cast<device float4*>(xn + row_off + c4) = y;
             if (xh) *reinterpret_cast<device half4*>(xh + row_off + c4) = half4(clamp(y, -65504.0f, 65504.0f));
             if (xq) {
@@ -894,7 +968,7 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
     const int ring_slots = a.n[0], window = a.n[1], n_heads = a.n[2], n_kv = a.n[3];
     const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6], n_spec = a.n[7];
     const int multi_slot = a.n[8];
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
 
     const int si = int(tg.z);
@@ -908,7 +982,9 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
     const int qi = row * 4 + sg;
-    const int qh = kvh * gqa + qt * 4 + sg;
+    const int g = qt * 4 + sg;
+    if (g >= gqa) return;
+    const int qh = kvh * gqa + g;
 
     const int s = static_cast<device const int*>(a.p[5])[si];
     const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
@@ -921,7 +997,8 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
 
     const int ring_id = multi_slot ? static_cast<device const int*>(a.p[11])[si] : 0;
     const ulong ring_kv_stride = ulong(n_kv) * ulong(ring_slots) * ulong(kHd);
-    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong part_q_stride = (n_blk > 8) ? 64ul : 32ul;
+    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * part_q_stride * 130ul;
 
     device const float* q = static_cast<device const float*>(a.p[0]);
     device const float* kring = static_cast<device const float*>(a.p[1]) + ulong(ring_id) * ring_kv_stride;
@@ -983,7 +1060,7 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
         ov = fma(float4(p), vv, ov * corr);
     }
 
-    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * part_q_stride + ulong(qi)) * 130ul;
     if (lane == 0u) {
         pbase[0] = m_i;
         pbase[1] = l_i;
@@ -1028,7 +1105,8 @@ kernel void df2_attn_part_f16(constant Df2Args& a [[buffer(0)]], uint3 tg [[thre
 
     const int ring_id = multi_slot ? static_cast<device const int*>(a.p[11])[si] : 0;
     const ulong ring_kv_stride = ulong(n_kv) * ulong(ring_slots) * ulong(kHd);
-    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong part_q_stride = (n_blk > 8) ? 64ul : 32ul;
+    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * part_q_stride * 130ul;
 
     device const float* q = static_cast<device const float*>(a.p[0]);
     device const half* kring = static_cast<device const half*>(a.p[1]) + ulong(ring_id) * ring_kv_stride;
@@ -1091,7 +1169,7 @@ kernel void df2_attn_part_f16(constant Df2Args& a [[buffer(0)]], uint3 tg [[thre
         ov = fma(float4(p), vv, ov * corr);
     }
 
-    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * part_q_stride + ulong(qi)) * 130ul;
     if (lane == 0u) {
         pbase[0] = m_i;
         pbase[1] = l_i;
@@ -1104,15 +1182,17 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
     const int window = a.n[0], n_heads = a.n[1], n_kv = a.n[2], q_tiles = a.n[3], n_blk = a.n[4];
     const uint grp = grp_xy.x;
     const int si = int(grp_xy.y);
-    const int tile_idx = int(grp >> 5u);
-    const int qi = int(grp & 31u);
+    const uint pq = (n_blk > 8) ? 64u : 32u;
+    const ulong part_q_stride = ulong(pq);
+    const int tile_idx = int(grp / pq);
+    const int qi = int(grp % pq);
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
     const int row = qi >> 2;
     const int g = qt * 4 + (qi & 3);
-    if (row >= n_blk) return;
+    if (row >= n_blk || g >= gqa) return;
     const int row_g = si * n_blk + row;
 
     const int s = static_cast<device const int*>(a.p[1])[si];
@@ -1121,7 +1201,7 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
     int active_chunks = (nkeys + kAttnChunk - 1) / kAttnChunk;
     active_chunks = clamp(active_chunks, 1, kMaxAttnChunks);
 
-    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * part_q_stride * 130ul;
     device const float* part = static_cast<device const float*>(a.p[0]) + ulong(si) * part_slot_stride;
     device float* ao_out = static_cast<device float*>(a.p[2]);
     device char* xq = static_cast<device char*>(a.p[3]);
@@ -1130,11 +1210,11 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
 
     float M = -INFINITY;
     for (int c = 0; c < active_chunks; ++c) {
-        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul]);
+        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * part_q_stride + ulong(qi)) * 130ul]);
     }
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < active_chunks; ++c) {
-        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * part_q_stride + ulong(qi)) * 130ul;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : exp(mc - M);
         L += p[1] * w;
@@ -1176,7 +1256,7 @@ struct Df2AttnBatchArgs {
 static_assert(sizeof(Df2AttnBatchArgs) == 1640, "Df2AttnBatchArgs size mismatch");
 
 kernel void df2_attn_part_batch_f16(constant Df2AttnBatchArgs& a [[buffer(0)]],
-                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint3 tg [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half4 s_k[8][32];
     threadgroup half4 s_v[8][32];
@@ -1200,7 +1280,7 @@ kernel void df2_attn_part_batch_f16(constant Df2AttnBatchArgs& a [[buffer(0)]],
 
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
-    const int row = sg;
+    const int row = int(tg.z) * 8 + sg;
     const bool row_active = (row < n_blk);
 
     device const int* meta = static_cast<device const int*>(a.meta);
@@ -1339,9 +1419,10 @@ kernel void df2_attn_part_batch_f16(constant Df2AttnBatchArgs& a [[buffer(0)]],
             }
         }
 
-        const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+        const ulong pq = (n_blk > 8) ? 64ul : 32ul;
+        const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * pq * 130ul;
         device float* part_req = static_cast<device float*>(a.part) + ulong(req) * part_per_req;
-        const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul;
+        const ulong chunk_tile_base = (ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * pq;
 #pragma clang loop unroll(full)
         for (int g = 0; g < 4; ++g) {
             const int qi = row * 4 + g;
@@ -1379,7 +1460,8 @@ kernel void df2_attn_merge_batch_f16(constant Df2Args& a [[buffer(0)]],
     int active_chunks = (nkeys + kAttnChunk - 1) / kAttnChunk;
     active_chunks = clamp(active_chunks, 1, kMaxAttnChunks);
 
-    const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+    const ulong pq = (n_blk > 8) ? 64ul : 32ul;
+    const ulong part_per_req = ulong(kMaxAttnChunks) * ulong(n_tiles) * pq * 130ul;
     device const float* part = static_cast<device const float*>(a.p[0]) + ulong(req) * part_per_req;
     device float* ao_out = static_cast<device float*>(a.p[2]);
     device char* xq = static_cast<device char*>(a.p[3]);
@@ -1388,11 +1470,11 @@ kernel void df2_attn_merge_batch_f16(constant Df2Args& a [[buffer(0)]],
 
     float M = -INFINITY;
     for (int c = 0; c < active_chunks; ++c) {
-        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul]);
+        M = max(M, part[((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * pq + ulong(qi)) * 130ul]);
     }
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < active_chunks; ++c) {
-        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+        device const float* p = part + ((ulong(c) * ulong(n_tiles) + ulong(tile_idx)) * pq + ulong(qi)) * 130ul;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : exp(mc - M);
         L += p[1] * w;
@@ -2150,6 +2232,126 @@ kernel void df2_gemm_q4_mma32(constant Df2Args& a [[buffer(0)]], uint grp [[thre
     }
 }
 
+// 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for planar Q4_0 with RT=2 (9..16 cols):
+// 1..3 fused segments, n_in % 256 == 0, every segment n_out % 8 == 0, 128 threads = 4 SIMD groups = 32 rows/TG.
+// Zero threadgroup weight staging: unpacks each Q4_0 weight block once into registers and reuses across both 8-col tiles.
+kernel void df2_gemm_q4_mma32_r16(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half  sx[16][264];
+    threadgroup float sdx[8][16];
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint byte_off = ((fn >> 1u) & 1u) * 8u;
+    const uint shift = (fn & 4u);
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm_base = ((k4 & 1u) << 4u) | (k4 & 6u);
+
+    const int total_rows = a.n[7];
+    const int n_in = a.n[8], ncols = a.n[9];
+    const int nb32 = n_in >> 5;
+    const int nb256 = n_in >> 8;
+
+    device const char* xq = static_cast<device const char*>(a.p[9]);
+    device const float* xd = static_cast<device const float*>(a.p[10]);
+
+    const int tile_row_g = (int(grp) * 4 + int(sg)) * 8;
+    const bool valid_tile = (tile_row_g < total_rows);
+    device const uchar* wq_row = nullptr;
+    device const half* wd_row = nullptr;
+    device float* y_out = nullptr;
+    int n_out = 0;
+    int local_row0 = 0;
+    if (valid_tile) {
+        const int seg = df2_pick_seg(a, tile_row_g);
+        n_out = a.n[seg * 2];
+        local_row0 = tile_row_g - a.n[seg * 2 + 1];
+        const int lrow = local_row0 + int(fm);
+        wq_row = static_cast<device const uchar*>(a.p[seg * 3 + 0]) + ulong(lrow) * ulong(n_in >> 1);
+        wd_row = static_cast<device const half*>(a.p[seg * 3 + 1]) + ulong(lrow) * ulong(nb32);
+        y_out = static_cast<device float*>(a.p[seg * 3 + 2]);
+    }
+
+    for (uint t = uint(ncols); t < 16u; ++t) {
+        for (uint k = tid; k < 256u; k += 128u) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc00 = 0.0f, acc01 = 0.0f;
+    float acc10 = 0.0f, acc11 = 0.0f;
+    const uint total_blks = uint(ncols) * 8u;
+
+    for (int ib = 0; ib < nb256; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += 16u) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            const int blk = ib * 8 + int(sub);
+            const char4 q4 = *reinterpret_cast<device const char4*>(
+                xq + ulong(t) * ulong(n_in) + ulong(blk) * 32ul + ulong(k4) * 4ul);
+            const uint sb = sub * 32u + perm_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = xd[ulong(t) * ulong(nb32) + ulong(blk)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_tile) {
+#pragma clang loop unroll(full)
+            for (int sub = 0; sub < 8; ++sub) {
+                const uint kbase = uint(sub * 32);
+                const int blk = ib * 8 + sub;
+                simdgroup_half8x8 B0, B1, B2, B3;
+                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                const float dx00 = sdx[sub][fn], dx01 = sdx[sub][fn + 1u];
+                const uint2 wu = *reinterpret_cast<device const uint2*>(
+                    wq_row + ulong(blk) * 16ul + ulong(byte_off));
+                const float dw = float(wd_row[blk]);
+                const uint2 nib = (wu >> shift) & 0x0F0F0F0Fu;
+                const half4 h0 = half4(as_type<uchar4>(nib.x)) - half4(8.0h);
+                const half4 h1 = half4(as_type<uchar4>(nib.y)) - half4(8.0h);
+                simdgroup_half8x8 A0, A1, A2, A3;
+                df2_set_sg_h2(A0, h0.xy); df2_set_sg_h2(A1, h0.zw);
+                df2_set_sg_h2(A2, h1.xy); df2_set_sg_h2(A3, h1.zw);
+                simdgroup_float8x8 C;
+                simdgroup_multiply(C, A0, B0);
+                simdgroup_multiply_accumulate(C, A1, B1, C);
+                simdgroup_multiply_accumulate(C, A2, B2, C);
+                simdgroup_multiply_accumulate(C, A3, B3, C);
+                acc00 = fma(dw * dx00, C.thread_elements()[0], acc00);
+                acc01 = fma(dw * dx01, C.thread_elements()[1], acc01);
+
+                simdgroup_load(B0, &sx[8][kbase + 0u],  264, ulong2(0, 0), true);
+                simdgroup_load(B1, &sx[8][kbase + 8u],  264, ulong2(0, 0), true);
+                simdgroup_load(B2, &sx[8][kbase + 16u], 264, ulong2(0, 0), true);
+                simdgroup_load(B3, &sx[8][kbase + 24u], 264, ulong2(0, 0), true);
+                const float dx10 = sdx[sub][8u + fn], dx11 = sdx[sub][8u + fn + 1u];
+                simdgroup_multiply(C, A0, B0);
+                simdgroup_multiply_accumulate(C, A1, B1, C);
+                simdgroup_multiply_accumulate(C, A2, B2, C);
+                simdgroup_multiply_accumulate(C, A3, B3, C);
+                acc10 = fma(dw * dx10, C.thread_elements()[0], acc10);
+                acc11 = fma(dw * dx11, C.thread_elements()[1], acc11);
+            }
+        }
+        if (ib + 1 < nb256) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_tile) {
+        const int lrow = local_row0 + int(fm);
+        if (lrow < n_out) {
+            if (int(fn) < ncols)           y_out[ulong(fn) * ulong(n_out) + ulong(lrow)] = acc00;
+            if (int(fn + 1u) < ncols)      y_out[ulong(fn + 1u) * ulong(n_out) + ulong(lrow)] = acc01;
+            if (int(8u + fn) < ncols)      y_out[ulong(8u + fn) * ulong(n_out) + ulong(lrow)] = acc10;
+            if (int(8u + fn + 1u) < ncols) y_out[ulong(8u + fn + 1u) * ulong(n_out) + ulong(lrow)] = acc11;
+        }
+    }
+}
+
 // 32x64 tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA GEMM for multi-column Q4_0 context prefill
 // (1..3 fused segments, arbitrary ncols >= 1, n_in % 64 == 0, 128 threads = 2x2 SIMD groups).
 // Unpacks 32x64 Q4_0 weights (1 uint2/thread -> 8 low + 8 high nibbles) and loads 64x64 activations (2 uint4/thread)
@@ -2674,6 +2876,181 @@ kernel void df2_topk_part_vec4(constant Df2Args& a [[buffer(0)]], uint2 tg [[thr
     }
 }
 
+// 2-segment contiguous-offset float4 Top-16 partition kernel (blocks 0..62 scan seg0 [0, n0),
+// block 63 scans seg1 [0, n1) with global token ID offset v_tail). Emits global token IDs directly
+// into cidx[rows, 64, kTopK] so df2_topk_merge_b64 runs unchanged with dvocab == nullptr.
+kernel void df2_topk_part_vec4_2seg(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float wv[8];
+    alignas(16) threadgroup int wi[8], wt[8];
+
+    constexpr int kHeadBlks = kTopBlocksVec4 - 1;
+    const int row = int(tg.x);
+    const int blk = int(tg.y);
+    const bool is_seg0 = (blk < kHeadBlks);
+    const int n = is_seg0 ? a.n[0] : a.n[1];
+    const int cs = ((n + kHeadBlks - 1) / kHeadBlks + 3) & ~3;
+    const int c0 = is_seg0 ? (blk * cs) : 0;
+    const int c1 = is_seg0 ? min(c0 + cs, n) : n;
+    const int id_off = is_seg0 ? 0 : a.n[2];
+    const int base_phase = (is_seg0 ? a.n[3] : a.n[4]) & 3;
+
+    const ulong row_el = ulong(row) * ulong(n);
+    device const float* lrow = static_cast<device const float*>(is_seg0 ? a.p[0] : a.p[3]) + row_el;
+    device float* cval = static_cast<device float*>(a.p[1]);
+    device int* cidx = static_cast<device int*>(a.p[2]);
+
+    // Shift window start down by 0..3 floats so (seg_base + row_el + i_base) is 16-byte aligned.
+    const int pad = (int((row_el + ulong(c0)) & 3ul) + base_phase) & 3;
+    const int i_base = c0 - pad;
+
+    if (c1 - i_base <= 4096) {
+        const int i0 = i_base + int(tid) * 4;
+        const int i1 = i0 + 1024;
+        const int i2 = i0 + 2048;
+        const int i3 = i0 + 3072;
+        const float4 v0 = df2_ld_f4_clipped(lrow, i0, c0, c1);
+        const float4 v1 = df2_ld_f4_clipped(lrow, i1, c0, c1);
+        const float4 v2 = df2_ld_f4_clipped(lrow, i2, c0, c1);
+        const float4 v3 = df2_ld_f4_clipped(lrow, i3, c0, c1);
+
+        uint16_t used = 0u;
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        uint bslot = 0u;
+
+#define DF2_TK_CHK(S, V, I)                                                             \
+    do {                                                                                \
+        if ((used & uint16_t(1u << (S))) == 0u) {                                       \
+            const float _v = (V);                                                       \
+            const int _i = (I);                                                         \
+            if (_v > -INFINITY && df2_better(_v, _i, bv, bi)) {                         \
+                bv = _v;                                                                \
+                bi = _i;                                                                \
+                bslot = (S);                                                            \
+            }                                                                           \
+        }                                                                               \
+    } while (0)
+#define DF2_TK_PICK_P()                                                                 \
+    do {                                                                                \
+        bv = -INFINITY;                                                                 \
+        bi = 0x7fffffff;                                                                \
+        bslot = 0u;                                                                     \
+        DF2_TK_CHK(0, v0.x, i0);     DF2_TK_CHK(1, v0.y, i0 + 1);                       \
+        DF2_TK_CHK(2, v0.z, i0 + 2); DF2_TK_CHK(3, v0.w, i0 + 3);                       \
+        DF2_TK_CHK(4, v1.x, i1);     DF2_TK_CHK(5, v1.y, i1 + 1);                       \
+        DF2_TK_CHK(6, v1.z, i1 + 2); DF2_TK_CHK(7, v1.w, i1 + 3);                       \
+        DF2_TK_CHK(8, v2.x, i2);     DF2_TK_CHK(9, v2.y, i2 + 1);                       \
+        DF2_TK_CHK(10, v2.z, i2 + 2); DF2_TK_CHK(11, v2.w, i2 + 3);                     \
+        DF2_TK_CHK(12, v3.x, i3);    DF2_TK_CHK(13, v3.y, i3 + 1);                      \
+        DF2_TK_CHK(14, v3.z, i3 + 2); DF2_TK_CHK(15, v3.w, i3 + 3);                     \
+    } while (0)
+
+        DF2_TK_PICK_P();
+        for (int k = 0; k < kTopK; ++k) {
+            const float wm = simd_max(bv);
+            const int wi_m = simd_min((bv == wm) ? bi : 0x7fffffff);
+            const int wt_m = simd_min((bv == wm && bi == wi_m) ? int(tid) : 0x7fffffff);
+            const float wv_exact = simd_shuffle(bv, ushort(wt_m & 31));
+            if (lane == 0u) {
+                wv[sg] = wv_exact;
+                wi[sg] = wi_m;
+                wt[sg] = wt_m;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float gv = wv[0];
+            int gi = wi[0], gw = wt[0];
+            for (int w = 1; w < 8; ++w) {
+                if (df2_better(wv[w], wi[w], gv, gi)) {
+                    gv = wv[w];
+                    gi = wi[w];
+                    gw = wt[w];
+                }
+            }
+            if (tid == 0u) {
+                const ulong o = (ulong(row) * ulong(kTopBlocksVec4) + ulong(blk)) * ulong(kTopK) + ulong(k);
+                cval[o] = gv;
+                cidx[o] = (gv == -INFINITY) ? -1 : (gi + id_off);
+            }
+            if (int(tid) == gw && gv > -INFINITY) {
+                used |= uint16_t(1u << bslot);
+                DF2_TK_PICK_P();
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#undef DF2_TK_PICK_P
+#undef DF2_TK_CHK
+        return;
+    }
+
+    // Streaming aligned float4 fallback when a segment slice exceeds 4096 elements per block.
+    float lv[kTopK];
+    int li[kTopK];
+    for (int j = 0; j < kTopK; ++j) {
+        lv[j] = -INFINITY;
+        li[j] = 0x7fffffff;
+    }
+    for (int base = i_base + int(tid) * 4; base < c1; base += 1024) {
+        const float4 v4 = df2_ld_f4_clipped(lrow, base, c0, c1);
+        const float vs[4] = {v4.x, v4.y, v4.z, v4.w};
+        for (int s = 0; s < 4; ++s) {
+            float v = vs[s];
+            int id = base + s;
+            if (!(v > -INFINITY) || !df2_better(v, id, lv[kTopK - 1], li[kTopK - 1])) continue;
+            for (int j = 0; j < kTopK; ++j) {
+                if (df2_better(v, id, lv[j], li[j])) {
+                    const float tv = lv[j];
+                    const int ti = li[j];
+                    lv[j] = v;
+                    li[j] = id;
+                    v = tv;
+                    id = ti;
+                }
+            }
+        }
+    }
+    for (int k = 0; k < kTopK; ++k) {
+        float v = lv[0];
+        int id = li[0], who = int(tid);
+        df2_topk_step3(v, id, who, 16);
+        df2_topk_step3(v, id, who, 8);
+        df2_topk_step3(v, id, who, 4);
+        df2_topk_step3(v, id, who, 2);
+        df2_topk_step3(v, id, who, 1);
+        if (lane == 0u) {
+            wv[sg] = v;
+            wi[sg] = id;
+            wt[sg] = who;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = wv[0];
+        int bi = wi[0], bw = wt[0];
+        for (int w = 1; w < 8; ++w) {
+            if (df2_better(wv[w], wi[w], bv, bi)) {
+                bv = wv[w];
+                bi = wi[w];
+                bw = wt[w];
+            }
+        }
+        if (tid == 0u) {
+            const ulong o = (ulong(row) * ulong(kTopBlocksVec4) + ulong(blk)) * ulong(kTopK) + ulong(k);
+            cval[o] = bv;
+            cidx[o] = (bv == -INFINITY) ? -1 : (bi + id_off);
+        }
+        if (int(tid) == bw) {
+            for (int j = 0; j < kTopK - 1; ++j) {
+                lv[j] = lv[j + 1];
+                li[j] = li[j + 1];
+            }
+            lv[kTopK - 1] = -INFINITY;
+            li[kTopK - 1] = 0x7fffffff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Opt-in register-only float4/int4 Top-16 merge for kTopBlocksVec4 == 64 (NC = 1024, 96 B TGSM <= 10 KiB).
 // Supports optional idx_map (remapped draft vocab) and bit-exact tie-break against df2_topk_merge.
 kernel void df2_topk_merge_b64(constant Df2Args& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
@@ -2854,8 +3231,9 @@ kernel void df2_select_kernel(constant Df2Args& a [[buffer(0)]], uint slot [[thr
     device const ushort* pred_cb = static_cast<device const ushort*>(a.p[3]);
     device const ushort* succ_cb = static_cast<device const ushort*>(a.p[4]);
     device const int* anchor_tok = static_cast<device const int*>(a.p[5]) + ulong(slot);
-    device int* out_tok = static_cast<device int*>(a.p[6]) + ulong(slot) * 8ul;
-    device float* out_prob = static_cast<device float*>(a.p[7]) + ulong(slot) * 8ul;
+    const ulong out_stride = (rows > 8) ? 16ul : 8ul;
+    device int* out_tok = static_cast<device int*>(a.p[6]) + ulong(slot) * out_stride;
+    device float* out_prob = static_cast<device float*>(a.p[7]) + ulong(slot) * out_stride;
     device const int* draw_meta = static_cast<device const int*>(a.p[8]);
     device int* out_q_ids = static_cast<device int*>(a.p[9]);
     device float* out_q_p = static_cast<device float*>(a.p[10]);
@@ -3387,11 +3765,11 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
     const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f &&
+    const bool use_tree = (rows >= 2 && rows <= 15 && target_nodes >= 2 && tree_temp > 0.0f &&
                            (max_width >= 2 || raw_w0 >= 2) && draw_temp <= 0.0f);
 
     if (!use_tree) {
-        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
+        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 15);
         if (tid == 0u) {
             int anc = *anchor_tok;
             if (anc < 0 || long(anc) >= vocab_size) anc = 0;
@@ -3820,10 +4198,10 @@ kernel void df2_select_tree16_fast_kernel(constant Df2Args& a [[buffer(0)]],
 
     const uint w = tid >> 5u, lane = tid & 31u;
     const float draw_temp = draw_meta ? as_type<float>(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
+    const bool use_tree = (rows >= 2 && rows <= 15 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
 
     if (!use_tree) {
-        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
+        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 15);
         if (tid == 0u) {
             int anc = *anchor_tok;
             if (anc < 0 || long(anc) >= vocab_size) anc = 0;
@@ -4099,6 +4477,7 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
 
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1];
+    const int has_draw_meta = a.n[2];
     const float out_mult = a.f[0], softcap = a.f[1];
     const ulong r_idx = ulong(req);
 
@@ -4111,6 +4490,15 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
     device int* out_base = static_cast<device int*>(a.p[6]) + r_idx * 32ul;
     device int* out_tok = out_base;
     device float* out_prob = reinterpret_cast<device float*>(out_base) + 16ul;
+    device const int* req_draw_meta = (has_draw_meta != 0 && a.p[7])
+        ? (static_cast<device const int*>(a.p[7]) + r_idx * 8ul)
+        : nullptr;
+    device int* req_q_ids = (has_draw_meta != 0 && a.p[8])
+        ? (static_cast<device int*>(a.p[8]) + r_idx * ulong(rows) * ulong(kTopK))
+        : nullptr;
+    device float* req_q_p = (has_draw_meta != 0 && a.p[9])
+        ? (static_cast<device float*>(a.p[9]) + r_idx * ulong(rows) * ulong(kTopK))
+        : nullptr;
 
     const uint w = tid >> 5u, lane = tid & 31u;
     if (tid == 0u) {
@@ -4167,7 +4555,12 @@ kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],
             }
             float z = 0.0f;
             for (int j = 0; j < kTopK; ++j) z += (sc[j] == -INFINITY) ? 0.0f : exp(sc[j] - bv);
-            out_tok[i] = tok[i * kTopK + bj];
+            const float draw_temp = (has_draw_meta != 0 && req_draw_meta) ? as_type<float>(req_draw_meta[0]) : 0.0f;
+            int pick = bj;
+            if (draw_temp > 0.0f) {
+                pick = df2_stochastic_pick(i, bj, bv, draw_temp, sc, tok, req_draw_meta, req_q_ids, req_q_p);
+            }
+            out_tok[i] = tok[i * kTopK + pick];
             out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
             prev = (out_tok[i] >= 0 && long(out_tok[i]) < vocab_size) ? out_tok[i] : 0;
         }
@@ -4523,4 +4916,51 @@ kernel void df2_gather_taps_rows(constant Df2Args& a [[buffer(0)]],
     device float* dst = static_cast<device float*>(a.p[2]);
     const int src_row = row_map[r];
     dst[ulong(r) * ulong(tap_n) + ulong(i)] = src[ulong(src_row) * ulong(tap_n) + ulong(i)];
+}
+
+// GPU greedy window accept + 64-int DFlash2 meta staging for block_size > 8 (meta_half = 16).
+// Keeps qwen4_ple_mtp's 32-int q4_df2_eval_accept path byte-identical for Qwen4 (block_size <= 8).
+kernel void df2_eval_accept_b16(constant Df2Args& a [[buffer(0)]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    device const int* picks_raw = static_cast<device const int*>(a.p[0]);  // Likeliest: {int32 token, float prob}
+    device const int* win_tok = static_cast<device const int*>(a.p[1]);
+    device int* meta = static_cast<device int*>(a.p[2]);
+    device int* acc_out = static_cast<device int*>(a.p[3]);
+
+    const int t = a.n[0];
+    const int pos0 = a.n[1];
+    const int epoch = a.n[2];
+    const int mask_tok = a.n[3];
+    constexpr int mh = 16;
+    constexpr int blk_off = mh;
+    constexpr int anc_off = 2 * mh;
+    constexpr int tok_off = 2 * mh + 8;
+    constexpr int total_ints = 64;
+
+    int right = 0;
+    while (right < t - 1 && picks_raw[right * 2] == win_tok[right + 1]) {
+        ++right;
+    }
+    const int n_acc = right + 1;
+    const int next_s = pos0 + n_acc;
+    const int anchor = picks_raw[right * 2];
+
+    for (int i = 0; i < mh; ++i) meta[i] = (i < n_acc) ? (pos0 + i) : -1;
+    for (int i = 0; i < mh; ++i) meta[blk_off + i] = next_s + i;
+    meta[anc_off + 0] = anchor;
+    meta[anc_off + 1] = next_s;
+    meta[anc_off + 2] = epoch;
+    meta[anc_off + 3] = 0;
+    meta[anc_off + 4] = 0;
+    meta[anc_off + 5] = 0;
+    meta[anc_off + 6] = 0;
+    meta[anc_off + 7] = 0;
+    meta[tok_off + 0] = anchor;
+    for (int i = 1; i < mh; ++i) meta[tok_off + i] = mask_tok;
+    for (int i = tok_off + mh; i < total_ints; ++i) meta[i] = 0;
+    if (acc_out) {
+        acc_out[0] = right;
+        acc_out[1] = anchor;
+    }
 }

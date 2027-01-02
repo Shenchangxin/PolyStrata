@@ -1,9 +1,22 @@
 #include "strata/poly/kernels.hpp"
+#include "attention_g3.hpp"
+#include "attn_q8_mpp.hpp"
+#include "attn_q8_mpp_msl.hpp"
+#include "attn_nvfp4_mpp_msl.hpp"
+#include "muse_attn_q8_v3_msl.hpp"
+#include "muse_attn_q8_v4_msl.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "poly_env.hpp"
 #include "poly_prof.hpp"
+#include "quantized.hpp"
+
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -36,10 +49,116 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
     const size_t sizes[4]={4ULL*size_t(n)*size_t(rows),0,0,at?16ULL*size_t(rows):0};
     run("poly_store",a,s,{uint32_t((uint64_t(n)*rows+31)/32),1,1},{a.p,4,true,nullptr,modes,sizes});
 }
+constexpr size_t kAttnSplitFloats=size_t(4)<<20;
+void* attn_split_scratch() {
+    static void* const scratch=[]() -> void* {
+        void* p=nullptr;
+        if(gpu::malloc_device_raw(&p,kAttnSplitFloats*4)!=gpu::kSuccess) {
+            (void)gpu::get_last_error();
+            return nullptr;
+        }
+        return p;
+    }();
+    return scratch;
+}
+std::atomic<int> g_attn128_f16_fast_override{-1};
+std::atomic<int> g_attn128_g3_override{-1};
+void run_attn128_g3(const float* q,const uint16_t* k,const uint16_t* v,Kvq8 kq,Kvq8 vq,int64_t pos,int rows,
+                    float* out,int heads,int kv,float scale,int window,int ring,bool whole,const long long* at,
+                    int room,int sink_len,float* ml_out,void* s) {
+    const bool is_q8=(kq.codes!=nullptr && kq.scales!=nullptr && vq.codes!=nullptr && vq.scales!=nullptr);
+    const uint16_t* k_ptr=is_q8?nullptr:k;
+    const uint16_t* v_ptr=is_q8?nullptr:v;
+    const int8_t* kc_ptr=is_q8?kq.codes:nullptr;
+    const uint16_t* ks_ptr=is_q8?kq.scales:nullptr;
+    const int8_t* vc_ptr=is_q8?vq.codes:nullptr;
+    const uint16_t* vs_ptr=is_q8?vq.scales:nullptr;
+    const int per=heads/kv;
+    const int eff_sink=std::max(sink_len,0);
+    Args a;
+    a.p[0]=q;a.p[1]=k_ptr;a.p[2]=v_ptr;a.p[3]=out;a.p[4]=at;
+    a.p[5]=kc_ptr;a.p[6]=ks_ptr;a.p[7]=vc_ptr;a.p[8]=vs_ptr;a.p[10]=ml_out;
+    a.dim=128;a.heads=heads;a.kv=kv;a.pos=pos;a.rows=rows;a.scale=scale;
+    a.window=window;a.ring=ring;a.whole=whole;a.pfx_len=eff_sink;
+
+    int64_t keys=std::max<int64_t>(0,at?std::max<int64_t>(room,rows):(pos+rows));
+    if(window>0) keys=std::min<int64_t>(keys,int64_t(window)+int64_t(eff_sink)+rows);
+
+    const char* kname=nullptr;
+    const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
+    int max_splits=8;
+    int64_t key_splits=1;
+    size_t shared=0;
+    if(rows==1) {
+        kname=is_q8?"poly_attention_128_q8_g3_k4":"poly_attention_128_f16_g3_k4";
+        max_splits=std::clamp((cores*8+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+127)/128:1;
+        shared=(size_t(4)*size_t(per)*130u*4u+31u)/16u*16u;
+    } else if(rows==2) {
+        kname=is_q8?"poly_attention_128_q8_r2g3_k4":"poly_attention_128_f16_r2g3_k4";
+        max_splits=std::clamp((cores*8+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+127)/128:1;
+        const size_t merge_b=(size_t(4)*size_t(per)*130u*4u+31u)/16u*16u;
+        const size_t sq_b=(size_t(2)*size_t(per)*128u*4u+15u)/16u*16u;
+        shared=std::max(merge_b,sq_b);
+    } else if(rows<=5) {
+        kname=is_q8?"poly_attention_128_q8_mma16":"poly_attention_128_f16_mma16";
+        max_splits=std::clamp((cores*6+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+255)/256:1;
+        shared=0;
+    } else {
+        kname=is_q8?"poly_attention_128_q8_mma24":"poly_attention_128_f16_mma24";
+        max_splits=std::clamp((cores*6+kv-1)/kv,8,32);
+        key_splits=keys>=64?(keys+255)/256:1;
+        shared=0;
+    }
+
+    int splits=1;
+    void* scratch=nullptr;
+    if(keys>=64) {
+        int desired=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
+        desired=int(std::min<size_t>(size_t(desired),kAttnSplitFloats/(size_t(rows)*size_t(heads)*130u)));
+        if(desired>1) {
+            scratch=attn_split_scratch();
+            if(scratch) { splits=desired;a.stride=splits;a.p[9]=scratch; }
+        }
+    }
+
+    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+        const uint64_t kv_bytes=is_q8?(uint64_t(keys)*kv*(128u+128u/16u)*2ULL):(4ULL*uint64_t(keys)*kv*128u);
+        const uint64_t b=8ULL*uint64_t(rows)*heads*128u+kv_bytes;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,b,4ULL*uint64_t(rows)*heads*uint64_t(keys)*128u);
+    }
+
+    const size_t q_b=4ULL*size_t(rows)*size_t(heads)*128u;
+    const size_t at_b=at?16ULL*size_t(rows):0ULL;
+    const size_t scr_b=splits>1?4ULL*size_t(splits)*size_t(rows)*size_t(heads)*130u:0ULL;
+    const size_t ml_b=ml_out?8ULL*size_t(rows)*size_t(heads):0ULL;
+    if(splits>1) {
+        const void* refs1[10]={q,k_ptr,v_ptr,nullptr,at,kc_ptr,ks_ptr,vc_ptr,vs_ptr,scratch};
+        const gpu::metal::Access m1[10]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s1[10]={q_b,0,0,0,at_b,0,0,0,0,scr_b};
+        run(kname,a,s,{uint32_t(kv),1u,uint32_t(splits)},{refs1,10,true,nullptr,m1,s1},128u,shared);
+        const void* refs2[11]={nullptr,nullptr,nullptr,out,nullptr,nullptr,nullptr,nullptr,nullptr,scratch,ml_out};
+        const gpu::metal::Access m2[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s2[11]={0,0,0,q_b,0,0,0,0,0,scr_b,ml_b};
+        run("poly_attention_join",a,s,{uint32_t(heads),uint32_t(rows),1u},{refs2,11,true,nullptr,m2,s2});
+    } else {
+        const gpu::metal::Access m1[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                          gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t s1[11]={q_b,0,0,q_b,at_b,0,0,0,0,0,ml_b};
+        run(kname,a,s,{uint32_t(kv),1u,1u},{a.p,11,true,nullptr,m1,s1},128u,shared);
+    }
+}
 }
 void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                     int64_t pos,int rows,float eps,void* s,const float* freq,const int32_t* axes,int sections,const long long* at) {
-    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
+    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[3]=freq;a.p[4]=axes;a.p[5]=at;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=pos;a.rows=rows;a.eps=eps;a.sections=sections;
     if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
@@ -57,7 +176,7 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
 }
 void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                          int rows,float eps,void* s,int sections,const long long* turns) {
-    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
+    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
     if(rows<=0) return;
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[5]=turns;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=0;a.rows=rows;a.eps=eps;a.sections=sections;a.kind=1;
@@ -135,6 +254,964 @@ void merge_attn_piece(float* acc_out,float* acc_ml,const float* piece_out,const 
     const uint32_t th=uint32_t(std::clamp((dim+31)/32*32,32,256));
     run("poly_merge_attn_piece",a,s,{uint32_t(row_cnt),1,1},{a.p,4,true,nullptr,modes,sizes},th);
 }
+namespace {
+struct AttnQ8MppArgs {
+    const void* q = nullptr;
+    const void* k_codes = nullptr;
+    const void* k_scales = nullptr;
+    const void* v_codes = nullptr;
+    const void* v_scales = nullptr;
+    const void* at = nullptr;
+    void*       out = nullptr;
+    void*       part_o = nullptr;
+    void*       part_m = nullptr;
+    void*       part_l = nullptr;
+    const void* d_tree16 = nullptr;
+    int64_t     pos0 = 0;
+    int32_t     rows = 0;
+    int32_t     n_head = 0;
+    int32_t     n_kv = 0;
+    int32_t     window = 0;
+    int32_t     ring = 0;
+    int32_t     n_splits = 1;
+    float       scale = 0.0f;
+    int32_t     q_stride_m = 0;
+};
+static_assert(sizeof(AttnQ8MppArgs) == 128);
+
+struct AttnQ8MppJoinArgs {
+    const void* part_o = nullptr;
+    const void* part_m = nullptr;
+    const void* part_l = nullptr;
+    void*       out = nullptr;
+    int32_t     rows = 0;
+    int32_t     n_head = 0;
+    int32_t     n_splits = 1;
+    int32_t     pad = 0;
+};
+static_assert(sizeof(AttnQ8MppJoinArgs) == 48);
+
+struct AttnQ8MppPackQArgs {
+    const void* q_in = nullptr;
+    void*       q_out = nullptr;
+    int32_t     rows = 0;
+    int32_t     n_head = 0;
+    int32_t     n_kv = 0;
+    int32_t     padded_m = 0;
+    float       scale = 0.0f;
+    int32_t     pad = 0;
+};
+static_assert(sizeof(AttnQ8MppPackQArgs) == 40);
+
+std::atomic<int> g_attn_q8_mpp_override{-1};
+std::atomic<int> g_flash128_gqa_dkv_override{-1};
+std::atomic<bool> g_attn_q8_mpp_v3_probed{false};
+std::atomic<bool> g_attn_q8_mpp_solo_v3_probed{false};
+std::atomic<bool> g_attn_q8_mpp_solo_v1_probed{false};
+std::atomic<bool> g_muse_attn_q8_v4_probed{false};
+std::atomic<int>  g_muse_attn_q8_v4_state{-1};
+MuseAttnQ8V4Pipes g_muse_attn_q8_v4_cached{};
+std::mutex        g_muse_attn_q8_v4_mu;
+
+bool attn_q8_mpp_flag_on() noexcept {
+    const int ov = g_attn_q8_mpp_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().attn_q8_mpp;
+}
+
+bool flash128_gqa_dkv_enabled() noexcept {
+    const int ov = g_flash128_gqa_dkv_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().flash128_gqa_dkv;
+}
+
+MTL::ComputePipelineState* attn_q8_mpp_solo_v3_pipe() noexcept {
+    static MTL::ComputePipelineState* const pipe = []() -> MTL::ComputePipelineState* {
+        g_attn_q8_mpp_v3_probed.store(true, std::memory_order_release);
+        MTL::ComputePipelineState* out = nullptr;
+        try {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V3LibName,
+                metal_detail::kMuseAttnQ8V3MslSource,
+                "poly_attention_128_q8_mpp_q64_k32_16k_devq", err, /*fast_math=*/false);
+            out = (p != nullptr && gpu::metal::max_threads(p) >= 128u) ? p : nullptr;
+        } catch (...) {
+            out = nullptr;
+        }
+        g_attn_q8_mpp_solo_v3_probed.store(true, std::memory_order_release);
+        return out;
+    }();
+    return pipe;
+}
+
+MTL::ComputePipelineState* attn_q8_mpp_solo_v1_pipe() noexcept {
+    static MTL::ComputePipelineState* const pipe = []() -> MTL::ComputePipelineState* {
+        g_attn_q8_mpp_v3_probed.store(true, std::memory_order_release);
+        MTL::ComputePipelineState* out = nullptr;
+        try {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V3LibName,
+                metal_detail::kMuseAttnQ8V3MslSource,
+                "poly_attention_128_q8_mpp_q64_k64_devq_pv", err, /*fast_math=*/false);
+            out = (p != nullptr && gpu::metal::max_threads(p) >= 128u) ? p : nullptr;
+        } catch (...) {
+            out = nullptr;
+        }
+        g_attn_q8_mpp_solo_v1_probed.store(true, std::memory_order_release);
+        return out;
+    }();
+    return pipe;
+}
+
+struct AttnQ8MppPipelines {
+    MTL::ComputePipelineState* q16_k32 = nullptr;
+    MTL::ComputePipelineState* q32_k32 = nullptr;
+    MTL::ComputePipelineState* q64_k64_devq = nullptr;
+    MTL::ComputePipelineState* pack_q = nullptr;
+    MTL::ComputePipelineState* join = nullptr;
+    bool ready = false;
+};
+
+const AttnQ8MppPipelines& attn_q8_mpp_pipelines() noexcept {
+    static const AttnQ8MppPipelines pipes = [] {
+        AttnQ8MppPipelines out;
+        try {
+            auto get = [](const char* fn, uint32_t min_th) -> MTL::ComputePipelineState* {
+                std::string err;
+                auto* p = metal_detail::pipeline(
+                    metal_detail::kAttnQ8MppLibName,
+                    metal_detail::kAttnQ8MppMslSource,
+                    fn, err, /*fast_math=*/false);
+                return (p != nullptr && gpu::metal::max_threads(p) >= min_th) ? p : nullptr;
+            };
+            out.q16_k32      = get("poly_attention_128_q8_mpp_q16_k32", 128u);
+            out.q32_k32      = get("poly_attention_128_q8_mpp_q32_k32", 128u);
+            out.q64_k64_devq = get("poly_attention_128_q8_mpp_q64_k64_devq", 128u);
+            out.pack_q       = get("poly_attention_128_q8_mpp_pack_q", 128u);
+            out.join         = get("poly_attention_128_q8_mpp_join", 32u);
+            out.ready = out.q16_k32 && out.q32_k32 && out.q64_k64_devq && out.pack_q && out.join;
+        } catch (...) {
+            out = {};
+        }
+        return out;
+    }();
+    return pipes;
+}
+
+// Per-stream persistent scratch buffers allocated lazily on first enabled call (retained for
+// process lifetime so recorded Metal graphs keep valid device pointers across replays, and
+// isolated per stream so concurrent Metal streams / Engine instances never race).
+constexpr size_t kAttnQ8MppPartBytes  = size_t(12) << 20;  // 12 MiB: covers splits<=40 at rows=16, heads=32
+constexpr size_t kAttnQ8MppQPackBytes = size_t(512) << 10; // 512 KiB: covers up to kv*padded_m <= 2048
+
+struct AttnQ8MppScratch {
+    struct StreamSlot {
+        void* part = nullptr;
+        bool  part_tried = false;
+        void* qpack = nullptr;
+        bool  qpack_tried = false;
+    };
+
+    // Lock-free fast path for the primary (first allocated) stream: once fast_stream_set is
+    // published under `mu`, `fast_stream` is immutable and `fast_part`/`fast_qpack` transition
+    // at most once from nullptr to a permanent buffer pointer (0 extra bytes on single-stream runs).
+    std::atomic<void*> fast_stream{nullptr};
+    std::atomic<bool>  fast_stream_set{false};
+    std::atomic<void*> fast_part{nullptr};
+    std::atomic<void*> fast_qpack{nullptr};
+
+    std::mutex mu;
+    std::unordered_map<void*, StreamSlot> slots;
+
+    ~AttnQ8MppScratch() {
+        bool any = false;
+        for (const auto& kv : slots) {
+            if (kv.second.part || kv.second.qpack) {
+                any = true;
+                break;
+            }
+        }
+        if (any) {
+            gpu::device_synchronize();
+            for (const auto& kv : slots) {
+                if (kv.second.part) gpu::free_device(kv.second.part);
+                if (kv.second.qpack) gpu::free_device(kv.second.qpack);
+            }
+        }
+    }
+
+    void publish_fast_locked(void* stream, void* ptr, bool is_qpack) noexcept {
+        if (!ptr) return;
+        if (!fast_stream_set.load(std::memory_order_relaxed)) {
+            fast_stream.store(stream, std::memory_order_relaxed);
+            if (is_qpack) fast_qpack.store(ptr, std::memory_order_relaxed);
+            else          fast_part.store(ptr, std::memory_order_relaxed);
+            fast_stream_set.store(true, std::memory_order_release);
+        } else if (fast_stream.load(std::memory_order_relaxed) == stream) {
+            if (is_qpack) fast_qpack.store(ptr, std::memory_order_release);
+            else          fast_part.store(ptr, std::memory_order_release);
+        }
+    }
+
+    bool ensure(void* stream, bool need_part, bool need_qpack,
+                void*& out_part, void*& out_qpack) noexcept {
+        out_part = nullptr;
+        out_qpack = nullptr;
+        if (!need_part && !need_qpack) return true;
+        if (fast_stream_set.load(std::memory_order_acquire) &&
+            fast_stream.load(std::memory_order_relaxed) == stream) {
+            void* p = need_part ? fast_part.load(std::memory_order_acquire) : nullptr;
+            void* q = need_qpack ? fast_qpack.load(std::memory_order_acquire) : nullptr;
+            if ((!need_part || p != nullptr) && (!need_qpack || q != nullptr)) {
+                out_part = p;
+                out_qpack = q;
+                return true;
+            }
+        }
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            StreamSlot& sl = slots[stream];
+            if (need_part && !sl.part_tried) {
+                sl.part_tried = true;
+                if (gpu::malloc_device_raw(&sl.part, kAttnQ8MppPartBytes) != gpu::kSuccess) {
+                    (void) gpu::get_last_error();
+                    sl.part = nullptr;
+                }
+                if (sl.part) publish_fast_locked(stream, sl.part, /*is_qpack=*/false);
+            }
+            if (need_qpack && !sl.qpack_tried) {
+                sl.qpack_tried = true;
+                if (gpu::malloc_device_raw(&sl.qpack, kAttnQ8MppQPackBytes) != gpu::kSuccess) {
+                    (void) gpu::get_last_error();
+                    sl.qpack = nullptr;
+                }
+                if (sl.qpack) publish_fast_locked(stream, sl.qpack, /*is_qpack=*/true);
+            }
+            if ((need_part && !sl.part) || (need_qpack && !sl.qpack)) return false;
+            out_part = need_part ? sl.part : nullptr;
+            out_qpack = need_qpack ? sl.qpack : nullptr;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+};
+
+AttnQ8MppScratch& attn_q8_mpp_scratch() noexcept {
+    static AttnQ8MppScratch sc;
+    return sc;
+}
+}  // namespace
+
+bool attn_q8_mpp_v3_pipelines_probed() noexcept {
+    return g_attn_q8_mpp_v3_probed.load(std::memory_order_acquire);
+}
+
+bool muse_attn_q8_v4_pipelines_probed() noexcept {
+    return g_muse_attn_q8_v4_probed.load(std::memory_order_acquire);
+}
+
+MuseAttnQ8V4Pipes muse_attn_q8_v4_pipes(bool allow_probe) noexcept {
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::is_apple10_gen17(metal_detail::hw_topo()) ||
+        !gpu::metal::optimize() ||
+        !metal_detail::mm_backend_is_m4()) {
+        return {};
+    }
+    const int cached = g_muse_attn_q8_v4_state.load(std::memory_order_acquire);
+    if (__builtin_expect(cached >= 0, 1)) {
+        return (cached == 1) ? g_muse_attn_q8_v4_cached : MuseAttnQ8V4Pipes{};
+    }
+    if (!allow_probe) {
+        return {};
+    }
+    try {
+        if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
+            return {};
+        }
+    } catch (...) {
+        return {};
+    }
+
+    std::lock_guard<std::mutex> lk(g_muse_attn_q8_v4_mu);
+    const int again = g_muse_attn_q8_v4_state.load(std::memory_order_acquire);
+    if (again >= 0) {
+        return (again == 1) ? g_muse_attn_q8_v4_cached : MuseAttnQ8V4Pipes{};
+    }
+    g_muse_attn_q8_v4_probed.store(true, std::memory_order_release);
+
+    MuseAttnQ8V4Pipes out{};
+    try {
+        auto compile_v4 = [](const char* fn, uint32_t min_th) -> MTL::ComputePipelineState* {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V4LibName,
+                metal_detail::kMuseAttnQ8V4MslSource,
+                fn, err, /*fast_math=*/false);
+            return (p != nullptr && gpu::metal::max_threads(p) >= min_th) ? p : nullptr;
+        };
+
+        auto* probe_pso = compile_v4("muse_attn_q8_v4_layout_probe", 128u);
+        bool probe_ok = false;
+        if (probe_pso != nullptr) {
+            MTL::Device* dev = gpu::metal::device();
+            if (dev != nullptr) {
+                NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+                MTL::Buffer* buf = dev->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+                MTL::CommandQueue* queue = dev->newCommandQueue();
+                if (buf != nullptr && queue != nullptr) {
+                    *static_cast<uint32_t*>(buf->contents()) = 0xDEADBEEFu;
+                    MTL::CommandBuffer* cb = queue->commandBuffer();
+                    if (cb != nullptr) {
+                        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+                        if (enc != nullptr) {
+                            enc->setComputePipelineState(probe_pso);
+                            enc->setBuffer(buf, 0, 0);
+                            enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(128, 1, 1));
+                            enc->endEncoding();
+                            cb->commit();
+                            cb->waitUntilCompleted();
+                            const uint32_t flag = *static_cast<const uint32_t*>(buf->contents());
+                            probe_ok = (cb->status() == MTL::CommandBufferStatusCompleted && flag == 1u);
+                        }
+                    }
+                }
+                if (queue) queue->release();
+                if (buf) buf->release();
+                if (pool) pool->release();
+            }
+        }
+
+        if (probe_ok) {
+            out.cow   = compile_v4("muse_cow_pfx_q8_v4_regsm_devq", 128u);
+            out.batch = compile_v4("muse_batch_attn_q8_v4_regsm_devq", 128u);
+            out.solo  = compile_v4("poly_attention_128_q8_v4_regsm_devq", 128u);
+            out.ready = (out.cow != nullptr && out.batch != nullptr && out.solo != nullptr);
+        }
+    } catch (...) {
+        out = {};
+    }
+
+    if (out.ready) {
+        g_muse_attn_q8_v4_cached = out;
+        g_muse_attn_q8_v4_state.store(1, std::memory_order_release);
+        return out;
+    }
+    g_muse_attn_q8_v4_cached = {};
+    g_muse_attn_q8_v4_state.store(0, std::memory_order_release);
+    return {};
+}
+
+SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
+                                          bool autotune, bool force_m3,
+                                          int n_kv, int q_tiles_per_kv, int gqa,
+                                          int64_t keys, int max_splits_by_buf) noexcept {
+    SoloAttnQ8DevqPlan out{};
+    const int base_tgs = std::max(1, n_kv * std::max(1, q_tiles_per_kv));
+    const int cores = std::max(topo.gpu_cores, 1);
+
+    const bool tier_ok = autotune && !force_m3 && (gqa == 16);
+    const bool pro_64g = tier_ok &&
+                         metal_detail::is_apple10_pro_64g_tier(topo) &&
+                         !metal_detail::is_apple10_ultra_96g_tier(topo);
+    const bool ultra_96g = tier_ok && metal_detail::is_apple10_ultra_96g_tier(topo);
+
+    if (pro_64g) {
+        out.kernel = SoloAttnQ8DevqKernel::V4_64x32_RegSm;
+        if (keys > 64 && max_splits_by_buf > 1) {
+            // Verified Apple10 Pro 64G+ (20c):
+            //   - keys > 4096 (solo_32k Global 13L): target ~72 TGs ((cores * 18) / 5 == 72 on 20c)
+            //     -> splits=12 (R=12, base=6) / splits=9 (R=16, base=8)
+            //   - keys <= 4096 (solo_4k SWA 39L, W=2048): target 80 TGs (cores * 4)
+            //     -> splits=10 (R=16, base=8), paired with V4_64x32_regsm_devq.
+            const int target_tgs = (keys > 4096) ? std::max((cores * 18) / 5, 32)
+                                                 : std::max(cores * 4, 32);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+            out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+        }
+        return out;
+    }
+
+    if (ultra_96g) {
+        out.kernel = SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
+        if (keys > 64 && max_splits_by_buf > 1) {
+            // Verified Apple10 Ultra 96G+ (64c): target ~144 TGs ((cores * 9) / 4 == 144 on 64c)
+            // with floor division -> splits=24 (144 TGs) for solo_32k (base_tgs=6), paired with V1_64x64_prefetch_v.
+            const int target_tgs = std::max((cores * 9) / 4, 32);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+            out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+        }
+        return out;
+    }
+
+    // Unmeasured tiers, GQA != 16, AUTOTUNE=0, or FORCE_M3=1: byte-identical to baseline.
+    out.kernel = SoloAttnQ8DevqKernel::Baseline_64x64;
+    if (keys > 64 && max_splits_by_buf > 1) {
+        const int target_tgs = std::max(cores * 4, 32);
+        const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
+        const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+        out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+    }
+    return out;
+}
+
+bool metal_attn_q8_mpp_flag_on() noexcept {
+    return attn_q8_mpp_flag_on();
+}
+
+bool metal_flash128_gqa_dkv_flag_on() noexcept {
+    return flash128_gqa_dkv_enabled();
+}
+
+bool metal_attn_q8_mpp_enabled() noexcept {
+    if (!attn_q8_mpp_flag_on()) return false;
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::hw_topo().is_apple10 || !gpu::metal::optimize()) {
+        return false;
+    }
+    return attn_q8_mpp_pipelines().ready;
+}
+
+void metal_attn_q8_mpp_set_override(int mode) noexcept {
+    g_attn_q8_mpp_override.store(mode, std::memory_order_relaxed);
+}
+
+bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
+                           int dim, int heads, int kv, float scale, void* stream,
+                           int window, int ring, bool whole, const long long* at, int room,
+                           Kvq8 kq, Kvq8 vq, const float* sinks, float* ml_out,
+                           const void* d_tree16) {
+    if (!metal_attn_q8_mpp_enabled()) return false;
+    if (dim != 128 || !kq.codes || !kq.scales || !vq.codes || !vq.scales ||
+        ml_out != nullptr || sinks != nullptr || whole ||
+        (d_tree16 != nullptr && (uintptr_t(d_tree16) & 15ULL) != 0ULL) ||
+        rows < 1 || rows > 16 || kv <= 0 || heads <= 0 || (heads % kv) != 0) {
+        return false;
+    }
+    if ((kq.rs && kq.rs != size_t(kv) * 128u) || (vq.rs && vq.rs != size_t(kv) * 128u)) {
+        return false;
+    }
+    const int per = heads / kv;
+    if (per < 4 || per > 32) return false;
+
+    const auto& pipes = attn_q8_mpp_pipelines();
+    if (!pipes.ready) return false;
+
+    int64_t keys = at ? std::max<int64_t>(int64_t(room) / 2, int64_t(rows)) : (pos + int64_t(rows));
+    if (window > 0) keys = std::min<int64_t>(keys, int64_t(window) + int64_t(rows));
+    if (keys < 0) keys = 0;
+
+    const auto& topo = metal_detail::hw_topo();
+    const bool autotune = metal_detail::metal_autotune_enabled();
+    const bool force_m3 = metal_detail::metal_force_m3_enabled();
+    const bool allow_v4_probe = !gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+    const bool pro_64g_v4_eligible = autotune && !force_m3 && (per == 16) &&
+                                     metal_detail::is_apple10_pro_64g_tier(topo) &&
+                                     !metal_detail::is_apple10_ultra_96g_tier(topo);
+    const int64_t v4_swa_keys =
+        (window > 0 && at != nullptr)
+            ? std::min<int64_t>(int64_t(room), int64_t(window) + int64_t(rows))
+            : keys;
+
+    const int m_tot = rows * per;
+    bool use_devq = false;
+    int q_tile = 32;
+    int min_keys_per_split = 64;
+    int padded_m = 0;
+    MTL::ComputePipelineState* p_attn = pipes.q32_k32;
+    MTL::ComputePipelineState* v4_solo_pipe = nullptr;
+
+    if (rows == 1 && per <= 16) {
+        p_attn = pipes.q16_k32;
+        q_tile = 16;
+        min_keys_per_split = 64;
+    } else if (rows >= 2 && keys > 4096) {
+        const int cand_padded = ((m_tot + 63) / 64) * 64;
+        if (size_t(kv) * size_t(cand_padded) * 128u * 2u <= kAttnQ8MppQPackBytes) {
+            use_devq = true;
+            padded_m = cand_padded;
+            p_attn = pipes.q64_k64_devq;
+            q_tile = 64;
+            min_keys_per_split = 128;
+        }
+    } else if (pro_64g_v4_eligible && rows >= 4 && m_tot >= 64 && v4_swa_keys >= 1536) {
+        const int cand_padded = ((m_tot + 63) / 64) * 64;
+        if (size_t(kv) * size_t(cand_padded) * 128u * 2u <= kAttnQ8MppQPackBytes) {
+            const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
+            if (v4.ready && v4.solo != nullptr) {
+                use_devq = true;
+                padded_m = cand_padded;
+                v4_solo_pipe = v4.solo;
+                p_attn = v4.solo;
+                q_tile = 64;
+                min_keys_per_split = 128;
+            }
+        }
+    }
+
+    const int q_tiles_per_kv = (m_tot + q_tile - 1) / q_tile;
+    const int base_tgs = std::max(1, kv * q_tiles_per_kv);
+    const int cores = std::max(topo.gpu_cores, 1);
+    const int target_tgs = std::max(cores * 4, 32);
+
+    constexpr size_t kUsablePartBytes = kAttnQ8MppPartBytes - 1024u;
+    const size_t bytes_per_split = size_t(rows) * size_t(heads) * 130u * sizeof(float);
+    const int max_splits_by_buf = int(kUsablePartBytes / std::max<size_t>(1u, bytes_per_split));
+
+    int splits = 1;
+    if (use_devq) {
+        const int64_t devq_keys = (v4_solo_pipe != nullptr) ? v4_swa_keys : keys;
+        const SoloAttnQ8DevqPlan devq_plan = plan_solo_attn_q8_devq(
+            topo, autotune, force_m3, kv, q_tiles_per_kv, per, devq_keys, max_splits_by_buf);
+        MTL::ComputePipelineState* alt = nullptr;
+        if (devq_plan.kernel == SoloAttnQ8DevqKernel::V4_64x32_RegSm) {
+            if (v4_solo_pipe != nullptr) {
+                alt = v4_solo_pipe;
+            } else {
+                const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
+                alt = v4.ready ? v4.solo : nullptr;
+            }
+            if (alt == nullptr && (allow_v4_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire))) {
+                alt = attn_q8_mpp_solo_v3_pipe();
+            }
+        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::V3_64x32_16k) {
+            if (allow_v4_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire)) {
+                alt = attn_q8_mpp_solo_v3_pipe();
+            }
+        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::V1_64x64_PrefetchV) {
+            if (allow_v4_probe || g_attn_q8_mpp_solo_v1_probed.load(std::memory_order_acquire)) {
+                alt = attn_q8_mpp_solo_v1_pipe();
+            }
+        }
+        if (alt != nullptr) {
+            p_attn = alt;
+            splits = devq_plan.splits;
+        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::Baseline_64x64) {
+            splits = devq_plan.splits;
+        } else {
+            // Fallback cleanly to baseline splits if companion pipeline failed to compile or capture blocked probe.
+            splits = plan_solo_attn_q8_devq(
+                         topo, /*autotune=*/false, force_m3, kv, q_tiles_per_kv, per, devq_keys, max_splits_by_buf)
+                         .splits;
+        }
+    } else if (keys > 64 && max_splits_by_buf > 1) {
+        const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
+        const int key_splits = int(std::max<int64_t>(1, (keys + min_keys_per_split - 1) / min_keys_per_split));
+        splits = std::min({want_splits, key_splits, max_splits_by_buf});
+        splits = std::max(1, splits);
+    }
+
+    size_t pm_off = 0;
+    size_t pl_off = 0;
+    size_t part_total_b = 0;
+    if (splits > 1) {
+        const size_t n_slots = size_t(rows) * size_t(heads) * size_t(splits);
+        const size_t po_b = n_slots * 128u * sizeof(float);
+        const size_t pm_b = n_slots * sizeof(float);
+        const size_t pl_b = n_slots * sizeof(float);
+        pm_off = (po_b + 255u) & ~size_t(255u);
+        pl_off = (pm_off + pm_b + 255u) & ~size_t(255u);
+        part_total_b = pl_off + pl_b;
+        if (part_total_b > kAttnQ8MppPartBytes) return false;
+    }
+
+    void* base_part = nullptr;
+    void* qpack_ptr = nullptr;
+    if (!attn_q8_mpp_scratch().ensure(stream, splits > 1, use_devq, base_part, qpack_ptr)) {
+        return false;
+    }
+
+    void* part_o = nullptr;
+    void* part_m = nullptr;
+    void* part_l = nullptr;
+    if (splits > 1) {
+        auto* pbytes = static_cast<uint8_t*>(base_part);
+        part_o = pbytes;
+        part_m = pbytes + pm_off;
+        part_l = pbytes + pl_off;
+    }
+
+    const bool prof_on = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
+    const size_t q_b = 4ULL * size_t(rows) * size_t(heads) * 128ULL;
+    const size_t at_b = at ? 8ULL : 0ULL;
+    auto st = static_cast<gpu::Stream>(stream);
+
+    const void* q_arg = q;
+    size_t q_in_b = q_b;
+    if (use_devq) {
+        const size_t qp_b = 2ULL * size_t(kv) * size_t(padded_m) * 128ULL;
+        AttnQ8MppPackQArgs pa;
+        pa.q_in = q;
+        pa.q_out = qpack_ptr;
+        pa.rows = rows;
+        pa.n_head = heads;
+        pa.n_kv = kv;
+        pa.padded_m = padded_m;
+        pa.scale = scale;
+        if (prof_on) strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, 0, 0);
+        const void* refs_p[2] = {pa.q_in, pa.q_out};
+        const gpu::metal::Access modes_p[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes_p[2] = {q_b, qp_b};
+        const uint32_t pack_tgs = uint32_t((size_t(kv) * size_t(padded_m) + 3u) / 4u);
+        auto rc = gpu::metal::dispatch(st, pipes.pack_q, &pa, sizeof(pa), {pack_tgs, 1u, 1u}, {128u, 1u, 1u},
+                                       0, {refs_p, 2, true, nullptr, modes_p, sizes_p});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        q_arg = qpack_ptr;
+        q_in_b = qp_b;
+    }
+
+    AttnQ8MppArgs aa;
+    aa.q = q_arg;
+    aa.k_codes = kq.codes;
+    aa.k_scales = kq.scales;
+    aa.v_codes = vq.codes;
+    aa.v_scales = vq.scales;
+    aa.at = at;
+    aa.out = out;
+    aa.part_o = part_o;
+    aa.part_m = part_m;
+    aa.part_l = part_l;
+    aa.d_tree16 = d_tree16;
+    aa.pos0 = pos;
+    aa.rows = rows;
+    aa.n_head = heads;
+    aa.n_kv = kv;
+    aa.window = window;
+    aa.ring = ring;
+    aa.n_splits = splits;
+    aa.scale = scale;
+    aa.q_stride_m = padded_m;
+
+    if (prof_on) {
+        const uint64_t kv_bytes = uint64_t(keys) * uint64_t(kv) * (128ULL + 128ULL / 16ULL) * 2ULL;
+        const uint64_t b = 8ULL * uint64_t(rows) * uint64_t(heads) * 128ULL + kv_bytes;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, b,
+                                      4ULL * uint64_t(rows) * uint64_t(heads) * uint64_t(keys) * 128ULL);
+    }
+
+    if (splits > 1) {
+        const void* refs_a[8] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, base_part, d_tree16};
+        const gpu::metal::Access modes_a[8] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[8] = {q_in_b, 0, 0, 0, 0, at_b, part_total_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 8u : 7u;
+        auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
+                                       {uint32_t(q_tiles_per_kv), uint32_t(splits), uint32_t(kv)},
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+
+        AttnQ8MppJoinArgs ja;
+        ja.part_o = part_o;
+        ja.part_m = part_m;
+        ja.part_l = part_l;
+        ja.out = out;
+        ja.rows = rows;
+        ja.n_head = heads;
+        ja.n_splits = splits;
+        if (prof_on) strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, 0, 0);
+        const void* refs_j[2] = {base_part, out};
+        const gpu::metal::Access modes_j[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes_j[2] = {part_total_b, q_b};
+        rc = gpu::metal::dispatch(st, pipes.join, &ja, sizeof(ja),
+                                  {uint32_t(heads), uint32_t(rows), 1u},
+                                  {32u, 1u, 1u}, 0, {refs_j, 2, true, nullptr, modes_j, sizes_j});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    } else {
+        const void* refs_a[8] = {aa.q, aa.k_codes, aa.k_scales, aa.v_codes, aa.v_scales, aa.at, out, d_tree16};
+        const gpu::metal::Access modes_a[8] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[8] = {q_in_b, 0, 0, 0, 0, at_b, q_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 8u : 7u;
+        auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
+                                       {uint32_t(q_tiles_per_kv), 1u, uint32_t(kv)},
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    }
+    return true;
+}
+
+namespace {
+struct AttnNvfp4MppArgs {
+    const void* q = nullptr;
+    const void* k_nvfp4 = nullptr;
+    const void* v_nvfp4 = nullptr;
+    const void* at = nullptr;
+    void*       out = nullptr;
+    void*       part_o = nullptr;
+    void*       part_m = nullptr;
+    void*       part_l = nullptr;
+    const void* d_tree16 = nullptr;
+    int64_t     pos0 = 0;
+    int32_t     rows = 0;
+    int32_t     n_head = 0;
+    int32_t     n_kv = 0;
+    int32_t     n_splits = 1;
+    float       scale = 0.0f;
+    int32_t     q_stride_m = 0;
+    int32_t     pad0 = 0;
+    int32_t     pad1 = 0;
+};
+static_assert(sizeof(AttnNvfp4MppArgs) == 112);
+
+std::atomic<int> g_attn_nvfp4_mpp_override{-1};
+
+bool attn_nvfp4_mpp_flag_on() noexcept {
+    const int ov = g_attn_nvfp4_mpp_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const int env = strata::poly::env::env_tri("STRATA_METAL_ATTN_NVFP4_MPP");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && metal_detail::hw_topo().is_apple10;
+}
+
+struct AttnNvfp4MppPipelines {
+    MTL::ComputePipelineState* q16_k32 = nullptr;
+    MTL::ComputePipelineState* q32_k32 = nullptr;
+    MTL::ComputePipelineState* q64_k32_devq = nullptr;
+    MTL::ComputePipelineState* pack_q = nullptr;
+    MTL::ComputePipelineState* join = nullptr;
+    bool ready = false;
+};
+
+const AttnNvfp4MppPipelines& attn_nvfp4_mpp_pipelines() noexcept {
+    static const AttnNvfp4MppPipelines pipes = [] {
+        AttnNvfp4MppPipelines out;
+        try {
+            auto get = [](const char* fn, uint32_t min_th) -> MTL::ComputePipelineState* {
+                std::string err;
+                auto* p = metal_detail::pipeline(
+                    metal_detail::kAttnNvfp4MppLibName,
+                    metal_detail::kAttnNvfp4MppMslSource,
+                    fn, err, /*fast_math=*/false);
+                return (p != nullptr && gpu::metal::max_threads(p) >= min_th) ? p : nullptr;
+            };
+            out.q16_k32      = get("poly_attention_128_nvfp4_mpp_q16_k32", 128u);
+            out.q32_k32      = get("poly_attention_128_nvfp4_mpp_q32_k32", 128u);
+            out.q64_k32_devq = get("poly_attention_128_nvfp4_mpp_q64_k32_devq", 128u);
+            out.pack_q       = get("poly_attention_128_nvfp4_mpp_pack_q", 128u);
+            out.join         = get("poly_attention_128_nvfp4_mpp_join", 32u);
+            out.ready = out.q16_k32 && out.q32_k32 && out.q64_k32_devq && out.pack_q && out.join;
+        } catch (...) {
+            out = {};
+        }
+        return out;
+    }();
+    return pipes;
+}
+}  // namespace
+
+bool metal_attn_nvfp4_mpp_enabled() noexcept {
+    if (!attn_nvfp4_mpp_flag_on()) return false;
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::hw_topo().is_apple10 || !gpu::metal::optimize()) {
+        return false;
+    }
+    return attn_nvfp4_mpp_pipelines().ready;
+}
+
+void metal_attn_nvfp4_mpp_set_override(int mode) noexcept {
+    g_attn_nvfp4_mpp_override.store(mode, std::memory_order_relaxed);
+}
+
+bool try_attend_128_nvfp4_mpp(const float* q, int64_t pos, int rows, float* out,
+                              int dim, int heads, int kv, float scale, void* stream,
+                              const long long* at, int room,
+                              const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                              const void* d_tree16) {
+    if (!metal_attn_nvfp4_mpp_enabled()) return false;
+    if (dim != 128 || !q || !out || !k_nvfp4 || !v_nvfp4 ||
+        ((uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4)) & 7ULL) != 0ULL ||
+        ((uintptr_t(q) | uintptr_t(out)) & 15ULL) != 0ULL ||
+        (at != nullptr && (uintptr_t(at) & 7ULL) != 0ULL) ||
+        (d_tree16 != nullptr && (uintptr_t(d_tree16) & 15ULL) != 0ULL) ||
+        rows < 1 || rows > 16 || kv <= 0 || heads <= 0 || (heads % kv) != 0 ||
+        (at != nullptr && room < 1)) {
+        return false;
+    }
+    const int per = heads / kv;
+    if (per < 4 || per > 32) return false;
+
+    const auto& pipes = attn_nvfp4_mpp_pipelines();
+    if (!pipes.ready) return false;
+
+    int64_t keys = at ? std::max<int64_t>(int64_t(room) / 2, int64_t(rows)) : (pos + int64_t(rows));
+    if (keys < 0) keys = 0;
+
+    const int m_tot = rows * per;
+    bool use_devq = false;
+    int q_tile = 32;
+    int min_keys_per_split = 64;
+    int padded_m = 0;
+    MTL::ComputePipelineState* p_attn = pipes.q32_k32;
+
+    if (rows == 1 && per <= 16) {
+        p_attn = pipes.q16_k32;
+        q_tile = 16;
+        min_keys_per_split = 64;
+    } else if (rows >= 2 && keys > 2048) {
+        const int cand_padded = ((m_tot + 63) / 64) * 64;
+        if (size_t(kv) * size_t(cand_padded) * 128u * 2u <= kAttnQ8MppQPackBytes) {
+            use_devq = true;
+            padded_m = cand_padded;
+            p_attn = pipes.q64_k32_devq;
+            q_tile = 64;
+            min_keys_per_split = 64;
+        }
+    }
+
+    const int q_tiles_per_kv = (m_tot + q_tile - 1) / q_tile;
+    const int base_tgs = std::max(1, kv * q_tiles_per_kv);
+    const int cores = std::max(metal_detail::hw_topo().gpu_cores, 1);
+    const int target_tgs = std::max(cores * 4, 32);
+
+    constexpr size_t kUsablePartBytes = kAttnQ8MppPartBytes - 1024u;
+    const size_t bytes_per_split = size_t(rows) * size_t(heads) * 130u * sizeof(float);
+    const int max_splits_by_buf = int(kUsablePartBytes / std::max<size_t>(1u, bytes_per_split));
+
+    int splits = 1;
+    if (keys > 64 && max_splits_by_buf > 1) {
+        const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
+        const int key_splits = int(std::max<int64_t>(1, (keys + min_keys_per_split - 1) / min_keys_per_split));
+        splits = std::min({want_splits, key_splits, max_splits_by_buf});
+        splits = std::max(1, splits);
+    }
+
+    size_t pm_off = 0;
+    size_t pl_off = 0;
+    size_t part_total_b = 0;
+    if (splits > 1) {
+        const size_t n_slots = size_t(rows) * size_t(heads) * size_t(splits);
+        const size_t po_b = n_slots * 128u * sizeof(float);
+        const size_t pm_b = n_slots * sizeof(float);
+        const size_t pl_b = n_slots * sizeof(float);
+        pm_off = (po_b + 255u) & ~size_t(255u);
+        pl_off = (pm_off + pm_b + 255u) & ~size_t(255u);
+        part_total_b = pl_off + pl_b;
+        if (part_total_b > kAttnQ8MppPartBytes) return false;
+    }
+
+    void* base_part = nullptr;
+    void* qpack_ptr = nullptr;
+    if (!attn_q8_mpp_scratch().ensure(stream, splits > 1, use_devq, base_part, qpack_ptr)) {
+        return false;
+    }
+
+    void* part_o = nullptr;
+    void* part_m = nullptr;
+    void* part_l = nullptr;
+    if (splits > 1) {
+        auto* pbytes = static_cast<uint8_t*>(base_part);
+        part_o = pbytes;
+        part_m = pbytes + pm_off;
+        part_l = pbytes + pl_off;
+    }
+
+    const bool prof_on = __builtin_expect(strata::poly::metal_prof_any_active(), 0);
+    const size_t q_b = 4ULL * size_t(rows) * size_t(heads) * 128ULL;
+    const size_t at_b = at ? 8ULL : 0ULL;
+    auto st = static_cast<gpu::Stream>(stream);
+
+    const void* q_arg = q;
+    size_t q_in_b = q_b;
+    if (use_devq) {
+        const size_t qp_b = 2ULL * size_t(kv) * size_t(padded_m) * 128ULL;
+        AttnQ8MppPackQArgs pa;
+        pa.q_in = q;
+        pa.q_out = qpack_ptr;
+        pa.rows = rows;
+        pa.n_head = heads;
+        pa.n_kv = kv;
+        pa.padded_m = padded_m;
+        pa.scale = scale;
+        if (prof_on) strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, 0, 0);
+        const void* refs_p[2] = {pa.q_in, pa.q_out};
+        const gpu::metal::Access modes_p[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes_p[2] = {q_b, qp_b};
+        const uint32_t pack_tgs = uint32_t((size_t(kv) * size_t(padded_m) + 3u) / 4u);
+        auto rc = gpu::metal::dispatch(st, pipes.pack_q, &pa, sizeof(pa), {pack_tgs, 1u, 1u}, {128u, 1u, 1u},
+                                       0, {refs_p, 2, true, nullptr, modes_p, sizes_p});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        q_arg = qpack_ptr;
+        q_in_b = qp_b;
+    }
+
+    AttnNvfp4MppArgs aa;
+    aa.q = q_arg;
+    aa.k_nvfp4 = k_nvfp4;
+    aa.v_nvfp4 = v_nvfp4;
+    aa.at = at;
+    aa.out = out;
+    aa.part_o = part_o;
+    aa.part_m = part_m;
+    aa.part_l = part_l;
+    aa.d_tree16 = d_tree16;
+    aa.pos0 = pos;
+    aa.rows = rows;
+    aa.n_head = heads;
+    aa.n_kv = kv;
+    aa.n_splits = splits;
+    aa.scale = scale;
+    aa.q_stride_m = padded_m;
+
+    if (prof_on) {
+        const uint64_t kv_bytes = uint64_t(keys) * uint64_t(kv) * 72ULL * 2ULL;
+        const uint64_t b = 8ULL * uint64_t(rows) * uint64_t(heads) * 128ULL + kv_bytes;
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, b,
+                                      4ULL * uint64_t(rows) * uint64_t(heads) * uint64_t(keys) * 128ULL);
+    }
+
+    if (splits > 1) {
+        const void* refs_a[6] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, base_part, d_tree16};
+        const gpu::metal::Access modes_a[6] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[6] = {q_in_b, 0, 0, at_b, part_total_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 6u : 5u;
+        auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
+                                       {uint32_t(q_tiles_per_kv), uint32_t(splits), uint32_t(kv)},
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+
+        AttnQ8MppJoinArgs ja;
+        ja.part_o = part_o;
+        ja.part_m = part_m;
+        ja.part_l = part_l;
+        ja.out = out;
+        ja.rows = rows;
+        ja.n_head = heads;
+        ja.n_splits = splits;
+        if (prof_on) strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, 0, 0);
+        const void* refs_j[2] = {base_part, out};
+        const gpu::metal::Access modes_j[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes_j[2] = {part_total_b, q_b};
+        rc = gpu::metal::dispatch(st, pipes.join, &ja, sizeof(ja),
+                                  {uint32_t(heads), uint32_t(rows), 1u},
+                                  {32u, 1u, 1u}, 0, {refs_j, 2, true, nullptr, modes_j, sizes_j});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    } else {
+        const void* refs_a[6] = {aa.q, aa.k_nvfp4, aa.v_nvfp4, aa.at, out, d_tree16};
+        const gpu::metal::Access modes_a[6] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes_a[6] = {q_in_b, 0, 0, at_b, q_b, 448u};
+        const size_t n_refs_a = d_tree16 ? 6u : 5u;
+        auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
+                                       {uint32_t(q_tiles_per_kv), 1u, uint32_t(kv)},
+                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    }
+    return true;
+}
+
 void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float*,int,float* out,
             int dim,int heads,int kv,float scale,void* s,int window,int ring,bool whole,const long long* at,int room,size_t,
             Kvq8 kq,Kvq8 vq,const float* sinks,size_t,float* ml_out) {
@@ -143,6 +1220,8 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
         throw std::invalid_argument("Metal q8 cache rows are kv_heads * dim codes apart");
     if(sinks) throw std::invalid_argument("Metal attention has no attention sinks (Flint)");
     if(rows<=0) return;
+    if(try_attend_128_q8_mpp(q,pos,rows,out,dim,heads,kv,scale,s,window,ring,whole,at,room,kq,vq,sinks,ml_out))
+        return;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;a.p[4]=at;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;a.p[10]=ml_out;
     a.dim=dim;a.heads=heads;a.kv=kv;a.pos=pos;a.rows=rows;a.scale=scale;a.window=window;a.ring=ring;a.whole=whole;
@@ -154,32 +1233,39 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     int64_t keys=at?std::max<int64_t>(room/2,rows):pos+rows;
     if(window>0) keys=std::min<int64_t>(keys,int64_t(window)+rows);
     static const bool attn256_fast=[] {
-        const char* e=std::getenv("STRATA_METAL_ATTN256_FAST");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_ATTN256_FAST");
         return !(e && std::string_view(e)=="0");
     }();
     const int per=heads/kv;
     const bool is_q8=(kq.codes!=nullptr && kq.scales!=nullptr && vq.codes!=nullptr && vq.scales!=nullptr);
     const bool is_f16=(!kq.codes && !vq.codes && k!=nullptr && v!=nullptr);
     const bool opt=gpu::metal::optimize();
+    if(dim==128 && per>=1 && per<=3 && rows>=1 && rows<=8 && (is_q8 || is_f16) && opt && !sinks &&
+       metal_detail::attn128_g3_enabled()) {
+        run_attn128_g3(q,k,v,kq,vq,pos,rows,out,heads,kv,scale,window,ring,whole,at,room,/*sink_len=*/0,ml_out,s);
+        return;
+    }
     const bool use_128_q8=(dim==128 && is_q8 && opt);
+    const bool use_128_f16=(dim==128 && is_f16 && opt && metal_detail::attn128_f16_fast_enabled());
+    const bool use_128_vec=(use_128_q8 || use_128_f16);
     const bool use_256_fast=(dim==256 && (is_q8 || is_f16) && opt && attn256_fast);
     const bool use_256_q8_g4_legacy=(!use_256_fast && dim==256 && is_q8 && per>=4 && opt);
     int g_max=1,r_max=1;
     const char* kname=nullptr;
-    if(use_128_q8) {
+    if(use_128_vec) {
         if(rows>=2 && rows<=8) {
             const int sw_g8=((per+7)/8)*rows;
             const int sw_r2g6=((per+5)/6)*((rows+1)/2);
             const int sw_r4g4=((per+3)/4)*((rows+3)/4);
             if(sw_g8<=sw_r2g6 && sw_g8<=sw_r4g4) {
-                g_max=8;r_max=1;kname="poly_attention_128_q8_g8";
+                g_max=8;r_max=1;kname=use_128_q8?"poly_attention_128_q8_g8":"poly_attention_128_f16_g8";
             } else if(sw_r2g6<=sw_r4g4) {
-                g_max=6;r_max=2;kname="poly_attention_128_q8_r2g6";
+                g_max=6;r_max=2;kname=use_128_q8?"poly_attention_128_q8_r2g6":"poly_attention_128_f16_r2g6";
             } else {
-                g_max=4;r_max=4;kname="poly_attention_128_q8_r4g4";
+                g_max=4;r_max=4;kname=use_128_q8?"poly_attention_128_q8_r4g4":"poly_attention_128_f16_r4g4";
             }
         } else {
-            g_max=8;r_max=1;kname="poly_attention_128_q8_g8";
+            g_max=8;r_max=1;kname=use_128_q8?"poly_attention_128_q8_g8":"poly_attention_128_f16_g8";
         }
     } else if(use_256_fast) {
         static constexpr const char* kFast256[2][2][2][4]={
@@ -216,27 +1302,25 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     }
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     const int r_tile=std::min(rows,r_max),r_groups=(rows+r_max-1)/r_max;
-    // A token's keys among up to 32 threadgroups of 4 SIMD groups (core-scaled 8..32 for use_128_q8 / use_256_fast,
+    // A token's keys among up to 32 threadgroups of 4 SIMD groups (core-scaled 8..32 for use_128_vec / use_256_fast,
     // targeting >=4 TGs/core across M1..M5) when there are 64 or more keys.  The runs meet in a scratch
     // of its own (never freed: recorded launches keep its address).
-    static void* scratch=nullptr;
-    static bool tried=false;
-    constexpr size_t kSplitFloats=size_t(4)<<20;
+    void* scratch=nullptr;
     int splits=1;
     if(rows<32 && keys>=64) {
-        if(!tried) { tried=true; if(gpu::malloc_device_raw(&scratch,kSplitFloats*4)!=gpu::kSuccess) scratch=nullptr; }
-        if(scratch) {
-            int max_splits=32;
-            int64_t key_splits=(keys+127)/128;
-            if(use_128_q8 || use_256_fast) {
-                const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
-                const int base_tgs=std::max(kv*n_gqa*r_groups,1);
-                max_splits=std::clamp((cores*4+base_tgs-1)/base_tgs,8,32);
-                if(use_256_fast && keys>=256 && base_tgs<cores*2) key_splits=(keys+63)/64;
-            }
-            splits=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
-            splits=int(std::min<size_t>(size_t(splits),kSplitFloats/(size_t(rows)*heads*(dim+2))));
-            splits=std::max(1,splits);
+        int max_splits=32;
+        int64_t key_splits=(keys+127)/128;
+        if(use_128_vec || use_256_fast) {
+            const int cores=std::max(metal_detail::hw_topo().gpu_cores,1);
+            const int base_tgs=std::max(kv*n_gqa*r_groups,1);
+            max_splits=std::clamp((cores*4+base_tgs-1)/base_tgs,8,32);
+            if(use_256_fast && keys>=256 && base_tgs<cores*2) key_splits=(keys+63)/64;
+        }
+        int desired=int(std::min<int64_t>(key_splits,int64_t(max_splits)));
+        desired=int(std::min<size_t>(size_t(desired),kAttnSplitFloats/(size_t(rows)*heads*(dim+2))));
+        if(desired>1) {
+            scratch=attn_split_scratch();
+            if(scratch) splits=desired;
         }
     }
     int groups=1;
@@ -319,8 +1403,7 @@ bool flash_mpp_ready() {
     if(metal_detail::metal_force_m3_enabled()) return false;
     static const bool ready=[] {
         try {
-            const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
-            if(no_mpp && std::string(no_mpp)=="1") return false;
+            if(strata::poly::env::env_flag_default("STRATA_METAL_FLASH_NO_MPP",false,strata::poly::env::BoolParse::ExactOne)) return false;
             std::string error;
             return strata::poly::metal_detail::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
         } catch (...) {
@@ -360,6 +1443,22 @@ bool flash128_fast_ready() {
         } catch (...) {
             return false;
         }
+    }();
+    return ready;
+}
+const std::string& flash_gqa_dkv_source() {
+    static const std::string source=std::string("#define POLY_FLASH128_GQA_DKV 1\n")+flash_mpp_source();
+    return source;
+}
+bool flash128_gqa_dkv_ready() {
+    static const bool ready=[] {
+        if(!flash_mpp_ready()) return false;
+        std::string error;
+        const char* src=flash_gqa_dkv_source().c_str();
+        auto* p_dq=strata::poly::metal_detail::pipeline("poly_flash_gqa16_dkv",src,"poly_q8_to_f16_kv_128",error);
+        auto* p_fa=strata::poly::metal_detail::pipeline("poly_flash_gqa16_dkv",src,"poly_flash_128_gqa16_32x64_dkv_f16",error);
+        return p_dq && gpu::metal::max_threads(p_dq)>=256u &&
+               p_fa && gpu::metal::max_threads(p_fa)>=128u;
     }();
     return ready;
 }
@@ -403,8 +1502,133 @@ FlashQStore& flash_q_store() {
     static FlashQStore store;
     return store;
 }
+// Non-captured prefill-only scratch for Q8_0 / NVFP4 -> FP16 KV pre-dequantize.
+// Frees the previous buffer immediately after syncing ONLY that stream on growth (no permanent retired doubling),
+// and releases cleanly on end_read() / teardown so persistent VRAM drops to 0 B after prefill.
+struct FlashKv16Store {
+    struct Slot {
+        void* buf=nullptr;
+        size_t cap=0;
+    };
+    std::mutex mu;
+    std::unordered_map<void*,Slot> slots;
+    std::atomic<size_t> total_bytes{0};
+    ~FlashKv16Store() {
+        bool any=false;
+        for(const auto& kv_it:slots) if(kv_it.second.buf) any=true;
+        if(any) {
+            gpu::device_synchronize();
+            for(const auto& kv_it:slots) if(kv_it.second.buf) gpu::free_device(kv_it.second.buf);
+        }
+        total_bytes.store(0,std::memory_order_relaxed);
+    }
+    void* ensure(void* st,size_t need,size_t max_bytes) {
+        if(need==0 || need>max_bytes) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        Slot& sl=slots[st];
+        if(sl.buf && sl.cap>=need) return sl.buf;
+        if(gpu::stream_capturing(static_cast<gpu::Stream>(st))) return nullptr;
+        constexpr size_t kStep16M=size_t(16u)<<20;
+        size_t alloc_bytes=0;
+        if(need<=kStep16M) {
+            alloc_bytes=size_t(1u)<<20;
+            while(alloc_bytes<need && alloc_bytes<kStep16M) alloc_bytes<<=1;
+        } else {
+            alloc_bytes=((need+kStep16M-1u)/kStep16M)*kStep16M;
+        }
+        if(alloc_bytes>max_bytes) alloc_bytes=max_bytes;
+        if(sl.buf) {
+            gpu::stream_synchronize(static_cast<gpu::Stream>(st));
+            gpu::free_device(sl.buf);
+            total_bytes.fetch_sub(sl.cap,std::memory_order_relaxed);
+            sl.buf=nullptr;
+            sl.cap=0;
+        }
+        void* next=nullptr;
+        if(gpu::malloc_device_raw(&next,alloc_bytes)!=gpu::kSuccess) {
+            (void)gpu::get_last_error();
+            return nullptr;
+        }
+        sl.buf=next;
+        sl.cap=alloc_bytes;
+        total_bytes.fetch_add(alloc_bytes,std::memory_order_relaxed);
+        return sl.buf;
+    }
+    void release_stream(void* st) noexcept {
+        if(gpu::stream_capturing(static_cast<gpu::Stream>(st))) return;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it=slots.find(st);
+        if(it==slots.end() || !it->second.buf) return;
+        gpu::stream_synchronize(static_cast<gpu::Stream>(st));
+        gpu::free_device(it->second.buf);
+        const size_t freed=it->second.cap;
+        it->second.buf=nullptr;
+        it->second.cap=0;
+        slots.erase(it);
+        total_bytes.fetch_sub(freed,std::memory_order_relaxed);
+    }
+    size_t allocated_bytes() const noexcept {
+        return total_bytes.load(std::memory_order_relaxed);
+    }
+};
+FlashKv16Store& flash_kv16_store() {
+    static FlashKv16Store store;
+    return store;
+}
 }
 namespace metal_detail {
+bool attn128_f16_fast_enabled() noexcept {
+    const int ov=g_attn128_f16_fast_override.load(std::memory_order_acquire);
+    if(__builtin_expect(ov>=0,0)) return ov!=0;
+    static const bool env_on=(parse_optional_bool_env("STRATA_METAL_ATTN128_F16_FAST")==1);
+    return env_on;
+}
+void set_attn128_f16_fast_for_test(int mode) noexcept {
+    g_attn128_f16_fast_override.store(mode,std::memory_order_release);
+}
+bool attn128_g3_enabled() noexcept {
+    const int ov=g_attn128_g3_override.load(std::memory_order_acquire);
+    if(__builtin_expect(ov>=0,0)) return ov!=0;
+    static const bool env_on=(parse_optional_bool_env("STRATA_METAL_ATTN128_G3")==1);
+    return env_on;
+}
+void set_attn128_g3_for_test(int mode) noexcept {
+    g_attn128_g3_override.store(mode,std::memory_order_release);
+}
+void attend_128_g3(const float* q,const uint16_t* kcache,const uint16_t* vcache,Kvq8 kq,Kvq8 vq,int64_t pos,
+                   int rows,float* out,int dim,int n_head,int kv_heads,float scale,int window,int ring,bool whole,
+                   const long long* at,int room,int sink_len,float* ml_out,void* stream) {
+    if(rows<=0) return;
+    if(dim!=128 || kv_heads<=0 || n_head<=0 || (n_head%kv_heads)!=0 || rows>8) {
+        throw std::invalid_argument("Metal attend_128_g3: unsupported shape (requires dim==128, 1<=rows<=8)");
+    }
+    const int per=n_head/kv_heads;
+    if(per<1 || per>3) {
+        throw std::invalid_argument("Metal attend_128_g3: requires 1 <= n_head / kv_heads <= 3");
+    }
+    if(at!=nullptr && room<1) {
+        throw std::invalid_argument("Metal attend_128_g3: at != nullptr requires room >= 1");
+    }
+    if(!q || !out) {
+        throw std::invalid_argument("Metal attend_128_g3: null q or out pointer");
+    }
+    const bool is_q8=(kq.codes!=nullptr || kq.scales!=nullptr || vq.codes!=nullptr || vq.scales!=nullptr);
+    if(is_q8) {
+        if(!kq.codes || !kq.scales || !vq.codes || !vq.scales) {
+            throw std::invalid_argument("Metal attend_128_g3: incomplete Q8_0 KV pointers");
+        }
+        if((kq.rs && kq.rs!=size_t(kv_heads)*128u) || (vq.rs && vq.rs!=size_t(kv_heads)*128u)) {
+            throw std::invalid_argument("Metal attend_128_g3: q8 cache rows must be kv_heads * 128 codes apart");
+        }
+    } else if(!kcache || !vcache) {
+        throw std::invalid_argument("Metal attend_128_g3: null FP16 KV pointers");
+    }
+    if(ring>0 && sink_len>0) {
+        throw std::invalid_argument("Metal attend_128_g3: ring > 0 cannot be combined with sink_len > 0");
+    }
+    run_attn128_g3(q,kcache,vcache,kq,vq,pos,rows,out,n_head,kv_heads,scale,window,ring,whole,at,room,
+                   std::max(sink_len,0),ml_out,stream);
+}
 const char* metal_flash_backend_name() {
     if(flash_mpp_ready()) return "metal4";
     if(flash_mma_ready()) return "metal3-mma";
@@ -429,8 +1653,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         Tgq32x32=14, Tgq32x64=15, Tgq32x64Sg8=16
     };
     static const Flash256Mode flash256_mode=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH256_FAST");
-        if(!e || !*e || std::string_view(e)=="1" || std::string_view(e)=="auto") return Flash256Mode::Auto;
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH256_FAST");
+        if(!e || std::string_view(e)=="1" || std::string_view(e)=="auto") return Flash256Mode::Auto;
         const std::string_view v(e);
         if(v=="0") return Flash256Mode::Legacy;
         if(v=="32x32") return Flash256Mode::Dev32x32;
@@ -451,8 +1675,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return Flash256Mode::Auto;
     }();
     static const bool flash256_mma=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH256_MMA");
-        return !(e && std::string(e)=="0");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH256_MMA");
+        return !(e && std::string_view(e)=="0");
     }();
     // A head of 512 (Gemma 4's global layers) has its own simdgroup-matrix kernel in flash_mma.metal (pure Metal 3, so
     // it runs with or without Metal 4 / MPP) for 1 to 8 query heads a KV head over an fp16 cache;
@@ -460,8 +1684,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     // flash_mma.metal has the kernel's Q8_0 variant, but no Metal model reads a 512-wide head from a Q8_0 cache yet
     // (Gemma 4 has no int8 cache on Metal), so nothing has checked it end to end.
     static const bool flash512_mma=[] {
-        const char* e=std::getenv("STRATA_METAL_FLASH512_MMA");
-        return !(e && std::string(e)=="0");
+        const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH512_MMA");
+        return !(e && std::string_view(e)=="0");
     }();
     const int per=heads/kv;
     const bool mma_ok=flash_mma_ready();
@@ -496,6 +1720,70 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     const size_t sf[11]={q_b,0,0,q_b,0,0,0,0,0,0,ml_b};
     if(use_256_fast) {
         const bool is_apple10=metal_detail::hw_topo().is_apple10;
+        // Apple10 >= 64 GiB verified tier: dequantize linear Q8_0 KV once into transient FP16 scratch
+        // (released back to 0 B on end_read() via Engine::release_muse_prefill_scratch()) and run
+        // poly_flash_256_tgq_32x64_sg4 directly.
+        if(is_q8 && ring==0 && rows>=128 &&
+           flash256_mode==Flash256Mode::Auto &&
+           metal_detail::metal_apple10_64g_fast_enabled() &&
+           !gpu::stream_capturing(static_cast<gpu::Stream>(s)) &&
+           kq.scales && vq.codes && vq.scales &&
+           ((uintptr_t(kq.codes)|uintptr_t(vq.codes))&15ULL)==0ULL &&
+           pos>=0 && pos<=int64_t(INT_MAX)-int64_t(rows)) {
+            constexpr size_t kMaxKv16Scratch=size_t(512)<<20;
+            const uint64_t k_len=uint64_t(pos)+uint64_t(rows);
+            const uint64_t max_klen_by_bytes=(uint64_t(kMaxKv16Scratch)/1024ULL)/uint64_t(kv);
+            if(k_len>0 && k_len<=max_klen_by_bytes) {
+                const uint64_t total_blocks=k_len*uint64_t(kv)*8ULL;
+                const uint64_t k_codes_b=k_len*uint64_t(kv)*256ULL;
+                const uint64_t k_scales_b=k_len*uint64_t(kv)*16ULL;
+                const uint64_t kv_plane_b=((k_codes_b*2ULL)+255ULL)&~uint64_t(255ULL);
+                const uint64_t kv_total_b=kv_plane_b*2ULL;
+                if(total_blocks<=uint64_t(UINT32_MAX-255u) && kv_total_b<=kMaxKv16Scratch) {
+                    void* kv16=flash_kv16_store().ensure(s,size_t(kv_total_b),kMaxKv16Scratch);
+                    if(kv16) {
+                        void* k16=kv16;
+                        void* v16=static_cast<uint8_t*>(kv16)+kv_plane_b;
+                        Args adq;
+                        adq.p[1]=k16; adq.p[2]=v16;
+                        adq.p[5]=kq.codes; adq.p[6]=kq.scales;
+                        adq.p[7]=vq.codes; adq.p[8]=vq.scales;
+                        adq.pos=int64_t(k_len); adq.dim=256; adq.kv=kv;
+                        const void* refs_dq[5]={kq.codes,kq.scales,vq.codes,vq.scales,kv16};
+                        const gpu::metal::Access m_dq[5]={gpu::metal::Access::R,gpu::metal::Access::R,
+                                                          gpu::metal::Access::R,gpu::metal::Access::R,
+                                                          gpu::metal::Access::W};
+                        const size_t s_dq[5]={size_t(k_codes_b),size_t(k_scales_b),
+                                              size_t(k_codes_b),size_t(k_scales_b),
+                                              size_t(kv_total_b)};
+                        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                            const uint64_t dq_bytes=2ULL*(k_codes_b+k_scales_b)+kv_total_b;
+                            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,dq_bytes,0);
+                        }
+                        const uint32_t dq_grid=uint32_t((total_blocks+255ULL)/256ULL);
+                        run("poly_dequant_q8_kv_256_f16",adq,s,{dq_grid,1u,1u},
+                            {refs_dq,5,true,nullptr,m_dq,s_dq},256u);
+
+                        Args af=a;
+                        af.p[1]=k16; af.p[2]=v16;
+                        af.p[5]=nullptr; af.p[6]=nullptr; af.p[7]=nullptr; af.p[8]=nullptr;
+                        const size_t sf_dkv[11]={q_b,size_t(kv_plane_b),size_t(kv_plane_b),q_b,0,0,0,0,0,0,ml_b};
+                        const uint32_t m_tot=uint32_t(rows*per);
+                        const uint32_t n_qtiles=(m_tot+31u)/32u;
+                        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                            const uint64_t kv_bytes=4ULL*uint64_t(keys)*uint64_t(kv)*256ULL;
+                            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                                          2ULL*uint64_t(q_b)+kv_bytes,
+                                                          4ULL*uint64_t(rows)*uint64_t(heads)*uint64_t(keys)*256ULL);
+                        }
+                        metal_detail::dispatch("poly_flash",flash_mpp_source(),"poly_flash_256_tgq_32x64_sg4",af,s,
+                                               {n_qtiles,uint32_t(kv),1},
+                                               128u,{af.p,11,true,nullptr,mf,sf_dkv});
+                        return;
+                    }
+                }
+            }
+        }
         const bool can_devkv=(!is_q8 && ring==0);
         const Flash256Mode v1_fallback=is_apple10 ? Flash256Mode::Dev32x32 : Flash256Mode::Dev32x32a;
         auto is_devkv_mode=[](Flash256Mode m) {
@@ -602,10 +1890,103 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     }
     if(use_mpp) {
         if(dim==128) {
+            // Apple10 GQA-16 direct-device-KV path (verified tier default or C++ override).
+            // FP16 KV requires linear contiguous KV (ring==0, or non-wrapping SWA with pos + rows <= ring);
+            // Q8_0 KV additionally supports ring-buffered SWA via poly_q8_to_f16_kv_128 linearization.
+            const bool linear_kv=(ring==0) ||
+                                 (ring>0 && pos>=0 && rows>=1 &&
+                                  uint64_t(pos)+uint64_t(rows)<=uint64_t(ring));
+            const int64_t first_kv=(is_q8 && ring>0 && window>0 && pos>int64_t(window)-1)
+                                       ? (pos-int64_t(window)+1)
+                                       : 0;
+            const uint64_t k_len=(pos>=0 && rows>=1 && pos>=first_kv)
+                                     ? (uint64_t(pos-first_kv)+uint64_t(rows))
+                                     : 0ULL;
+            const bool swa_ring_ok=is_q8 && ring>0 && window>0 && pos>=0 && rows>=1 &&
+                                   k_len>0 && k_len<=uint64_t(ring);
+            const bool kv_ok=linear_kv || swa_ring_ok;
+            const bool gqa_dkv_can_q8=!is_q8 ||
+                                        (window>=0 && kq.scales && vq.codes && vq.scales &&
+                                         ((uintptr_t(kq.codes)|uintptr_t(vq.codes))&15ULL)==0ULL &&
+                                         !gpu::stream_capturing(static_cast<gpu::Stream>(s)));
+            if(flash128_gqa_dkv_enabled() && metal_detail::hw_topo().is_apple10 &&
+               per==16 && kv>=1 && rows>=1 && pos>=0 && kv_ok &&
+               int64_t(rows)<=int64_t(INT_MAX/16) &&
+               k_len<=uint64_t(INT_MAX) &&
+               gqa_dkv_can_q8 && flash128_gqa_dkv_ready()) {
+                const uint32_t m_tot=uint32_t(rows)*uint32_t(per);
+                const uint32_t n_qtiles=(m_tot+31u)/32u;
+                if(!is_q8) {
+                    if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                        const uint64_t kv_bytes=4ULL*uint64_t(keys)*uint64_t(kv)*128ULL;
+                        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                                      2ULL*uint64_t(q_b)+kv_bytes,
+                                                      4ULL*uint64_t(rows)*uint64_t(heads)*uint64_t(keys)*128ULL);
+                    }
+                    metal_detail::dispatch("poly_flash_gqa16_dkv",flash_gqa_dkv_source(),"poly_flash_128_gqa16_32x64_dkv_f16",a,s,
+                                           {n_qtiles,uint32_t(kv),1},128u,{a.p,11,true,nullptr,mf,sf});
+                    return;
+                }
+                constexpr size_t kMaxKv16Scratch=size_t(512)<<20;
+                const uint64_t max_klen_by_bytes=(uint64_t(kMaxKv16Scratch)/512ULL)/uint64_t(kv);
+                if(k_len>0 && k_len<=max_klen_by_bytes) {
+                    const uint64_t total_blocks=k_len*uint64_t(kv)*4ULL;
+                    const uint64_t dst_codes_b=k_len*uint64_t(kv)*128ULL;
+                    const uint64_t dst_scales_b=k_len*uint64_t(kv)*8ULL;
+                    const uint64_t src_rows=(ring>0) ? uint64_t(ring) : k_len;
+                    const uint64_t src_codes_b=src_rows*uint64_t(kv)*128ULL;
+                    const uint64_t src_scales_b=src_rows*uint64_t(kv)*8ULL;
+                    const uint64_t kv_plane_b=((dst_codes_b*2ULL)+255ULL)&~uint64_t(255ULL);
+                    const uint64_t kv_total_b=kv_plane_b*2ULL;
+                    if(total_blocks<=uint64_t(UINT32_MAX) && kv_total_b<=kMaxKv16Scratch) {
+                        void* kv16=flash_kv16_store().ensure(s,size_t(kv_total_b),kMaxKv16Scratch);
+                        if(kv16) {
+                            void* k16=kv16;
+                            void* v16=static_cast<uint8_t*>(kv16)+kv_plane_b;
+                            Args adq{};
+                            adq.p[1]=k16; adq.p[2]=v16;
+                            adq.p[5]=kq.codes; adq.p[6]=kq.scales;
+                            adq.p[7]=vq.codes; adq.p[8]=vq.scales;
+                            adq.pos=int64_t(k_len); adq.dim=128; adq.kv=kv;
+                            adq.ring=(ring>0 && (first_kv>0 || !linear_kv)) ? ring : 0;
+                            adq.rows=(adq.ring>0) ? int(uint64_t(first_kv)%uint64_t(ring)) : 0;
+                            const void* refs_dq[5]={kq.codes,kq.scales,vq.codes,vq.scales,kv16};
+                            const gpu::metal::Access m_dq[5]={gpu::metal::Access::R,gpu::metal::Access::R,
+                                                              gpu::metal::Access::R,gpu::metal::Access::R,
+                                                              gpu::metal::Access::W};
+                            const size_t s_dq[5]={size_t(src_codes_b),size_t(src_scales_b),
+                                                  size_t(src_codes_b),size_t(src_scales_b),
+                                                  size_t(kv_total_b)};
+                            if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                                const uint64_t dq_bytes=2ULL*(dst_codes_b+dst_scales_b)+kv_total_b;
+                                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,dq_bytes,0);
+                            }
+                            const uint32_t dq_grid=uint32_t((total_blocks+255ULL)/256ULL);
+                            metal_detail::dispatch("poly_flash_gqa16_dkv",flash_gqa_dkv_source(),"poly_q8_to_f16_kv_128",adq,s,
+                                                   {dq_grid,1,1},256u,{refs_dq,5,true,nullptr,m_dq,s_dq});
+                            Args af=a;
+                            af.p[1]=k16; af.p[2]=v16;
+                            af.p[5]=nullptr; af.p[6]=nullptr; af.p[7]=nullptr; af.p[8]=nullptr;
+                            af.pos=pos-first_kv;
+                            af.ring=0;
+                            const size_t sf_dkv[11]={q_b,size_t(kv_plane_b),size_t(kv_plane_b),q_b,0,0,0,0,0,0,ml_b};
+                            if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                                const uint64_t kv_bytes=4ULL*uint64_t(keys)*uint64_t(kv)*128ULL;
+                                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                                              2ULL*uint64_t(q_b)+kv_bytes,
+                                                              4ULL*uint64_t(rows)*uint64_t(heads)*uint64_t(keys)*128ULL);
+                            }
+                            metal_detail::dispatch("poly_flash_gqa16_dkv",flash_gqa_dkv_source(),"poly_flash_128_gqa16_32x64_dkv_f16",af,s,
+                                                   {n_qtiles,uint32_t(kv),1},128u,{af.p,11,true,nullptr,mf,sf_dkv});
+                            return;
+                        }
+                    }
+                }
+            }
             enum class Flash128Mode : int { Legacy=0, Auto=1, Dev32x32=2, Dev64x64=3, Dev64x32=4, Tg32x64=5 };
             static const Flash128Mode flash128_mode=[] {
-                const char* e=std::getenv("STRATA_METAL_FLASH128_FAST");
-                if(!e || !*e || std::string(e)=="1") return Flash128Mode::Auto;
+                const char* e=strata::poly::env::env_nonempty_str("STRATA_METAL_FLASH128_FAST");
+                if(!e || std::string_view(e)=="1") return Flash128Mode::Auto;
                 const std::string v(e);
                 if(v=="0") return Flash128Mode::Legacy;
                 if(v=="32x32d") return Flash128Mode::Dev32x32;
@@ -680,5 +2061,130 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     push_attn_prof(q_b);
     metal_detail::dispatch("poly_flash_mma",flash_mma_source(),name,a,s,{uint32_t(kv*n_gqa),uint32_t((rows+qt-1)/qt),1},
                            128u,{a.p,11,true,nullptr,mf,sf});
+}
+
+namespace {
+struct Nvfp4ToF16KvArgs {
+    const void* k_nvfp4 = nullptr;
+    const void* v_nvfp4 = nullptr;
+    void*       k_out = nullptr;
+    void*       v_out = nullptr;
+    int64_t     k_len = 0;
+    int32_t     n_kv = 0;
+    int32_t     pad = 0;
+};
+static_assert(sizeof(Nvfp4ToF16KvArgs) == 48);
+
+MTL::ComputePipelineState* kv_nvfp4_dequant_pipeline() noexcept {
+    static MTL::ComputePipelineState* const pipe = []() -> MTL::ComputePipelineState* {
+        try {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kKvNvfp4DequantLibName,
+                metal_detail::kKvNvfp4DequantMslSource,
+                "poly_nvfp4_to_f16_kv_128", err, /*fast_math=*/false);
+            return (p != nullptr && gpu::metal::max_threads(p) >= 256u) ? p : nullptr;
+        } catch (...) {
+            return nullptr;
+        }
+    }();
+    return pipe;
+}
+}  // namespace
+
+bool try_attend_batch_128_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                int64_t pos, int rows, float* score, size_t score_n, float* awork,
+                                float* out, int dim, int heads, int kv, float scale, void* stream) {
+    if (dim != 128 || kv < 1 || heads <= 0 || (heads % kv) != 0 || rows < 1 || pos < 0 ||
+        !q || !out || !k_nvfp4 || !v_nvfp4 || !gpu::metal::optimize() ||
+        gpu::stream_capturing(static_cast<gpu::Stream>(stream)) ||
+        ((uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4)) & 7ULL) != 0ULL) {
+        return false;
+    }
+    if (pos > int64_t(INT_MAX) - int64_t(rows)) return false;
+    const uint64_t k_len = uint64_t(pos) + uint64_t(rows);
+    constexpr size_t kMaxKv16Scratch = size_t(512) << 20;
+    const uint64_t max_klen_by_bytes = (uint64_t(kMaxKv16Scratch) / 512ULL) / uint64_t(kv);
+    if (k_len == 0 || k_len > max_klen_by_bytes) return false;
+    const uint64_t kv_plane_b = ((k_len * uint64_t(kv) * 256ULL) + 255ULL) & ~uint64_t(255ULL);
+    const uint64_t kv_total_b = kv_plane_b * 2ULL;
+    const uint64_t total_groups = k_len * uint64_t(kv) * 8ULL;
+    if (total_groups > uint64_t(UINT32_MAX - 255u) || kv_total_b > kMaxKv16Scratch) return false;
+
+    MTL::ComputePipelineState* p_dq = kv_nvfp4_dequant_pipeline();
+    if (!p_dq) return false;
+
+    void* kv16 = flash_kv16_store().ensure(stream, size_t(kv_total_b), kMaxKv16Scratch);
+    if (!kv16) return false;
+
+    void* k16 = kv16;
+    void* v16 = static_cast<uint8_t*>(kv16) + kv_plane_b;
+    Nvfp4ToF16KvArgs adq;
+    adq.k_nvfp4 = k_nvfp4;
+    adq.v_nvfp4 = v_nvfp4;
+    adq.k_out = k16;
+    adq.v_out = v16;
+    adq.k_len = int64_t(k_len);
+    adq.n_kv = kv;
+
+    const uint64_t nv4_plane_b = k_len * uint64_t(kv) * 72ULL;
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, 2ULL * nv4_plane_b + kv_total_b, 0);
+    }
+    const void* refs_dq[3] = {k_nvfp4, v_nvfp4, kv16};
+    const gpu::metal::Access m_dq[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t s_dq[3] = {size_t(nv4_plane_b), size_t(nv4_plane_b), size_t(kv_total_b)};
+    const uint32_t dq_grid = uint32_t((total_groups + 255ULL) / 256ULL);
+    auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), p_dq, &adq, sizeof(adq),
+                                   {dq_grid, 1u, 1u}, {256u, 1u, 1u}, 0,
+                                   {refs_dq, 3, true, nullptr, m_dq, s_dq});
+    if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+
+    attend_batch(nullptr, q, static_cast<const uint16_t*>(k16), static_cast<const uint16_t*>(v16),
+                 pos, rows, score, score_n, awork, out, dim, heads, kv, scale, stream,
+                 0, 0, false, Kvq8{}, Kvq8{}, nullptr, nullptr, 0);
+    return true;
+}
+
+void warm_attention_pipelines() noexcept {
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::hw_topo().is_apple10 || !gpu::metal::optimize() ||
+        !metal_detail::mm_backend_is_m4()) {
+        return;
+    }
+    if (flash128_gqa_dkv_enabled()) {
+        (void) flash128_gqa_dkv_ready();
+    }
+    if (attn_q8_mpp_flag_on()) {
+        (void) attn_q8_mpp_pipelines();
+        if (metal_detail::metal_autotune_enabled()) {
+            const auto& topo = metal_detail::hw_topo();
+            if (metal_detail::is_apple10_pro_64g_tier(topo) && !metal_detail::is_apple10_ultra_96g_tier(topo)) {
+                try {
+                    if (metal_detail::is_apple10_gen17(topo) &&
+                        metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) {
+                        if (!muse_attn_q8_v4_pipes(/*allow_probe=*/true).ready) {
+                            (void) attn_q8_mpp_solo_v3_pipe();
+                        }
+                    }
+                } catch (...) {
+                }
+            } else if (metal_detail::is_apple10_ultra_96g_tier(topo)) {
+                (void) attn_q8_mpp_solo_v1_pipe();
+            }
+        }
+    }
+}
+
+void metal_flash128_gqa_dkv_set_override(int mode) noexcept {
+    g_flash128_gqa_dkv_override.store(mode, std::memory_order_relaxed);
+}
+
+void metal_flash_kv16_release_stream(void* stream) noexcept {
+    flash_kv16_store().release_stream(stream);
+}
+
+size_t metal_flash_kv16_allocated_bytes() noexcept {
+    return flash_kv16_store().allocated_bytes();
 }
 }

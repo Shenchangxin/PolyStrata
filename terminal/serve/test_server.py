@@ -6446,6 +6446,67 @@ class NvmlPcieTraffic(unittest.TestCase):
     def test_it_is_read_again_once(self):
         self.assertEqual(self.reads(self.WRAPPED, self.WRAPPED, 2048), (None, 1))
 
+    def test_read_mem_queries_only_memory_info_and_free_vram_fallback(self):
+        import ctypes
+        from serve import server, telemetry
+
+        calls = []
+
+        class MemOnlyLib:
+            def nvmlDeviceGetMemoryInfo(self, dev, ptr):
+                calls.append("mem")
+                obj = ctypes.cast(ptr, ctypes.POINTER(telemetry._Nvml.Mem)).contents
+                obj.total = 8 << 30
+                obj.used = 3 << 30
+                obj.free = 5 << 30
+                return 0
+
+            def __getattr__(self, name):
+                def _fail(*_a, **_kw):
+                    raise AssertionError(f"read_mem() must not call {name}")
+                return _fail
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.dev, nv.lib = ctypes.c_void_p(1), MemOnlyLib()
+        self.assertEqual(nv.read_mem(), {"mem_used": 3 << 30, "mem_total": 8 << 30})
+        self.assertEqual(calls, ["mem"])
+
+        # Error status / OSError returns {}.
+        class ErrLib:
+            def nvmlDeviceGetMemoryInfo(self, dev, ptr):
+                return 9
+
+        nv_err = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv_err.dev, nv_err.lib = ctypes.c_void_p(1), ErrLib()
+        self.assertEqual(nv_err.read_mem(), {})
+
+        # free_vram_mib and gpu_vram_mib prefer read_mem() when present, without calling read().
+        class FastStub:
+            def ok(self):
+                return True
+
+            def read_mem(self):
+                return {"mem_total": 8 << 30, "mem_used": 2 << 30}
+
+            def read(self):
+                raise AssertionError("read() must not be called when read_mem() exists")
+
+        with mock.patch.object(telemetry, "gpu_reader", return_value=FastStub()):
+            self.assertEqual(telemetry.free_vram_mib(0), 6 << 10)
+            self.assertEqual(server.gpu_vram_mib([0]), {0: 8 << 10})
+
+        # Legacy stub without read_mem() falls back cleanly to read().
+        class LegacyStub:
+            def ok(self):
+                return True
+
+            def read(self):
+                return {"mem_total": 12 << 30, "mem_used": 4 << 30}
+
+        with mock.patch.object(telemetry, "gpu_reader", return_value=LegacyStub()):
+            self.assertEqual(telemetry.free_vram_mib(0), 8 << 10)
+            self.assertEqual(server.gpu_vram_mib([0]), {0: 12 << 10})
+
 
 class AmdTelemetry(unittest.TestCase):
     """#301: the AMD backend's readings from a fake amdgpu sysfs tree: KFD node -> render node, as setup numbers the
@@ -7046,13 +7107,15 @@ class ImageSources(unittest.TestCase):
 
     def test_network_paths_are_refused_before_any_look(self):
         from serve.server import Vision
-        with mock.patch("os.path.isfile") as isfile, mock.patch.object(Path, "read_bytes") as read:
+        with mock.patch("os.open") as os_open, mock.patch("os.path.isfile") as isfile, \
+                mock.patch.object(Path, "read_bytes") as read:
             for src in self.NETWORK:
                 with self.subTest(src=src), self.assertRaisesRegex(ValueError, "network paths"):
                     Vision.load(src)
+        os_open.assert_not_called()
         isfile.assert_not_called()
         read.assert_not_called()
-        with tempfile.TemporaryDirectory() as d:                    # files on this computer load as before
+        with tempfile.TemporaryDirectory() as d:                    # files on this computer load directly via Vision.load
             f = Path(d) / "x.png"
             f.write_bytes(b"\x89PNG\r\n\x1a\n")
             for src in (str(f), "file://" + str(f), "data:image/png;base64,iVBORw0KGgo="):
@@ -7068,7 +7131,8 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
+            with mock.patch("os.open", side_effect=PermissionError("denied")), \
+                    self.assertRaisesRegex(ValueError, "could not be read from"):
                 Vision.load(str(f))
 
     def test_a_url_is_read_up_to_the_cap(self):
@@ -7097,7 +7161,9 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            # Loopback is blocked by default SSRF checks (verified in test_security.py); allow it only here to test caps.
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), \
+                    mock.patch.object(server, "_is_public_image_ip", return_value=True):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
@@ -7171,6 +7237,21 @@ class ImageSources(unittest.TestCase):
                 self.assertEqual(vision.got, [])                    # nothing was read
                 svc.trusted_origins = ["https://app.example"]
                 data = "data:image/png;base64,iVBORw0KGgo="
+                # Local filesystem paths are disabled over the HTTP API by default, even without Origin (curl/SDKs).
+                for headers in ({"Content-Type": "application/json"},
+                                {"Content-Type": "application/json", "Origin": "http://" + host},
+                                {"Content-Type": "application/json", "Origin": "https://app.example"}):
+                    with self.subTest(mode="default-deny", headers=headers):
+                        status, b = post("/v1/chat/completions", f, headers)
+                        self.assertEqual(status, 400, b)
+                        self.assertIn("disabled", b["error"]["message"])
+                self.assertEqual(vision.got, [])                    # nothing was read
+                # Explicit opt-in allowlist (svc.image_dirs) permits files strictly inside that directory for
+                # non-foreign callers, while foreign origins and outside paths stay refused.
+                svc.image_dirs = [Path(d)]
+                status, b = post("/v1/chat/completions", f, page)
+                self.assertEqual(status, 400, b)
+                self.assertIn("another origin", b["error"]["message"])
                 for src, headers in ((data, page),                  # the page's own picture
                                      (f, {"Content-Type": "application/json"}),           # curl, SDKs, agents
                                      (f, {"Content-Type": "application/json", "Origin": "http://" + host}),
@@ -9755,7 +9836,7 @@ class M21LoadsPinAndStateArenaTests(unittest.TestCase):
                         {"role": "system", "content": "System rules before screenshot."},
                         {"role": "user", "content": [
                             {"type": "text", "text": "Look at screenshot"},
-                            {"type": "image_url", "image_url": {"url": "screen1.png"}},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
                         ]},
                     ],
                     "strata_pin": {"name": "turn0", "resident": "ram", "prefill_only": False},

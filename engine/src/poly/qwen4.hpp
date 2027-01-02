@@ -10,10 +10,14 @@
 
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
+#include "cuda_elastic_evict_policy.hpp"
+#include "cuda_hk_flat_prefill.hpp"
+#include "cuda_pb_trim_policy.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
 #include "draft_graph_policy.hpp"
 #include "engine.hpp"
+#include "gdn_lazy_commit.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "kv_cold_io_pool.hpp"
@@ -24,11 +28,20 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "solo_tree16_leviathan.hpp"
 #include "split_dflash2.hpp"
 #include "strata/ngram/ple_reader.hpp"
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/gr_a10_b32.hpp"
+#include "../../metal/src/poly/gr_mpp_i8.hpp"
+#include "../../metal/src/poly/qsa_cow_score_a10.hpp"
+#include "../../metal/src/poly/quantized.hpp"
+#else
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
+#if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
+#include "qwen4_gr_prefill_sm120.hpp"
+#endif
 #endif
 
 #include <array>
@@ -44,6 +57,12 @@
 #include <vector>
 
 namespace strata::poly {
+
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+struct QsaA10SeqsGroupDesc;
+}  // namespace metal_detail
+#endif
 
 struct QsaSegSlot;
 
@@ -94,9 +113,11 @@ public:
         if (mode > 0) return true;
         return !is_windows || all_experts_cached;
     }
+#if defined(STRATA_GPU_METAL) || ((!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP))
+    int step_multi_max_rows() const override;
+#endif
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
-    int step_multi_max_rows() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
     static bool metal_gpu_ple_enabled() noexcept;
@@ -113,6 +134,7 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
+    uint64_t estimate_solo_kv_vram_bytes(int max_ctx) const override;
     Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
     Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
     void begin_pass() override;
@@ -120,6 +142,7 @@ protected:
     void load_drafter() override;
 #if !defined(STRATA_GPU_METAL)
     void curated_head(float* logits, int rows, bool fast_tc = false);
+    void curated_head_slice(int row_off, int row_count, float* logits);
 #endif
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
@@ -133,13 +156,12 @@ protected:
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
     bool can_draft_extend() const override;
-    bool solo_df2_chain_tuned() const override;
     int draft_extend(int32_t anchor2, int offset, int32_t* toks, float* probs) override;
     bool is_dmtp_active() const override { return next_ ? next_->is_dmtp_active() : (dmtp_ != nullptr); }
 #if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
-    void clear_fused_draft() override;
 #endif
+    void clear_fused_draft() override;
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
@@ -149,8 +171,14 @@ protected:
     bool ro_step_verify_supported() const override;
     void ensure_ro_step_verify() override;
     void ensure_ro_step_mini_tree() override;
+    void ensure_ro_step_batch_tree16() override;
     void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) override;
+    void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) override;
     void fill_batch_kv_at(const long long* kv_at_host, int total_rows) override;
+    bool try_prepare_metal_tree16_indirect_step(const int* seqs, const int64_t* pos0, const int* counts,
+                                                const PolyTreeSpec16* trees16, int n, int R,
+                                                bool step_gpu_embed, std::vector<int>& out_wkey) override;
+    void clear_metal_tree16_indirect_step() noexcept override;
     void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                const int64_t* pos0, const int* kept, int n,
                                const PolyCommitPath* paths = nullptr) override;
@@ -158,21 +186,29 @@ protected:
     bool draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                             int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                             int max_drafts_cap = 0) override;
+    int batch_mini_tree_mode() const override;
     bool supports_batch_mini_tree() const override;
+    bool supports_batch_tree16() const override;
     int batch_mini_tree_m() const override;
+    int batch_tree16_m() const override;
+    int batch_tree16_max_n_act() const override;
+    int batch_tree16_xlane_max_m() const override;
     int batch_mini_tree_width() const override;
+    bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const override;
     bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                 int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                 PolyTreeSpec* trees_out, int max_drafts_cap = 0) override;
     int batch_df2_max_slots() const override;
     int batch_df2_max_rows() const override;
     int batch_df2_block_size() const override;
+    int batch_df2_max_draft_per_seq() const override;
     bool batch_df2_slot_ready(int seq) const override;
     bool draft_batch_df2(const int* seqs, const int32_t* anchors, const int64_t* pos0, const int* n_new, int n,
                          int max_drafts, int32_t* out_drafts, float* out_probs, bool use_step_taps = false,
                          const int* step_first = nullptr) override;
     bool step_ro_verify_supported() const override;
     void alloc_step_ro_verify() override;
+    int step_bmtp_gdn_ro_max_rows() const noexcept override;
     void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
                                const int64_t* pos0, int n) override;
 #if (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))   // SYCL: no tree verify yet (its kernels have no SYCL code)
@@ -185,11 +221,28 @@ protected:
 #endif
 #if defined(STRATA_GPU_METAL)
     bool tree16_verify_supported() const override;
+    bool tree16_residual_enabled() const override { return tree16_residual_en_ && tree16_verify_supported(); }
     int tree16_window_cap() const override;
     const PolyTreeSpec16* block_tree16() const override;
     bool tree16_verify_active(int t) const override;
     void prepare_tree16_verify(const PolyTreeSpec16& tree) override;
+    bool build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
+                                    uint64_t counter, SoloResidualTree16Result& out) const override;
 #endif
+    bool can_arm_solo_tree16_presubmit() const override;
+    bool arm_solo_tree16_presubmit(const SoloTree16PresubmitInput& in) override;
+    bool consume_solo_tree16_presubmit(SoloTree16PresubmitResult& out) override;
+    void finalize_solo_tree16_presubmit_keep(int kept_n, const PolyCommitPath& path, bool ending_request) override;
+    bool finish_solo_tree16_presubmit_draft() override;
+    bool has_solo_tree16_presubmit_draft(int32_t anchor) const override;
+    SoloTree16T2Status try_solo_tree16_t2_presubmit_step(const SoloTree16T2Input& in, int32_t* out_w,
+                                                         float* out_probs, PolyTreeSpec16* out_tree,
+                                                         SoloResidualTree16Result* out_res_tree) override;
+    void discard_solo_tree16_presubmit() noexcept override;
+    bool has_armed_solo_tree16_presubmit() const override;
+    bool launch_armed_solo_tree16_presubmit(const int32_t* tokens, int t, bool picks, bool use_topk) override;
+    void clear_armed_solo_tree16_presubmit() noexcept override;
+    void sync_solo_tree16_keep_if_inflight() noexcept override;
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -242,8 +295,10 @@ protected:
     void on_abandon_step() override;
     void on_drop_recordings() override;
     size_t arch_graph_count() const noexcept override;
+    size_t arch_state_graph_count() const noexcept override;
     void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const override;
     void clear_arch_graphs() override;
+    void clear_arch_state_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -260,8 +315,17 @@ protected:
                !(dmtp_slice_rows_ > 0 && (dmtp_slice_rows_ % 8) != 0) &&
                !(df2_slice_rows_ > 0 && (df2_slice_rows_ % 8) != 0);
     }
+    bool head_slices_aligned_16() const override {
+        return !(mtp_head_rows_ > 0 && !mtp_dvocab_ && (mtp_head_rows_ % 16) != 0) &&
+               !(dmtp_slice_rows_ > 0 && (dmtp_slice_rows_ % 16) != 0) &&
+               !(df2_slice_rows_ > 0 && (df2_slice_rows_ % 16) != 0);
+    }
 #endif
     size_t shrink_arch_host_ram(size_t target_bytes) override;
+    void on_foreground_decode(bool active) noexcept override {
+        if (active) ple_warmer_.pause();
+        else ple_warmer_.resume();
+    }
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -269,9 +333,15 @@ protected:
     bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool draft_guards_hr() const noexcept override { return true; }
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
-                       float* out_h = nullptr) override;
+                       float* out_h = nullptr, bool need_prob = true) override;
+    bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,
+                                    const int64_t* active_pos0, const int32_t* active_toks,
+                                    int m, int max_depth,
+                                    int32_t* out_drafts_flat, int* out_n_drafts, int stride) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
+    bool hip_try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok);
     size_t recurrent_floats() const override;
     void init_state_layout() override;
     size_t recurrent_device_floats() const override;
@@ -321,9 +391,6 @@ protected:
     bool can_read_with_logits() const noexcept override {
         return Engine::can_read_with_logits() && (!dmtp_ || dmtp_l39_slot_ < 0);
     }
-    bool can_bco_read_with_logits(int total_seqs) const noexcept override {
-        return Engine::can_bco_read_with_logits(total_seqs) && (!dmtp_ || dmtp_l39_slot_ < 0);
-    }
     bool supports_in_pass_mark(int call_rows, int mark_row) const noexcept override;
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
@@ -341,6 +408,7 @@ protected:
     bool can_burst_window() const override { return !basinkv_on() && !loop_on(); }
 #endif
     void on_burst_rollback() override;
+    int qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const override;
     void alloc_caches() override;
     void assign_scratch() override;
 #if !defined(STRATA_USE_HIP)
@@ -362,6 +430,7 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) override;
     void on_lend_give() noexcept override { invalidate_qsa_gather_epoch(); }
     void on_copy_seq(int from, int to) override;
     void on_copy_seq_many(int from, const std::vector<int>& dsts) override;
@@ -394,10 +463,33 @@ protected:
         return idx_pool_fp16_latched_ == 1 && idx_pool_fp16_tc_latched_ == 1;
     }
     void on_cuda_tier_defaults_settled() override;
+    void flush_pending_arch_state() override {
+#if defined(STRATA_GPU_METAL)
+        flush_metal_pending_lazy_gdn_commit();
+#elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
+        flush_pending_lazy_gdn_commit();
+#endif
+    }
+    bool ro_step_verify_defers_arch_flush() const noexcept override;
+    void on_step_windows_ready(const int* seqs, const int* counts, int n, int total_rows, bool will_capture) override;
+    void on_step_indirect_launched() noexcept override {
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
+        lazy_gdn_commit_.commit_consumed();
+#endif
+    }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
     void agg_set_deferred_tail(bool active, const float* tail_state) override;
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    void prepare_cuda_agg_layer_ws_tma(int il) override;
+    void clear_cuda_agg_layer_ws_tma(bool free_buf) override;
+#if !defined(STRATA_USE_HIP)
+    bool cuda_agg_bf16_r_supported(bool for_piece_plan = false) const noexcept override;
+    void agg_bf16_pack_from_f32(const float* f32_src, float* bf16_slot, int rows) override;
+    void agg_bf16_unpack_to_f32(const float* bf16_slot, float* f32_dst, int rows) override;
+#endif
+#endif
     void layer_head(Layer& L, int il, int n) override;
     bool layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -421,9 +513,11 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
+    bool card_route_params(int il, int n, CardRouteParams& out) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     bool ple_direct_active() const noexcept override { return ple_direct_; }
+    bool has_ple_table() const noexcept override { return has_ple_; }
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     uint64_t subsystem_vram_bytes() const override {
         uint64_t total = 0;
@@ -450,6 +544,47 @@ protected:
 #if defined(STRATA_GPU_METAL)
     void maybe_repack_planar_q8_k8() override;
     bool moe_parallel_wave(Layer& L, int il, int n) override;
+    MetalDeferredMoeCombine* metal_begin_defer_moe_combine(const Layer& L, int il, int n) override {
+        if (deferred_moe_combine_.active) metal_gr_flush_deferred_moe_combine(deferred_moe_combine_);
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        metal_sh_gate_skipped_ = false;
+        if (!opt_.metal_optimize || !metal_gr_prefill_a10_ultra_fuse_enabled()) return nullptr;
+        if (n < 32 || (metal_gr_a10_b32_enabled() && n <= metal_gr_a10_b32_max_rows())) return nullptr;
+        if (rows_of_ || in_step_ || recording_ || layer_major_read_ || loop_on() || whole_chunk_end_ ||
+            opt_.dump || moe_sum_later(n) || moe_left_scale_ != nullptr || !L.h_s_down.empty())
+            return nullptr;
+        if (il < 0 || il + 1 >= hi_ || (size_t) (il + 1) >= blocks_.size() || blocks_[(size_t) (il + 1)].has_ple)
+            return nullptr;
+        if (df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)
+            return nullptr;
+        if (hc_ != 4 || n_embd_ <= 0 || n_embd_ > 2048 || (n_embd_ & 7) != 0 || n_used_ < 1 || n_used_ > 16)
+            return nullptr;
+        if (!metal_detail::dense_i8_can_prequant_row_x(int64_t(n), int64_t(4) * int64_t(n_embd_), st_))
+            return nullptr;
+        const Block& B = blocks_[(size_t) il];
+        if (!B.sh_gate_inp.p || B.sh_gate_inp.type != 0u || B.sh_gate_inp.scale != 1.0f ||
+            B.sh_gate_inp.n_in != n_embd_ || B.sh_gate_inp.n_out != 1 || !sg_ || !fo_ || !xn_ || !d_wts_ || !r_)
+            return nullptr;
+        ensure_metal_mqx_buffer(n);
+        const GrWeights& nw = blocks_[(size_t) (il + 1)].hc_attn;
+        const Dev& nw_first = nw.down_inject.p ? nw.down_inject : nw.down;
+        if (!nw.norm.p || gr_half_type(nw_first, n) < 0) return nullptr;
+        if (!metal_gr_shexp_gate_sig_f32(static_cast<const float*>(B.sh_gate_inp.p), xn_, sg_, n_embd_, n, st_))
+            return nullptr;
+        deferred_moe_combine_.sg = sg_;
+        metal_sh_gate_defer_il_ = il;
+        metal_sh_gate_defer_rows_ = n;
+        return &deferred_moe_combine_;
+    }
+    void metal_cancel_defer_moe_combine(int il, int n) override {
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        deferred_moe_combine_.reset();
+        if (std::exchange(metal_sh_gate_skipped_, false)) {
+            q4_shexp_gate_mul(static_cast<const float*>(blocks_[(size_t) il].sh_gate_inp.p), xn_, fo_, n_embd_, n, st_);
+        }
+    }
 #endif
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
@@ -460,6 +595,8 @@ protected:
     int tail_key(int il, int n) const override;
     bool step_wkey_uses_max_room(int R) const override;
     int step_wkey_gdn_mode_key() const override;
+    bool supports_step_indirect_meta() const noexcept override;
+    void on_seq_state_swapped(int seq) noexcept override;
     bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept override;
     bool prepare_step_indirect_meta(const Row* rows, int R) override;
     void clear_step_indirect_meta() noexcept override;
@@ -599,6 +736,11 @@ private:
     void hk_init_state();
     /// Multi-sequence shared host-KV helpers (--batch > 0 + --kv-block-cache on CUDA/HIP)
     void hk_shared_planes(const CacheSlot& S, int seq, Q4HkSharedLayer& L) const;
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    bool hk_batch_ready() const noexcept;
+    int hk_batch_rows_per_call() const noexcept { return hk_batch_max_rows_; }
+    void hk_batch_planes(const CacheSlot& S, Q4HkBatchLayer& L) const;
+#endif
     void ensure_hk_host_mirror(int seq, int64_t end_rows);
     void bump_hk_epoch(int seq);
     void store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos, int n, const float* ks, const float* vs);
@@ -606,7 +748,15 @@ private:
                        const long long* at, const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr);
     void start_kv_stage_dma_seq(const CacheSlot& S, int seq, int buf, int64_t row0, int m, bool wait_store);
     void attn_stream_qsa_batch(Block& B, CacheSlot& S, int seq, int64_t pos, int n, const float* q, float* out,
-                               const float* idx_q = nullptr, const void* idx_pool = nullptr);
+                               const float* idx_q = nullptr, const void* idx_pool = nullptr,
+                               const float* qg = nullptr, void* q8_out = nullptr, bool* gated_done = nullptr);
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    void run_cuda_qsa_stream_batch_flat(const Block& B, const CacheSlot& CS, int64_t pos, int n,
+                                        const float* q, float* out, const float* iq_base, const void* pool_base,
+                                        const float* qg, void* q8_out, bool* gated_done,
+                                        void* q8p_act = nullptr, bool qg_bf16 = false,
+                                        bool* q8p_done = nullptr);
+#endif
     void restore_ring_range_batch(const CacheSlot& S, int seq, int64_t r_lo, int64_t r_hi, bool sync_q4 = true);
     /// the rows a translate call can take: each may miss every block it selects
     int hk_rows_per_call() const {
@@ -764,28 +914,147 @@ private:
     void save_ple_state_at(const Block& B, int64_t pos, uint8_t* dst);
     void save_gdn_state_at(const CacheSlot& S, uint8_t* dst);
     void save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t pos, uint8_t* dst);
+    void bco_pack_ple_call(Block& B, const Call& call);
+    void bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, size_t call_off);
+    void bco_pack_qsa_idx_mark(const Block& B, const CacheSlot& S, const Call& call, size_t call_off,
+                               int64_t call_turn, int64_t pfx_blocks);
+    Qwen4CudaScratchTrimDecision cuda_scratch_trim_decision(bool fattn_ok) const noexcept;
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
-                 void** out_xh = nullptr, bool use_cached_part_ss = false);
+                 void** out_xh = nullptr, bool use_cached_part_ss = false,
+                 bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr,
+                             bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
     /// rs / w_norm: optional overrides for gr_inv_ and w.norm.
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
-                     const float* rs = nullptr, const float* w_norm = nullptr);
-    bool gr_up_tc_ready(const GrWeights& w, int n) const;
+                     const float* rs = nullptr, const float* w_norm = nullptr,
+                     bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
+    bool gr_up_tc_ready(const GrWeights& w, int n, bool allow_deferred_scratch = false) const;
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool gr_planes_mma_active_for(const GrWeights& w, int n) const noexcept;
+    CudaPromptScratchTrimPlan cuda_prompt_scratch_trim_plan() const;
+    void gr_up_gate_mean_fallback(const GrWeights& w, void* lo_xq_buf, float* out_mixed, void* out_xq, int n,
+                                  const float* r_xn = nullptr);
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
     /// Opt-in CUDA fused HC/GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared +
     /// gr_up_fused (STRATA_POLY_GR_NORM_Q8_FUSED=1), skipping dead FP32 gr_xn_ write.
     bool try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                              bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
+    bool run_gr_norm_q8_step(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                             float* out_inj, void* q8_act, int n, bool bf16_path_ok, bool fuse_inj);
+    void build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list);
+    bool try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                              float* out_mixed, float* out_inj, int n, bool skip_mixed, bool emit_xn_bf16);
+    bool can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept;
+    bool can_use_prefill_bf16_act(int il, int n) const noexcept;
+    bool cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept;
+    bool has_prepared_q8_act(const float* x, int n, int n_in) const noexcept override {
+        return cuda_xn_q8p_matches(x, n, n_in);
+    }
+    bool has_bf16_xn(int n) const noexcept override {
+        return cuda_xn_bf16_live_ && cuda_xn_bf16_rows_ == n && xn_ != nullptr;
+    }
+    void flush_bf16_xn() override { flush_cuda_xn_bf16(); }
+    void clear_xn_bf16() noexcept override {
+        cuda_xn_bf16_live_ = false;
+        cuda_xn_bf16_rows_ = 0;
+    }
+    void on_cuda_agg_release() noexcept override { cuda_agg_wup_cache_.invalidate(); }
+    bool try_cuda_lin_mixed_transient_ws_tma(const Dev* const* ws, float* const* ys, int count, int n, int n_in);
+    bool can_cuda_gdn_transient_ws_tma(const Block& B, int n) const noexcept;
+    bool try_cuda_gdn_transient_ws_tma_bf16(const Block& B, int n, const void* fb_xq);
+    bool can_cuda_qsa_qkv_transient_ws_tma(const Block& B, int n) const noexcept;
+    bool try_cuda_qsa_qkv_transient_ws_tma_bf16(const Block& B, int n);
+    size_t cuda_agg_wup_cache_need_bytes() const noexcept override;
+    bool cuda_agg_bf16_xn_ready(const Layer& L) const noexcept;
+    bool cuda_ffn_can_emit_xn_bf16(const Layer& L, const Block& B, int il, int n) const noexcept;
+    void finish_layer_head_cuda_bf16(const Layer& L);
+    uint16_t* resolve_gr_wup_bf16(const Dev& w_up);
+    void flush_cuda_r_bf16();
+    void flush_cuda_ao_bf16();
+    void flush_cuda_xn_bf16();
+    void flush_cuda_bf16_all();
+    bool agg_bf16_layer_head_eligible(const Layer& L, const Block& B, int n, bool deferred, bool deferred_mc,
+                                      const float* deferred_inj) const noexcept;
+    void agg_bf16_ple(Block& B, int n);
+    void agg_bf16_fallback_gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq,
+                                   float* out_inj, int n, bool emit_xn_q8p, bool skip_mixed, bool emit_xn_bf16);
+    void agg_bf16_fallback_gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out,
+                                               const float* prev_inj, float* out_mixed, void* out_xq,
+                                               float* out_inj, int n, bool emit_xn_q8p, bool skip_mixed,
+                                               bool emit_xn_bf16);
+    struct AggBf16F32Guard {
+        Qwen4& q;
+        float* saved_r = nullptr;
+        int n = 0;
+        bool active = false;
+        AggBf16F32Guard(Qwen4& qwen, int rows, bool engage)
+            : q(qwen), saved_r(qwen.r_), n(rows), active(engage) {
+            if (!active) return;
+            q.agg_bf16_unpack_to_f32(saved_r, q.gu_, n);
+            q.r_ = q.gu_;
+            q.cuda_agg_r_is_bf16_ = false;
+        }
+        void finish() {
+            if (!active) return;
+            active = false;
+            q.flush_cuda_bf16_all();
+            q.agg_bf16_pack_from_f32(q.gu_, saved_r, n);
+            q.r_ = saved_r;
+            q.cuda_agg_r_is_bf16_ = true;
+        }
+        ~AggBf16F32Guard() noexcept {
+            if (!active) return;
+            q.r_ = saved_r;
+            q.cuda_agg_r_is_bf16_ = true;
+        }
+        AggBf16F32Guard(const AggBf16F32Guard&) = delete;
+        AggBf16F32Guard& operator=(const AggBf16F32Guard&) = delete;
+    };
+    void prepare_cuda_solo_decode_for_capture();
+    void release_cuda_solo_decode_scratch() noexcept;
+    bool try_cuda_shexp_side_overlap(const Layer& L, int il, int n);
+    bool try_cuda_gdn_mid_chain_ro(const Block& B, const CacheSlot& S, int n);
+#if !defined(__HIPCC__)
+    bool try_cuda_qsa_decoupled_attn(const Block& B, const CacheSlot& S,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                     const QsaKv2Seg* pfx_p,
+#endif
+                                     const Kvq8& kq8, const Kvq8& vq8,
+                                     const uint16_t* kc, const uint16_t* vc,
+                                     int64_t pos, int n, int qsa_start,
+                                     int max_blocks, int top_blocks, bool q_wo, bool qsa_qk_bf16,
+                                     void*& qsa_q8p_act, bool& try_v3_fused, bool& all_v3_fused);
+    bool try_cuda_batch_hk_attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos,
+                                           int64_t first, int n, const int32_t* axes, bool q_wo);
+#endif
+    void reset_cuda_bf16_flags_only() noexcept {
+        cuda_r_bf16_live_ = false;
+        cuda_r_bf16_rows_ = 0;
+        cuda_r_bf16_r_ptr_ = nullptr;
+        cuda_ao_bf16_live_ = false;
+        cuda_ao_bf16_rows_ = 0;
+        cuda_xn_bf16_live_ = false;
+        cuda_xn_bf16_rows_ = 0;
+    }
+    void reset_cuda_xn_q8p() noexcept {
+        cuda_xn_q8p_epoch_ = 0;
+        cuda_xn_q8p_rows_ = 0;
+        cuda_xn_q8p_ptr_ = nullptr;
+    }
+    void reset_cuda_sh_gate_fused() noexcept {
+        cuda_sh_gate_fused_layer_ = -1;
+        cuda_sh_gate_fused_rows_ = 0;
+        cuda_sh_gate_fused_xn_ = nullptr;
+    }
 #endif
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
@@ -810,7 +1079,116 @@ private:
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                    const float* r_xn = nullptr, const float* r_fused = nullptr,
-                   bool i8m_first_ready = false, bool gr_f16_ready = false);
+                   bool i8m_first_ready = false, bool gr_f16_ready = false, bool inj_done = false);
+#if defined(STRATA_GPU_METAL)
+    void reset_metal_defer_mc() noexcept {
+        deferred_moe_combine_.reset();
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        metal_sh_gate_skipped_ = false;
+    }
+    bool metal_try_defer_tail(int il, int n) {
+        const bool need_output_tap =
+            df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0 &&
+            ((!rows_of_ && !in_step_) ||
+             (in_step_ && (ro_step_verify_ || df2_step_capture_)) ||
+             (rows_of_ && in_step_ && ro_verify_ && df2_multi_on_ && n <= kDf2MultiTapRows));
+        const bool serial_defer_step_wr =
+            metal_a10_serial_fuse_gr_enabled() &&
+            in_step_ && (ro_step_verify_ || rows_of_ != nullptr) && !recording_ &&
+            !in_read_ && !in_co_read_ && !halves_ && !bell_ && !in_step_batch_df2_ &&
+            n >= 32 && n <= metal_gr_a10_b32_max_rows() &&
+            metal_gr_a10_b32_enabled() &&
+            !(df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() &&
+              df2_tap_slot_[(size_t) il] >= 0);
+        const bool can_defer = !layer_major_read_ && !loop_on() &&
+                               (whole_rec_ || (n >= 32 && !rows_of_ && !in_step_) || serial_defer_step_wr) &&
+                               !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ &&
+                               !blocks_[(size_t) (il + 1)].has_ple && !need_output_tap;
+        if (deferred_moe_combine_.active &&
+            (!can_defer || deferred_moe_combine_.rows != n || deferred_moe_combine_.sh_fo != fo_)) {
+            metal_gr_flush_deferred_moe_combine(deferred_moe_combine_);
+        }
+        if (!can_defer) return false;
+        if (opt_.defer_rank >= 0 && n <= 32 && gr_inj_def_ && can_defer_step(il)) {
+            copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
+        }
+        gr_deferred_write_ = true;
+        gr_deferred_moe_combine_ = false;
+        return true;
+    }
+    MetalGrInlineInj metal_gr_inline_inj(const GrWeights& w, float* out_inj) const noexcept {
+        return {w.down_inject.p, (int) w.down_inject.type, w.down_inject.scale,
+                w.down_inject.n_in, w.down_inject.n_out, hc_lr_, out_inj};
+    }
+    bool metal_try_gr_mpp_up(bool has_split, const GrWeights& w, float* out_mixed, void* out_xq, float* out_inj,
+                             int n) {
+        const bool held_ok = (held_x_ == gr_xn_ && held_cols_ == hc_dim_ && held_n_ == n);
+        if (!metal_gr_mpp_up_can_run(opt_.metal_optimize, held_ok, out_xq, hc_,
+                                     w.up.p, w.up.scale, w.up.type, w.up.n_in, w.up.n_out,
+                                     hc_lr_, hc_dim_, n_embd_, n, 32,
+                                     gr_lo_, gr_lo_inj_, gr_gate_, mqx_, out_mixed))
+            return false;
+        const float* lo_in = has_split ? gr_lo_inj_ : gr_lo_;
+        float* lo_scratch = has_split ? gr_lo_ : gr_lo_inj_;
+        return metal_gr_mpp_up_gate_mean(has_split, lo_in, lo_scratch, has_split ? out_inj : nullptr,
+                                         w.up.p, gr_gate_, mqx_, out_mixed, n_embd_, hc_, hc_lr_, n, st_, w.up.type);
+    }
+    bool metal_try_gr_half_read(bool write_prev, const GrWeights& w, float* r_io, const float* block_out,
+                                const float* prev_inj, float* out_mixed, void* out_xq, float* out_inj, int n) {
+        if (n >= 32) ensure_metal_mqx_buffer(n);
+        const Dev& wf = w.down_inject.p ? w.down_inject : w.down;
+        const int ht = gr_half_type(wf, n);
+        if (ht < 0) return false;
+        SameX same(*this);
+        const bool no_xn = gr_no_xn(w);
+        bool inj_done = false;
+        const MetalGrInlineInj inj = metal_gr_inline_inj(w, out_inj);
+        const float* w_norm = static_cast<const float*>(w.norm.p);
+        if (write_prev) {
+            if (!metal_gr_mpp_write_norm_half_4s(r_io, block_out, prev_inj, w_norm, gr_xn_, mqx_,
+                                                 n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr,
+                                                 &inj, &inj_done))
+                q4_gr_write_norm_half(r_io, block_out, prev_inj, w_norm, gr_xn_, mqx_,
+                                      n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        } else {
+            if (!metal_gr_mpp_norm_half_4s(r_io, w_norm, gr_xn_, mqx_,
+                                           n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr,
+                                           &inj, &inj_done))
+                q4_gr_norm_half(r_io, w_norm, gr_xn_, mqx_,
+                                n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        }
+        hold_x(gr_xn_, hc_dim_, n, ht);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr, nullptr, false, false, inj_done);
+        return true;
+    }
+    bool metal_consume_defer_moe_combine(const GrWeights& w, float* r_io, const float* block_out,
+                                         const float* prev_inj, float* out_mixed, void* out_xq,
+                                         float* out_inj, int n, const Q4GrMoeCombine* moe_combine) {
+        MetalDeferredMoeCombine dmc = std::move(deferred_moe_combine_);
+        if (dmc.rows == n && dmc.sh_fo == block_out && !moe_combine && n >= 32) {
+            ensure_metal_mqx_buffer(n);
+            const Dev& wf = w.down_inject.p ? w.down_inject : w.down;
+            if (const int ht = gr_half_type(wf, n); ht >= 0) {
+                SameX same(*this);
+                const bool no_xn = gr_no_xn(w);
+                bool inj_done = false;
+                const MetalGrInlineInj inj = metal_gr_inline_inj(w, out_inj);
+                if (metal_gr_mpp_write_norm_half_4s_combine(
+                        r_io, dmc, prev_inj, static_cast<const float*>(w.norm.p), gr_xn_, mqx_,
+                        n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr, &inj, &inj_done)) {
+                    dmc.reset();
+                    hold_x(gr_xn_, hc_dim_, n, ht);
+                    gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr, nullptr,
+                              false, false, inj_done);
+                    return true;
+                }
+            }
+        }
+        metal_gr_flush_deferred_moe_combine(dmc);
+        return false;
+    }
+#endif
 #if (defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_VULKAN)) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
@@ -851,6 +1229,20 @@ private:
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
+    bool try_cuda_qsa_decoupled_select(const Block& B, const void* pool_base,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       const QsaKv2Seg* pfx_p,
+#endif
+                                       const float* iq_base, int64_t pos_base, int n_qsa,
+                                       int max_blocks, int top_blocks);
+    void run_cuda_qsa_pack_call(const Block& B, const CacheSlot& S,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                const QsaKv2Seg* pfx_p,
+#endif
+                                const Kvq8& kq8, const Kvq8& vq8,
+                                const uint16_t* kc, const uint16_t* vc,
+                                const float* c_idx_q, const float* c_q, float* c_att,
+                                int64_t cpos, int m);
     void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
@@ -881,6 +1273,9 @@ private:
     void validate_draft_head_options();
     bool bind_df2_host_embed(DFlash2Drafter& d, std::string& err) const;
     void finalize_df2_prepare(bool* mega_df2_bound = nullptr);
+    static bool df2_gpu_ring_enabled() noexcept;
+    bool has_df2_gpu_ring() const noexcept { return d_df2_ring_ != nullptr; }
+    void init_df2_tap_ring();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool load_dmtp_drafter(const std::string& dir);
@@ -921,10 +1316,21 @@ private:
                         , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
 #endif
                         ) const;
+#if defined(STRATA_GPU_METAL)
+    using MetalScoreU16Plan = ::strata::poly::MetalScoreU16Plan;
+    MetalScoreU16Plan plan_metal_score_u16(const float* iq_base, const void* pool_base, bool pool_f16,
+                                           int n_rows, int max_chunk_rows, int idx_block, int top_blocks,
+                                           int max_blocks, bool stream_mode, int& q_chunk,
+                                           const QsaKv2Seg* pfx = nullptr) const;
+    void run_metal_score_u16_or_fallback(const MetalScoreU16Plan& plan, const float* iq_row,
+                                         const void* pool_base, bool pool_f16, int max_blocks, int top_blocks,
+                                         int idx_block, int64_t pos, int m, const char* caller,
+                                         const QsaKv2Seg* pfx = nullptr) const;
+#endif
 #if defined(STRATA_POLY_HAS_KV_COW)
-    static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA), 0 = explicit off, 1 = explicit on
+    static int kv_cow_env_state() noexcept;  // -1 = unset/empty (CUDA/Metal), 0 = explicit off, 1 = explicit on
     int kv_cow_env_state_ = kv_cow_env_state();
-    int8_t kv_cow_alloc_latched_ = -1;       // -1 = unlatched, 0 = off, 1 = allocated with KV CoW enabled (CUDA)
+    int8_t kv_cow_alloc_latched_ = -1;       // -1 = unlatched, 0 = off, 1 = allocated with KV CoW enabled (CUDA/Metal)
     bool kv_cow_on() const noexcept;
     bool kv_cow_eligible_at_alloc() const noexcept;
     int64_t uniform_qsa_idx_block() const noexcept;
@@ -1034,6 +1440,7 @@ private:
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
     bool qsa_topk_v2_prepared_ = false;     ///< true once q4_qsa_topk_v2_prepare() ran and logged on this instance
+    bool qsa_topk_split_prepared_ = false;  ///< true once q4_qsa_topk_split_prepare() ran and logged on this instance
     int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -1043,6 +1450,8 @@ private:
 #endif
     std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
     std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
+    int mtp_dvocab_base_prefix_ = 0; ///< length of initial strictly-ascending base prefix in draft_vocab_ids_
+    int mtp_tier0_active_rows_ = 0;  ///< active Tier-0 row slice scored by draft_step() awaiting pick_guess()
     bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
     int32_t* mtp_dvocab_ = nullptr;  ///< device token-id remap table for curated MTP draft vocab
     void* mtp_head_q4_ = nullptr;    ///< planar Q4_0 copy of MTP draft head
@@ -1063,13 +1472,21 @@ private:
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
     const float* gr_deferred_inj_ptr_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+    MetalDeferredMoeCombine deferred_moe_combine_;
+    int metal_sh_gate_defer_il_ = -1;
+    int metal_sh_gate_defer_rows_ = 0;
+    bool metal_sh_gate_skipped_ = false;
+#endif
     bool gr_part_ss_valid_ = false;
     int gr_part_ss_rows_ = 0;
-    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
+    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair), 3=sh_xh_pre_ ready (fused q8k8_gu_swiglu_f16)
+    void* sh_xh_pre_ = nullptr;        // cached FP16 SwiGLU output from fused Apple10 q8k8_gu_swiglu_f16
     void* attn_xh_ = nullptr;          // cached FP16 xn_ passed from gr_a10(hc_attn) to gdn()/attn()
     bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
+    int ple_inline_cooldown_ = 0;            ///< circuit breaker steps back to ple_workers_ after a slow inline PLE fault
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
@@ -1114,10 +1531,12 @@ private:
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr;
     float *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_kraw_ = nullptr;
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
+    int qsa_last_idx_block_ = 0;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
+    size_t gr_gate_floats_ = 0, qkv_work_bytes_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;
 
@@ -1143,8 +1562,18 @@ private:
     bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
     bool hk_shared_cleared_ = false;     ///< batch host-KV: shared S.hk_ent tables zeroed once
     HkChunkedMirror hk_mirror_;          ///< batch host-KV: lazy 8192-row chunked pinned host mirrors per (seq, slot, plane)
+    CudaHkFlatStore hk_flat_;            ///< batch host-KV: ephemeral shared flat NVFP4 prefill buffers (sm120-96g)
     HkEpochTable hk_epochs_;             ///< batch host-KV: monotonic per-sequence epoch tags (1..4095)
     uint32_t* d_seq_epoch_ = nullptr;    ///< batch host-KV: fixed-address device epoch array [n_seq] (graph-safe)
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    // Opt-in batched multi-sequence shared host-KV (STRATA_POLY_BATCH_HK_SEG=1; 0 B when OFF).
+    uint8_t* const** d_hk_seq_chunks_ = nullptr;  ///< [n_mirror_slots * 4 * n_seq] fixed-address device chunk table ptrs
+    int hk_seq_chunks_slots_ = 0;
+    int hk_seq_chunks_n_seq_ = 0;
+    Q4HkBatchScratch hk_batch_scratch_{};
+    int32_t* hk_batch_ids_ = nullptr;             ///< [hk_batch_max_rows_ * qsa_sel_cap_] translated VRAM row ids
+    int hk_batch_max_rows_ = 0;
+#endif
     bool hk_ready_cur() const noexcept {
         return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
     }
@@ -1189,7 +1618,17 @@ private:
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
     void kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const;
+    void hydrate_metal_hk_flat_prefix();
+    void restore_metal_hk_flat_rollback_rings();
+    bool zero_draft_gap_metal_flat(int64_t from, int64_t to);
     int shrink_metal_hk_flat_buffers_to_resident(bool dump_cold);
+    // Lightweight hk_attend() breakdown counters gated behind metal_prof_any_active() (zero new env switches).
+    int64_t hk_calls_ = 0;
+    int64_t hk_miss_total_ = 0;
+    double hk_probe_sync_ms_ = 0.0;
+    double hk_pread_ms_ = 0.0;
+    double hk_resolve_ms_ = 0.0;
+    void emit_hk_prof_stats() noexcept;
 #endif
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;
@@ -1284,7 +1723,8 @@ private:
     int df2_max_tap_il_ = -1;
     bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;
-    float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
+    float* d_df2_ring_ = nullptr;   ///< Metal UMA device alias OR opt-in CUDA GPU prompt tap ring
+    bool df2_ring_dev_owned_ = false;
     static bool compact_idx_save_enabled() noexcept;
     bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
@@ -1344,7 +1784,22 @@ private:
         int pending_n = 0;
         int pending_row_off = 0;
         bool pending_from_batch = false;
+        bool pending_from_tree_early = false;
+        uint64_t pending_tree_gen = 0;
+        int8_t pending_tree_idx[16] = {};
     };
+    static void clear_df2_seq_pending(Df2SeqState& st) noexcept {
+        st.pending_n = 0;
+        st.pending_row_off = 0;
+        st.pending_from_batch = false;
+        st.pending_from_tree_early = false;
+        st.pending_tree_gen = 0;
+    }
+    static Df2SeqState make_synced_df2_seq(int64_t pos) noexcept {
+        Df2SeqState st{};
+        st.synced_pos = pos;
+        return st;
+    }
     std::vector<Df2SeqState> df2_seqs_;
     float* df2_batch_landing_ = nullptr;
     int df2_batch_landing_cap_ = 0;
@@ -1367,22 +1822,84 @@ private:
     bool df2_tap_ev_pre_recorded_ = false;
     struct BatchEarlyCommitState {
         bool active = false;
+        bool is_tree = false;
         int n = 0;
+        int total_rows = 0;
+        uint64_t tree_gen = 0;
         int seqs[DFlash2Drafter::kMaxBatchReqs] = {};
         int64_t pos0[DFlash2Drafter::kMaxBatchReqs] = {};
         int counts[DFlash2Drafter::kMaxBatchReqs] = {};
     } df2_batch_early_{};
+    uint64_t df2_tree_early_gen_ = 0;
     static bool bco_df2_taps_enabled() noexcept;
     static int64_t bco_df2_tail_len() noexcept;
-    static bool metal_solo_df2_chain_enabled() noexcept;
     static bool pack_qsa_par_enabled() noexcept;
     static bool batch_df2_enabled() noexcept;
     static bool df2_batch_early_commit_enabled() noexcept;
+    struct SoloTree16PresubmitState {
+        void* d_req[2] = {};
+        void* d_out[2] = {};
+        void* d_stage_req[2] = {};
+        void* d_stage_out[2] = {};
+        void* ev_keep_done[2] = {};
+        void* ev_vd[2] = {};
+        void* ev_dv[2] = {};
+        bool slot_inflight[2] = {};
+        uint64_t gen = 0;
+        bool armed = false;
+        int armed_slot = 0;
+        int armed_t = 0;
+        int armed_n_ctx = 0;
+        int armed_mode = 0;
+        int64_t armed_pos0 = 0;
+        bool launched = false;
+        int launched_slot = 0;
+        int launched_t = 0;
+        int launched_mode = 0;
+        int64_t launched_pos0 = 0;
+        bool draft_launched = false;
+        bool draft_ready = false;
+        int64_t draft_pos0 = 0;
+        int draft_kept_n = 0;
+        int32_t draft_anchor = 0;
+    } solo_t16_ps_{};
+    bool ensure_solo_tree16_presubmit_resources();
+    void enqueue_solo_tree16_keep_commits(int slot, const void* d_plan);
+    void free_solo_tree16_presubmit_resources() noexcept;
+    void free_metal_tree16_indirect_resources() noexcept;
+    void store_metal_tree16_indirect_kv_seqs(const Q4MetalKvSeqs& kv_seqs, const long long* at_ptr,
+                                             int blk_off, int n_blk, size_t kv);
+    const metal_detail::QsaA10SeqsGroupDesc* metal_tree16_indirect_qsa_groups(
+        const CacheSlot& S, int* out_n_groups) const noexcept;
     static bool batch_mini_tree_enabled() noexcept;
     static int batch_mini_tree_m_env() noexcept;
+    static int batch_tree16_m_env() noexcept;
     static int batch_mini_tree_width_env() noexcept;
+    void dispatch_ple_ro_seqs_tree16(const Block& B, int n);
+    void dispatch_gdn_ro_seqs_tree16(const Block& B, const CacheSlot& S, const Q4GdnRoSeqs& segs, int n, bool q_wo);
+    void dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
+                                            const long long* at, int n);
+    bool dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
+                                         const long long* at, const QsaKv2Seg* tree_pfx_p,
+                                         const float* gate = nullptr, int64_t gate_col_off = 0,
+                                         int64_t gate_stride_elems = 0, void* out_xh = nullptr,
+                                         bool* out_xh_ready = nullptr);
+    void dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at);
+    void dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
+                                          int max_blocks_all, int score_stride, size_t iq,
+                                          const void* const* pools_raw, const void* const* pfx_pools_raw,
+                                          const int32_t* pfx_blocks_row, const int32_t* kv_pfx_len,
+                                          const long long* at);
+    void dispatch_qsa_remap_sel_ids_tree16(int sel_off, int blk_off, int off, int end, const long long* at);
     bool metal_win_batch_df2_active() const;
     void invalidate_df2_batch_early();
+    bool df2_batch_tree_early_matches(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                      const int* kept, int n, const PolyCommitPath* paths) const noexcept;
+    bool try_launch_df2_batch_tree_early_commit(const int* seqs, const int64_t* pos0, const int* counts, int n);
+    bool try_consume_df2_batch_tree_early_keep(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                               const int* kept, int n, const PolyCommitPath* paths);
+    bool prepare_df2_batch_block_pending(const int* seqs, int n, int max_chunk,
+                                         bool& use_tree_early_out, bool& need_ev_wait_out);
     void ensure_df2_seqs();
     void ensure_win_df2_slot_for_pos(int s, int64_t pos0);
     void flush_df2_seq_pending(int s);
@@ -1445,6 +1962,7 @@ private:
     int32_t* shared_screen_dvocab_ = nullptr;
     int64_t shared_screen_rows_ = 0;
     bool mtp_screen_active_ = false;
+    int mtp_screen_max_cols_ = 0;
     void* mtp_screen_scratch_ = nullptr;
     float* mtp_top_val_ = nullptr;
     int32_t* mtp_top_tok_ = nullptr;
@@ -1469,12 +1987,45 @@ private:
     Q4StepIndirectMeta* h_step_meta_ = nullptr;
     QsaSegRowMap* d_draft_row_map_ = nullptr;
     QsaSegRowMap* h_draft_row_map_ = nullptr;
+    // Lazy Track 1b 1-graph chained draft staging (< 32 KiB total; allocated only when STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1)
+    QsaSegRowMap* d_chain_row_map_ = nullptr;
+    QsaSegRowMap* h_chain_row_map_ = nullptr;
+    long long* d_chain_at_ = nullptr;
+    long long* h_chain_at_ = nullptr;
+    int32_t* d_chain_toks_ = nullptr;
+    int32_t* h_chain_toks_ = nullptr;
+    Likeliest* d_chain_lk_ = nullptr;
+    std::map<std::vector<int>, void*> draft_chain_graphs_;
+    std::map<std::vector<int>, uint32_t> draft_chain_gkey_hits_;
+    std::map<void*, uint64_t> draft_chain_graph_used_;
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
     int step_indirect_meta_rows_ = 0;
+    int step_indirect_meta_segs_bucket_ = 0;
     int64_t draft_rows_graph_hits_ = 0;
     int64_t draft_rows_graph_captures_ = 0;
     int64_t draft_rows_graph_evictions_ = 0;
+    int cuda_sh_gate_fused_layer_ = -1;
+    int cuda_sh_gate_fused_rows_ = 0;
+    const float* cuda_sh_gate_fused_xn_ = nullptr;
+    uint64_t cuda_xn_q8p_epoch_ = 0;
+    int cuda_xn_q8p_rows_ = 0;
+    const float* cuda_xn_q8p_ptr_ = nullptr;
+    bool cuda_r_bf16_live_ = false;
+    int cuda_r_bf16_rows_ = 0;
+    float* cuda_r_bf16_r_ptr_ = nullptr;
+    bool cuda_ao_bf16_live_ = false;
+    int cuda_ao_bf16_rows_ = 0;
+    bool cuda_xn_bf16_live_ = false;
+    int cuda_xn_bf16_rows_ = 0;
+    CudaAggWupCache cuda_agg_wup_cache_{};
+    void* cuda_sh_q8_ = nullptr;
+    size_t cuda_sh_q8_bytes_ = 0;
+    uint32_t* d_gdn_mid_flags_ = nullptr;
+    size_t d_gdn_mid_flags_bytes_ = 0;
+    bool cuda_gdn_mid_flags_ready_ = false;
+    std::vector<void*> q8_pretransposed_scale_bufs_;
+    std::unique_ptr<GrPrefillSm120Cache> gr_prefill_sm120_;
 #elif (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
@@ -1493,11 +2044,25 @@ private:
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
     bool batch_ro_step_logged_ = false;
+    void refresh_gdn_ro_ptrs();
     float* gdn_ro_buf_ = nullptr;
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
+    struct GdnRoOff {
+        size_t past_off = 0;
+        size_t state_off = 0;
+    };
+    Q4GdnRoLayer* gdn_ro_host_pin_ = nullptr;
+    size_t gdn_ro_host_pin_cap_ = 0;
+    std::vector<GdnRoOff> gdn_ro_offs_;
+    bool gdn_ro_ptrs_dirty_ = false;
+    bool gdn_ro_upload_pending_ = false;
+#endif
 #if defined(STRATA_GPU_METAL)
     std::vector<Q4GdnRoSeqLayer> h_gdn_ro_seq_;
+#endif
+#if defined(STRATA_GPU_METAL) || ((!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP))
     bool ro_verify_seqs_active(int total_rows) const override;
     void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) override;
 #endif
@@ -1521,10 +2086,15 @@ private:
     int qsa_ro_count_ = 0;
     int qsa_ro_max_rows_ = 8;
     PolyTreeSpec* d_batch_trees_ = nullptr;
+    PolyTreeSpec16* d_batch_trees16_ = nullptr;
     long long* d_kv_at_ = nullptr;
+    int d_kv_at_cap_ = 0;
     std::vector<PolyTreeSpec> batch_tree_hosts_;
+    std::vector<PolyTreeSpec16> batch_tree16_hosts_;
 #if defined(STRATA_GPU_METAL)
+    bool batch_tree16_logged_ = false;
     bool tree16_en_ = false;
+    bool tree16_residual_en_ = false;
     bool tree16_layers_ok_ = false;
     bool tree16_has_dense_only_attn_ = false;
     int tree16_max_nodes_ = 0;
@@ -1538,6 +2108,12 @@ private:
     PolyTreeSpec16* d_tree16_ = nullptr;
     PolyTreeSpec16* h_tree16_pin_ = nullptr;
     long long* d_tree_at_ = nullptr;
+    static constexpr int kMetalTree16MaxIndirectGroups = 32;
+    MetalStepTree16SegMeta* d_metal_tree16_seg_meta_ = nullptr;
+    metal_detail::QsaA10SeqsGroupDesc* d_metal_tree16_qsa_groups_ = nullptr;
+    int metal_tree16_qsa_groups_layers_ = 0;
+    bool metal_tree16_indirect_step_active_ = false;
+    int metal_tree16_indirect_n_groups_cap_ = 0;
     void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
                                int n, const long long* at);
 #endif
@@ -1570,6 +2146,7 @@ private:
 #if defined(STRATA_GPU_METAL) || ((!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP))
     // Graph-captured draft_rows_of() cache (Metal STRATA_METAL_MTP_CHAIN=1, CUDA STRATA_POLY_CUDA_DRAFT_GRAPH=1)
     std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<std::vector<int>, uint32_t> draft_rows_graph_seen_;
     std::map<void*, uint64_t> draft_rows_graph_used_;
     uint64_t draft_rows_graph_clock_ = 0;
 #endif
@@ -1608,10 +2185,27 @@ private:
 #else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
 #endif
+    bool cuda_chain_mtp_ro_needed() const noexcept {
+#if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP)
+        return cuda_batch_mtp_cfg_.enabled() && opt_.batch > 0 && batch_mtp_enabled() && draft_ && block_layer_ &&
+               !block_guess_ && !own_blocks() && opt_.draft_model.empty() && !next_ && !split_ && !Engine::pass_ &&
+               !loop_on() && !opt_.basinkv && kv_ring() == 0 && s_dim_ == 128;
+#else
+        return false;
+#endif
+    }
     int batch_ro_max_rows() const noexcept {
 #if defined(STRATA_USE_HIP)
         return kBatchRoMaxRows;
 #elif !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+        if (cuda_chain_mtp_ro_needed() && !supports_batch_df2()) {
+            const int max_rows = cuda_batch_mtp_max_rows();
+            const int eff_rows = (rows_ > 0) ? rows_ : max_rows;
+            const int want = poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows,
+                                                             batch_mtp_chain_max_slots(), max_rows,
+                                                             cuda_batch_mtp_wide_auto());
+            return std::max(1, std::min(eff_rows, want));
+        }
         const int wide_slots = poly::cuda_batch_df2_wide_slots();
         if (wide_slots <= 0) return kBatchRoMaxRows;
         if (df2_ && !df2_->wide_batch_supported()) return kBatchRoMaxRows;
@@ -1622,11 +2216,55 @@ private:
 #endif
     }
     int batch_ro_alloc_rows_ = 0;
+    int batch_df2_tap_rows_ = 0;
     bool batch_df2_on_ = false;
     float* batch_gdn_ro_buf_ = nullptr;
+    void maybe_alloc_bmtp_gdn_ro_post_cache();
 #if !defined(STRATA_GPU_METAL) && (!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN))
+    bool bmtp_gdn_ro_layout_ok() const noexcept;
+    bool alloc_batch_gdn_ple_ro_stash(int max_rows, bool check_vram_headroom, size_t* out_bytes = nullptr);
     std::vector<Q4BatchGdnRoLayer> h_batch_gdn_ro_;
     Q4BatchGdnRoLayer* d_batch_gdn_ro_ = nullptr;
+#if !defined(STRATA_USE_HIP)
+    Q4BatchGdnRoLayer* d_batch_gdn_ro_slot1_ = nullptr;
+    size_t batch_gdn_ro_slot_stride_f_ = 0;
+    uint8_t last_ro_verify_slot_ = 0;
+    bool step_ro_lazy_pingpong_ready() const noexcept;
+    void upgrade_step_ro_verify_pingpong();
+    void flush_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot);
+    void flush_pending_lazy_gdn_commit();
+#endif
+#endif
+#if defined(STRATA_GPU_METAL) || ((!defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_VULKAN)) && !defined(STRATA_USE_HIP))
+    GdnLazyCommitState lazy_gdn_commit_;
+#endif
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMetalGdnLazyMinSeqs = 48;
+    float* gdn_ro_buf_slot1_ = nullptr;
+    std::vector<Q4GdnRoLayer> h_gdn_ro_slot1_;
+    bool metal_gdn_ro_slot1_oom_ = false;
+    uint8_t metal_last_ro_slot_ = 0;
+    uint8_t metal_lazy_cur_slot_ = 0;
+    uint8_t metal_lazy_prev_slot_ = 0;
+    bool metal_lazy_step_active_ = false;
+    bool metal_lazy_any_prev_ = false;
+    int metal_lazy_n_segs_ = 0;
+    int metal_lazy_layers_applied_ = 0;
+    std::vector<uint8_t> metal_lazy_in_flight_done_;
+    bool metal_lazy_in_flight_any_done_ = false;
+    uint16_t metal_lazy_prev_first_[Q4GdnRoSeqs::kMaxSeqs]{};
+    uint8_t metal_lazy_prev_keep_[Q4GdnRoSeqs::kMaxSeqs]{};
+    const std::vector<Q4GdnRoLayer>& h_gdn_ro_for_slot(int slot) const noexcept {
+        return ((slot & 1) != 0 && !h_gdn_ro_slot1_.empty()) ? h_gdn_ro_slot1_ : h_gdn_ro_;
+    }
+    void clear_metal_lazy_in_flight_done() noexcept {
+        metal_lazy_in_flight_any_done_ = false;
+        for (uint8_t& v : metal_lazy_in_flight_done_) v = 0u;
+    }
+    void ensure_metal_gdn_ro_slot1();
+    void flush_metal_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot,
+                                      const std::vector<uint8_t>* skip_layers = nullptr);
+    void flush_metal_pending_lazy_gdn_commit();
 #endif
     int batch_gdn_ro_count_ = 0;
     float* batch_ple_ro_in_ = nullptr;
